@@ -1,0 +1,26 @@
+name: Build Nimbus Rust CLI
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'cli/**'
+      - '.github/workflows/build-cli.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Release Binary
+        run: cargo build --release
+      - name: Upload Linux Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimbus-cli-linux-x86_64
+          path: cli/target/release/nimbus
