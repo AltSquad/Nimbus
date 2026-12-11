@@ -13,8 +13,8 @@ android {
         applicationId = "space.moltenstar.nimbus"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2.0"
+        versionCode = 2
+        versionName = "0.3.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -46,6 +46,11 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Required on Android 10+ (API 29+) so libnimbus.so, libproot.so, and libproot-loader.so
+            // are extracted to nativeLibraryDir where SELinux allows execve().
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -70,6 +75,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    implementation("org.apache.commons:commons-compress:1.27.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

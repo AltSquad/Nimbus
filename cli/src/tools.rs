@@ -384,21 +384,81 @@ async fn execute_tool_inner(
                 }
                 #[cfg(not(windows))]
                 {
-                    match Command::new("bash")
-                        .arg("-lc")
-                        .arg(cmd)
-                        .current_dir(workspace)
-                        .output()
-                        .await
-                    {
-                        Ok(out) => Ok(out),
-                        Err(_) => {
-                            Command::new("sh")
+                    let proot_bin = std::env::var("NIMBUS_PROOT_BIN").ok();
+                    let alpine_root = std::env::var("NIMBUS_ALPINE_ROOTFS").ok();
+                    if let (Some(proot), Some(rootfs)) = (proot_bin, alpine_root) {
+                        if Path::new(&proot).exists() && Path::new(&rootfs).join("bin/sh").exists() {
+                            let mut c = Command::new(&proot);
+                            c.env("PROOT_NO_SECCOMP", "1");
+                            if let Ok(loader) = std::env::var("NIMBUS_PROOT_LOADER") {
+                                if Path::new(&loader).exists() {
+                                    c.env("PROOT_LOADER", loader);
+                                }
+                            }
+                            if let Ok(tmp) = std::env::var("NIMBUS_PROOT_TMP") {
+                                c.env("PROOT_TMP_DIR", tmp);
+                            }
+                            c.args([
+                                "--link2symlink",
+                                "-0",
+                                "-r",
+                                &rootfs,
+                                "-w",
+                                "/workspace",
+                                "-b",
+                                "/dev",
+                                "-b",
+                                "/proc",
+                                "-b",
+                                "/sys",
+                                "-b",
+                                &format!("{}:/workspace", workspace.display()),
+                                "/usr/bin/env",
+                                "-i",
+                                "HOME=/root",
+                                "TERM=xterm-256color",
+                                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                                "/bin/sh",
+                                "-lc",
+                                cmd,
+                            ]);
+                            c.output().await
+                        } else {
+                            match Command::new("/system/bin/sh")
                                 .arg("-c")
                                 .arg(cmd)
                                 .current_dir(workspace)
                                 .output()
                                 .await
+                            {
+                                Ok(out) => Ok(out),
+                                Err(_) => {
+                                    Command::new("sh")
+                                        .arg("-c")
+                                        .arg(cmd)
+                                        .current_dir(workspace)
+                                        .output()
+                                        .await
+                                }
+                            }
+                        }
+                    } else {
+                        match Command::new("bash")
+                            .arg("-lc")
+                            .arg(cmd)
+                            .current_dir(workspace)
+                            .output()
+                            .await
+                        {
+                            Ok(out) => Ok(out),
+                            Err(_) => {
+                                Command::new("sh")
+                                    .arg("-c")
+                                    .arg(cmd)
+                                    .current_dir(workspace)
+                                    .output()
+                                    .await
+                            }
                         }
                     }
                 }

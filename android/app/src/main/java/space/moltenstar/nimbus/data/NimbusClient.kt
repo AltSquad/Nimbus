@@ -69,6 +69,36 @@ class NimbusClient {
             }
         }
 
+    suspend fun setProviderKey(
+        serverUrl: String,
+        token: String,
+        provider: String,
+        apiKey: String,
+        baseUrl: String? = null,
+        setDefault: Boolean = false,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                put("provider", provider)
+                put("api_key", apiKey.trim())
+                if (!baseUrl.isNullOrBlank()) {
+                    put("base_url", baseUrl.trim())
+                }
+                put("set_default", setDefault)
+            }
+            val req = Request.Builder()
+                .url("${baseUrl(serverUrl)}/api/providers/key")
+                .withAuth(token)
+                .post(json.encodeToString(payload).toRequestBody(jsonMedia))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error(resp.body?.string()?.ifBlank { "HTTP ${resp.code}" } ?: "HTTP ${resp.code}")
+                }
+            }
+        }
+    }
+
     suspend fun sessions(serverUrl: String, token: String): Result<List<SessionDto>> =
         withContext(Dispatchers.IO) {
             runCatching {
