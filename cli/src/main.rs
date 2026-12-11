@@ -14,14 +14,14 @@ use std::path::PathBuf;
 #[command(
     name = "nimbus",
     version,
-    about = "Nimbus — fast Rust coding agent CLI & lightweight daemon for Android Material 3 Expressive shell"
+    about = "Nimbus — ultra-fast Rust coding agent CLI & daemon for Windows, Linux & Android"
 )]
 struct Cli {
     /// Working directory for the coding agent (defaults to current directory)
     #[arg(short = 'C', long, global = true)]
     workspace: Option<PathBuf>,
 
-    /// Provider name from config.toml (gemini, openai, openrouter, anthropic, ollama)
+    /// Provider name (gemini, openai, anthropic, openrouter, deepseek, groq, xai, mistral, together, fireworks, cerebras, sambanova, perplexity, cohere, nvidia, github, qwen, ollama, lmstudio, custom)
     #[arg(short = 'p', long, global = true)]
     provider: Option<String>,
 
@@ -56,21 +56,52 @@ enum Commands {
         #[arg(long, env = "NIMBUS_TOKEN")]
         token: Option<String>,
     },
-    /// Create starter ~/.config/nimbus/config.toml
+    /// Save an API key for any provider directly to config.toml
+    Login {
+        /// Provider name (e.g. gemini, openai, deepseek, openrouter, groq, xai)
+        provider: String,
+        /// API key value
+        api_key: String,
+        /// Optional custom OpenAI-compatible base URL
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Also set this provider as the default
+        #[arg(long)]
+        default: bool,
+    },
+    /// Create starter config.toml with all 20 built-in providers
     Init,
-    /// List configured providers and available models
+    /// List all configured providers and available models
     Models,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Cli::parse();
-    let cfg = NimbusConfig::load_or_default()?;
+    let mut cfg = NimbusConfig::load_or_default()?;
 
     match args.command {
         Some(Commands::Init) => {
             let path = NimbusConfig::save_default_if_missing()?;
             println!("Config ready at {}", path.display());
+            return Ok(());
+        }
+        Some(Commands::Login {
+            provider,
+            api_key,
+            base_url,
+            default,
+        }) => {
+            if default {
+                cfg.default_provider = provider.clone();
+            }
+            let path = cfg.set_api_key(&provider, api_key, base_url)?;
+            println!(
+                "Saved API key for '{}' in {}{}",
+                provider,
+                path.display(),
+                if default { " (set as default)" } else { "" }
+            );
             return Ok(());
         }
         Some(Commands::Models) => {
@@ -83,7 +114,10 @@ async fn main() -> Result<()> {
                 } else {
                     "no key"
                 };
-                println!("{} ({:?}, {}) -> default: {}", name, p.kind, key_status, p.default_model);
+                println!(
+                    "{:<12} ({:?}, {}) -> default: {}",
+                    name, p.kind, key_status, p.default_model
+                );
                 for m in &p.models {
                     println!("  - {m}");
                 }
@@ -120,7 +154,7 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .and_then(ApprovalMode::parse)
                 .unwrap_or(cfg.approval_mode);
-            return cli::run_interactive(&cfg, workspace, provider, model, mode).await;
+            return cli::run_interactive(&mut cfg, workspace, provider, model, mode).await;
         }
     }
 }

@@ -76,39 +76,132 @@ where
     }
 }
 
-/// Incremental SSE line parser that yields each `data:` payload.
+/// Incremental UTF-8 safe SSE line parser that buffers raw bytes until `\n`
+/// so multi-byte UTF-8 characters split across TCP chunks never corrupt.
 async fn consume_sse<F>(resp: reqwest::Response, mut on_data: F) -> Result<()>
 where
     F: FnMut(&str),
 {
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.context("Error reading SSE stream chunk")?;
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        buf.extend_from_slice(&bytes);
 
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim_end_matches('\r').to_string();
-            buffer.drain(..=pos);
-
+        let mut start = 0usize;
+        while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel;
+            let slice = if end > start && buf[end - 1] == b'\r' {
+                &buf[start..end - 1]
+            } else {
+                &buf[start..end]
+            };
+            let line = String::from_utf8_lossy(slice);
             if let Some(data) = line.strip_prefix("data:") {
                 let payload = data.trim();
                 if !payload.is_empty() && payload != "[DONE]" {
                     on_data(payload);
                 }
             }
+            start = end + 1;
+        }
+        if start > 0 {
+            buf.drain(..start);
         }
     }
 
-    let trailing = buffer.trim();
-    if let Some(data) = trailing.strip_prefix("data:") {
-        let payload = data.trim();
-        if !payload.is_empty() && payload != "[DONE]" {
-            on_data(payload);
+    if !buf.is_empty() {
+        let trailing = String::from_utf8_lossy(&buf);
+        if let Some(data) = trailing.trim().strip_prefix("data:") {
+            let payload = data.trim();
+            if !payload.is_empty() && payload != "[DONE]" {
+                on_data(payload);
+            }
         }
     }
     Ok(())
+}
+
+/// Splits streaming `<think>...</think>` blocks emitted inside `delta.content`
+/// into live `StreamDelta::Thinking` and `StreamDelta::Text` chunks.
+#[derive(Default)]
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagSplitter {
+    fn push<F: FnMut(StreamDelta)>(&mut self, chunk: &str, thinking_acc: &mut String, text_acc: &mut String, on_delta: &mut F) {
+        self.pending.push_str(chunk);
+        loop {
+            if self.in_think {
+                if let Some(end) = self.pending.find("</think>") {
+                    let thought = self.pending[..end].to_string();
+                    self.pending.drain(..end + 8);
+                    self.in_think = false;
+                    if !thought.is_empty() {
+                        thinking_acc.push_str(&thought);
+                        on_delta(StreamDelta::Thinking(thought));
+                    }
+                    continue;
+                }
+                let safe = self.pending.len().saturating_sub(7);
+                if safe > 0 {
+                    let mut cut = safe;
+                    while cut > 0 && !self.pending.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    if cut > 0 {
+                        let thought = self.pending[..cut].to_string();
+                        self.pending.drain(..cut);
+                        thinking_acc.push_str(&thought);
+                        on_delta(StreamDelta::Thinking(thought));
+                    }
+                }
+                break;
+            } else {
+                if let Some(start) = self.pending.find("<think>") {
+                    let text = self.pending[..start].to_string();
+                    self.pending.drain(..start + 7);
+                    self.in_think = true;
+                    if !text.is_empty() {
+                        text_acc.push_str(&text);
+                        on_delta(StreamDelta::Text(text));
+                    }
+                    continue;
+                }
+                let safe = self.pending.len().saturating_sub(6);
+                if safe > 0 {
+                    let mut cut = safe;
+                    while cut > 0 && !self.pending.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    if cut > 0 {
+                        let text = self.pending[..cut].to_string();
+                        self.pending.drain(..cut);
+                        text_acc.push_str(&text);
+                        on_delta(StreamDelta::Text(text));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn flush<F: FnMut(StreamDelta)>(&mut self, thinking_acc: &mut String, text_acc: &mut String, on_delta: &mut F) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let rest = std::mem::take(&mut self.pending);
+        if self.in_think {
+            thinking_acc.push_str(&rest);
+            on_delta(StreamDelta::Thinking(rest));
+        } else {
+            text_acc.push_str(&rest);
+            on_delta(StreamDelta::Text(rest));
+        }
+    }
 }
 
 async fn stream_openai<FDelta>(
@@ -191,7 +284,7 @@ where
         .collect();
 
     let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": api_messages,
         "tools": api_tools,
@@ -200,13 +293,28 @@ where
         "stream_options": { "include_usage": true },
     });
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(&api_key)
-        .json(&body)
-        .send()
+    let send_req = |payload: &Value| {
+        let mut req = client.post(&url).bearer_auth(&api_key).json(payload);
+        if provider.base_url.contains("openrouter.ai") {
+            req = req
+                .header("HTTP-Referer", "https://github.com/AltSquad/Nimbus")
+                .header("X-Title", "Nimbus CLI");
+        }
+        req.send()
+    };
+
+    let mut resp = send_req(&body)
         .await
         .with_context(|| format!("HTTP request failed to {url}"))?;
+
+    if matches!(resp.status().as_u16(), 400 | 422) {
+        if let Some(map) = body.as_object_mut() {
+            map.remove("stream_options");
+        }
+        resp = send_req(&body)
+            .await
+            .with_context(|| format!("HTTP retry failed to {url}"))?;
+    }
 
     let status = resp.status();
     if !status.is_success() {
@@ -217,6 +325,7 @@ where
     let mut content = String::new();
     let mut thinking = String::new();
     let mut usage: Option<TokenUsage> = None;
+    let mut splitter = ThinkTagSplitter::default();
     // index -> (id, name, raw_args)
     let mut partial_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
@@ -245,8 +354,7 @@ where
         }
         if let Some(c) = delta["content"].as_str() {
             if !c.is_empty() {
-                content.push_str(c);
-                on_delta(StreamDelta::Text(c.to_string()));
+                splitter.push(c, &mut thinking, &mut content, &mut on_delta);
             }
         }
         if let Some(tcs) = delta["tool_calls"].as_array() {
@@ -270,6 +378,7 @@ where
         }
     })
     .await?;
+    splitter.flush(&mut thinking, &mut content, &mut on_delta);
 
     let tool_calls: Vec<ToolCall> = partial_calls
         .into_values()
