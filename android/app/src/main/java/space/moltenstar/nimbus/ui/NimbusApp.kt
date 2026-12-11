@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -302,12 +303,39 @@ fun NimbusApp(vm: NimbusViewModel) {
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                                 Spacer(Modifier.height(8.dp))
+                                val modeTag = when {
+                                    state.health?.alpineReady == true -> "On-device Alpine Linux"
+                                    state.settings.useLocalDaemon && state.connected -> "On-device Local Daemon"
+                                    state.connected -> "Remote Daemon"
+                                    else -> "Starting local runtime..."
+                                }
+                                Text(
+                                    text = modeTag,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                                Spacer(Modifier.height(6.dp))
                                 Text(
                                     text = state.health?.workspace?.ifBlank { null }
-                                        ?: "Connect to `nimbus serve` on your VPS or Termux",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                        ?: "Local workspace ready on your device",
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                val activeHasKey = state.providers.firstOrNull {
+                                    it.name == state.activeSession?.provider
+                                }?.hasKey ?: false
+                                if (state.connected && !activeHasKey) {
+                                    Spacer(Modifier.height(16.dp))
+                                    FilledTonalButton(
+                                        onClick = {
+                                            haptic()
+                                            showModelSheet = true
+                                        },
+                                        shape = RoundedCornerShape(50),
+                                    ) {
+                                        Text("Add API Key & Choose Model")
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -420,8 +448,13 @@ fun NimbusApp(vm: NimbusViewModel) {
         if (showServerSheet) {
             ServerSettingsSheet(
                 settings = state.settings,
-                daemonInfo = state.health?.let { "Connected: nimbus v${it.version} • ${it.workspace}" },
+                localStatus = state.localStatus,
+                daemonInfo = state.health?.let {
+                    val envTag = if (it.alpineReady) "Alpine Linux" else "Shell"
+                    "Connected: nimbus v${it.version} • $envTag"
+                },
                 onSave = { updated, reconnect -> vm.updateSettings(updated, reconnect) },
+                onRestartLocal = { vm.restartLocalDaemon() },
                 onDismiss = { showServerSheet = false },
             )
         }
@@ -430,6 +463,7 @@ fun NimbusApp(vm: NimbusViewModel) {
                 providers = state.providers,
                 activeSession = state.activeSession,
                 onApply = { p, m, mode -> vm.updateActiveSessionConfig(p, m, mode) },
+                onSaveKey = { p, key, baseUrl, setDef -> vm.saveProviderKey(p, key, baseUrl, setDef) },
                 onDismiss = { showModelSheet = false },
             )
         }

@@ -19,10 +19,14 @@ import space.moltenstar.nimbus.data.ProviderInfo
 import space.moltenstar.nimbus.data.SessionDto
 import space.moltenstar.nimbus.data.TimelineItem
 import space.moltenstar.nimbus.data.ToolStatus
+import space.moltenstar.nimbus.runtime.LocalDaemonManager
+import space.moltenstar.nimbus.runtime.LocalDaemonService
+import space.moltenstar.nimbus.runtime.LocalDaemonStatus
 import java.util.UUID
 
 data class NimbusUiState(
     val settings: AppSettings = AppSettings(),
+    val localStatus: LocalDaemonStatus = LocalDaemonStatus(),
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val health: HealthResponse? = null,
@@ -47,13 +51,43 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
     private var streamingAssistantId: String? = null
 
     init {
+        viewModelScope.launch {
+            LocalDaemonManager.status.collect { st ->
+                _state.update { it.copy(localStatus = st) }
+            }
+        }
         connectAndRefresh()
     }
 
+    private fun effectiveServerUrl(): String {
+        val cfg = _state.value.settings
+        return if (cfg.useLocalDaemon) LocalDaemonManager.LOCAL_URL else cfg.serverUrl
+    }
+
+    private fun effectiveAuthToken(): String {
+        val cfg = _state.value.settings
+        return if (cfg.useLocalDaemon) "" else cfg.authToken
+    }
+
     fun updateSettings(newSettings: AppSettings, reconnect: Boolean = false) {
+        val prevLocal = _state.value.settings.useLocalDaemon
         prefs.save(newSettings)
         _state.update { it.copy(settings = newSettings) }
+        if (prevLocal && !newSettings.useLocalDaemon) {
+            LocalDaemonService.stop(getApplication())
+        }
         if (reconnect) {
+            connectAndRefresh()
+        }
+    }
+
+    fun restartLocalDaemon() {
+        viewModelScope.launch {
+            _state.update { it.copy(connecting = true, statusBanner = "Restarting local daemon...") }
+            LocalDaemonService.start(getApplication())
+            LocalDaemonManager.restart(getApplication()) { step ->
+                _state.update { it.copy(statusBanner = step) }
+            }
             connectAndRefresh()
         }
     }
@@ -62,7 +96,26 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
         val cfg = _state.value.settings
         _state.update { it.copy(connecting = true, statusBanner = null) }
         viewModelScope.launch {
-            val healthRes = client.health(cfg.serverUrl, cfg.authToken)
+            if (cfg.useLocalDaemon) {
+                LocalDaemonService.start(getApplication())
+                val startRes = LocalDaemonManager.ensureStarted(getApplication()) { step ->
+                    _state.update { it.copy(statusBanner = step) }
+                }
+                startRes.onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            connecting = false,
+                            connected = false,
+                            statusBanner = err.message ?: "Failed to start on-device daemon",
+                        )
+                    }
+                    return@launch
+                }
+            }
+
+            val url = effectiveServerUrl()
+            val token = effectiveAuthToken()
+            val healthRes = client.health(url, token)
             healthRes.onFailure { err ->
                 _state.update {
                     it.copy(
@@ -74,11 +127,11 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val health = healthRes.getOrThrow()
-            val providers = client.providers(cfg.serverUrl, cfg.authToken).getOrDefault(emptyList())
-            val sessions = client.sessions(cfg.serverUrl, cfg.authToken).getOrDefault(emptyList())
+            val providers = client.providers(url, token).getOrDefault(emptyList())
+            val sessions = client.sessions(url, token).getOrDefault(emptyList())
 
             val targetSession = sessions.firstOrNull()
-                ?: client.createSession(cfg.serverUrl, cfg.authToken).getOrNull()
+                ?: client.createSession(url, token).getOrNull()
 
             _state.update {
                 it.copy(
@@ -98,6 +151,27 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun saveProviderKey(
+        provider: String,
+        apiKey: String,
+        baseUrl: String? = null,
+        setDefault: Boolean = false,
+    ) {
+        val url = effectiveServerUrl()
+        val token = effectiveAuthToken()
+        viewModelScope.launch {
+            client.setProviderKey(url, token, provider, apiKey, baseUrl, setDefault)
+                .onSuccess {
+                    val refreshed = client.providers(url, token).getOrDefault(_state.value.providers)
+                    _state.update { it.copy(providers = refreshed) }
+                    pushNotice("Saved API key for $provider", isError = false)
+                }
+                .onFailure { err ->
+                    pushNotice("Failed to save API key: ${err.message}", isError = true)
+                }
+        }
+    }
+
     fun selectSession(session: SessionDto) {
         _state.update {
             it.copy(
@@ -110,12 +184,13 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun newSession() {
-        val cfg = _state.value.settings
+        val url = effectiveServerUrl()
+        val token = effectiveAuthToken()
         val cur = _state.value.activeSession
         viewModelScope.launch {
             client.createSession(
-                serverUrl = cfg.serverUrl,
-                token = cfg.authToken,
+                serverUrl = url,
+                token = token,
                 provider = cur?.provider,
                 model = cur?.model,
                 approvalMode = cur?.approvalMode,
@@ -136,10 +211,11 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateActiveSessionConfig(provider: String?, model: String?, approvalMode: String?) {
-        val cfg = _state.value.settings
+        val url = effectiveServerUrl()
+        val token = effectiveAuthToken()
         val sid = _state.value.activeSession?.id ?: return
         viewModelScope.launch {
-            client.updateSessionConfig(cfg.serverUrl, cfg.authToken, sid, provider, model, approvalMode)
+            client.updateSessionConfig(url, token, sid, provider, model, approvalMode)
                 .onSuccess { updated ->
                     _state.update { st ->
                         st.copy(
@@ -159,7 +235,7 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
         if (trimmed.isEmpty()) return
         val ws = activeWs
         if (ws == null) {
-            pushNotice("Not connected to Nimbus daemon. Open Server Settings.", isError = true)
+            pushNotice("Not connected to Nimbus daemon. Open Settings.", isError = true)
             return
         }
         streamingAssistantId = null
@@ -190,10 +266,11 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun undoLastEdit() {
-        val cfg = _state.value.settings
+        val url = effectiveServerUrl()
+        val token = effectiveAuthToken()
         val sid = _state.value.activeSession?.id ?: return
         viewModelScope.launch {
-            client.undo(cfg.serverUrl, cfg.authToken, sid)
+            client.undo(url, token, sid)
                 .onSuccess { res ->
                     pushNotice(res.action, isError = false, diff = res.diff)
                 }
@@ -204,20 +281,22 @@ class NimbusViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadWorkspaceInspector() {
-        val cfg = _state.value.settings
+        val url = effectiveServerUrl()
+        val token = effectiveAuthToken()
         viewModelScope.launch {
-            val files = client.files(cfg.serverUrl, cfg.authToken).getOrDefault(emptyList())
-            val diff = client.gitDiff(cfg.serverUrl, cfg.authToken).getOrNull()
+            val files = client.files(url, token).getOrDefault(emptyList())
+            val diff = client.gitDiff(url, token).getOrNull()
             _state.update { it.copy(workspaceFiles = files, gitDiff = diff) }
         }
     }
 
     private fun attachWebSocket(sessionId: String) {
         activeWs?.close(1000, "Switching session")
-        val cfg = _state.value.settings
+        val url = effectiveServerUrl()
+        val token = effectiveAuthToken()
         activeWs = client.connectSessionWs(
-            serverUrl = cfg.serverUrl,
-            token = cfg.authToken,
+            serverUrl = url,
+            token = token,
             sessionId = sessionId,
             onOpen = {
                 _state.update { it.copy(connected = true, statusBanner = null) }

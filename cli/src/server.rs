@@ -26,7 +26,7 @@ use walkdir::WalkDir;
 
 #[derive(Clone)]
 struct AppState {
-    config: Arc<NimbusConfig>,
+    config: Arc<RwLock<NimbusConfig>>,
     http_client: Client,
     workspace: PathBuf,
     auth_token: Option<String>,
@@ -46,6 +46,15 @@ struct HealthResponse {
     workspace: String,
     default_provider: String,
     sessions_count: usize,
+    alpine_ready: bool,
+}
+
+#[derive(Deserialize)]
+struct SetProviderKeyRequest {
+    provider: String,
+    api_key: String,
+    base_url: Option<String>,
+    set_default: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -93,7 +102,7 @@ pub async fn run_server(
     }
 
     let state = AppState {
-        config: Arc::new(config),
+        config: Arc::new(RwLock::new(config)),
         http_client: build_http_client()?,
         workspace: workspace.clone(),
         auth_token: token.clone(),
@@ -109,6 +118,7 @@ pub async fn run_server(
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/providers", get(list_providers))
+        .route("/api/providers/key", post(set_provider_key))
         .route("/api/files", get(list_workspace_files))
         .route("/api/git/diff", get(git_diff))
         .route("/api/sessions", get(list_sessions).post(create_session))
@@ -153,12 +163,19 @@ fn check_auth(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) 
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let count = state.sessions.read().await.len();
+    let default_provider = state.config.read().await.default_provider.clone();
+    let alpine_ready = std::env::var("NIMBUS_PROOT_BIN")
+        .ok()
+        .zip(std::env::var("NIMBUS_ALPINE_ROOTFS").ok())
+        .map(|(p, r)| std::path::Path::new(&p).exists() && std::path::Path::new(&r).join("bin/sh").exists())
+        .unwrap_or(false);
     Json(HealthResponse {
         name: "nimbus",
         version: env!("CARGO_PKG_VERSION"),
         workspace: state.workspace.display().to_string(),
-        default_provider: state.config.default_provider.clone(),
+        default_provider,
         sessions_count: count,
+        alpine_ready,
     })
 }
 
@@ -170,8 +187,8 @@ async fn list_providers(
     if !check_auth(&state, &headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let items: Vec<serde_json::Value> = state
-        .config
+    let cfg_guard = state.config.read().await;
+    let items: Vec<serde_json::Value> = cfg_guard
         .providers
         .iter()
         .map(|(name, cfg)| {
@@ -185,6 +202,25 @@ async fn list_providers(
         })
         .collect();
     Json(items).into_response()
+}
+
+async fn set_provider_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    Json(req): Json<SetProviderKeyRequest>,
+) -> impl IntoResponse {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut cfg = state.config.write().await;
+    if req.set_default.unwrap_or(false) {
+        cfg.default_provider = req.provider.clone();
+    }
+    if let Err(e) = cfg.set_api_key(&req.provider, req.api_key, req.base_url) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    Json(serde_json::json!({ "ok": true, "provider": req.provider })).into_response()
 }
 
 async fn list_workspace_files(
@@ -277,16 +313,18 @@ async fn create_session(
     if !check_auth(&state, &headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let cfg_guard = state.config.read().await;
     let provider_name = req
         .provider
-        .unwrap_or_else(|| state.config.default_provider.clone());
-    let Ok(provider_cfg) = state.config.get_provider(&provider_name) else {
+        .unwrap_or_else(|| cfg_guard.default_provider.clone());
+    let Ok(provider_cfg) = cfg_guard.get_provider(&provider_name) else {
         return (StatusCode::BAD_REQUEST, "Unknown provider").into_response();
     };
     let model = req
         .model
         .unwrap_or_else(|| provider_cfg.default_model.clone());
-    let mode = req.approval_mode.unwrap_or(state.config.approval_mode);
+    let mode = req.approval_mode.unwrap_or(cfg_guard.approval_mode);
+    drop(cfg_guard);
 
     let session = Session::new(state.workspace.clone(), provider_name, model, mode);
     let _ = session.save();
@@ -329,7 +367,8 @@ async fn update_session_config(
         return StatusCode::NOT_FOUND.into_response();
     };
     if let Some(p) = req.provider {
-        if let Ok(cfg) = state.config.get_provider(&p) {
+        let cfg_guard = state.config.read().await;
+        if let Ok(cfg) = cfg_guard.get_provider(&p) {
             session.provider = p;
             if req.model.is_none() {
                 session.model = cfg.default_model.clone();
@@ -445,9 +484,10 @@ async fn handle_ws(socket: WebSocket, state: AppState, session_id: String) {
                 let sid = session_id.clone();
 
                 tokio::spawn(async move {
+                    let cfg_snapshot = state_clone.config.read().await.clone();
                     let _ = run_agent_turn(
                         &state_clone.http_client,
-                        &state_clone.config,
+                        &cfg_snapshot,
                         &mut session,
                         text,
                         |evt| {

@@ -11,6 +11,7 @@ data class HealthResponse(
     val workspace: String = "",
     @SerialName("default_provider") val defaultProvider: String = "",
     @SerialName("sessions_count") val sessionsCount: Int = 0,
+    @SerialName("alpine_ready") val alpineReady: Boolean = false,
 )
 
 @Serializable
