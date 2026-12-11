@@ -100,7 +100,7 @@ pub fn builtin_tools() -> Vec<ToolDefinition> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute via bash -lc" }
+                    "command": { "type": "string", "description": "Shell command to execute in workspace (bash/sh on Unix, powershell/cmd on Windows)" }
                 },
                 "required": ["command"]
             }),
@@ -363,11 +363,46 @@ async fn execute_tool_inner(
             let cmd = call.arguments["command"]
                 .as_str()
                 .context("Missing 'command' argument")?;
-            let fut = Command::new("bash")
-                .arg("-lc")
-                .arg(cmd)
-                .current_dir(workspace)
-                .output();
+            let fut = async {
+                #[cfg(windows)]
+                {
+                    match Command::new("powershell")
+                        .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+                        .current_dir(workspace)
+                        .output()
+                        .await
+                    {
+                        Ok(out) => Ok(out),
+                        Err(_) => {
+                            Command::new("cmd")
+                                .args(["/C", cmd])
+                                .current_dir(workspace)
+                                .output()
+                                .await
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    match Command::new("bash")
+                        .arg("-lc")
+                        .arg(cmd)
+                        .current_dir(workspace)
+                        .output()
+                        .await
+                    {
+                        Ok(out) => Ok(out),
+                        Err(_) => {
+                            Command::new("sh")
+                                .arg("-c")
+                                .arg(cmd)
+                                .current_dir(workspace)
+                                .output()
+                                .await
+                        }
+                    }
+                }
+            };
             let output = tokio::time::timeout(Duration::from_secs(shell_timeout_secs), fut)
                 .await
                 .context("Shell command timed out")??;
@@ -384,7 +419,11 @@ async fn execute_tool_inner(
                 combined.push_str(&format!("stderr:\n{}\n", stderr));
             }
             if combined.len() > 12_000 {
-                combined.truncate(12_000);
+                let mut end = 12_000;
+                while end > 0 && !combined.is_char_boundary(end) {
+                    end -= 1;
+                }
+                combined.truncate(end);
                 combined.push_str("\n... [output truncated]");
             }
             Ok(ToolOutcome {

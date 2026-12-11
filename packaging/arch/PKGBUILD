@@ -1,0 +1,18 @@
+# Maintainer: AltSquad
+pkgname=nimbus-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Fast Rust coding agent CLI & lightweight daemon for Android Material 3 Expressive shell"
+arch=('x86_64' 'aarch64')
+url="https://github.com/AltSquad/Nimbus"
+license=('MIT')
+provides=('nimbus')
+conflicts=('nimbus')
+source_x86_64=("nimbus-linux-x86_64-${pkgver}::https://github.com/AltSquad/Nimbus/releases/download/v${pkgver}/nimbus-linux-x86_64")
+source_aarch64=("nimbus-linux-aarch64-${pkgver}::https://github.com/AltSquad/Nimbus/releases/download/v${pkgver}/nimbus-linux-aarch64")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/nimbus-linux-${CARCH}-${pkgver}" "${pkgdir}/usr/bin/nimbus"
+}

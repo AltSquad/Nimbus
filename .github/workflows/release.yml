@@ -1,0 +1,150 @@
+name: Release Nimbus (Windows + Linux + Android)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.3.0)'
+        required: true
+        default: 'v0.3.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools dpkg-dev rpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - shell: bash
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          cargo build --release --target x86_64-unknown-linux-musl
+          BIN="target/x86_64-unknown-linux-musl/release/nimbus"
+          cp "$BIN" nimbus-linux-x86_64
+          mkdir -p pkg-deb/DEBIAN pkg-deb/usr/bin
+          install -Dm755 "$BIN" pkg-deb/usr/bin/nimbus
+          cat > pkg-deb/DEBIAN/control <<EOF
+          Package: nimbus
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Maintainer: AltSquad
+          Description: Ultra-fast Rust coding agent CLI and daemon
+          EOF
+          dpkg-deb --build pkg-deb "nimbus_${VER}_amd64.deb"
+          mkdir -p "$HOME/rpmbuild"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cp "$BIN" "$HOME/rpmbuild/SOURCES/nimbus"
+          cat > "$HOME/rpmbuild/SPECS/nimbus.spec" <<EOF
+          Name: nimbus
+          Version: ${VER}
+          Release: 1
+          Summary: Ultra-fast Rust coding agent CLI and daemon
+          License: MIT
+          %description
+          Ultra-fast Rust coding agent CLI and HTTP/WebSocket daemon.
+          %install
+          install -Dm755 %{_sourcedir}/nimbus %{buildroot}/usr/bin/nimbus
+          %files
+          /usr/bin/nimbus
+          EOF
+          rpmbuild -bb --target x86_64 "$HOME/rpmbuild/SPECS/nimbus.spec"
+          cp "$HOME/rpmbuild/RPMS/x86_64/"nimbus-*.rpm .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: |
+            cli/nimbus-linux-x86_64
+            cli/nimbus_*_amd64.deb
+            cli/nimbus-*.rpm
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - run: |
+          cargo build --release --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/nimbus nimbus-linux-aarch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: cli/nimbus-linux-aarch64
+
+  build-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc
+          Copy-Item target\x86_64-pc-windows-msvc\release\nimbus.exe nimbus-windows-x86_64.exe
+          Compress-Archive -Path nimbus-windows-x86_64.exe -DestinationPath nimbus-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            cli/nimbus-windows-x86_64.exe
+            cli/nimbus-windows-x86_64.zip
+
+  build-android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk nimbus-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: android/nimbus-android.apk
+
+  publish-release:
+    needs: [build-linux-x64, build-linux-arm64, build-windows-x64, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          gh release create "$TAG" dist/* \
+            --title "Nimbus $TAG" \
+            --notes "Cross-platform release: Windows x86_64, Linux static musl (x86_64 & aarch64), .deb, .rpm, and Android APK." \
+            --clobber || gh release upload "$TAG" dist/* --clobber
