@@ -196,6 +196,7 @@ internal fun launchMainFromAssistant(
 fun AssistantOverlayContent(
     showTrigger: Int,
     voiceLanguage: String,
+    useImePadding: Boolean = true,
     initialPersonalAi: Boolean,
     onRequestMicPermission: (() -> Unit)? = null,
     externalMicGrantPulse: Boolean = false,
@@ -466,8 +467,8 @@ fun AssistantOverlayContent(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .then(if (useImePadding) Modifier.imePadding() else Modifier)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -507,19 +508,14 @@ fun AssistantOverlayContent(
                         onLaunchMain(prompt, selectedToolMode, null, true)
                     },
                     shape = chipShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
-                    shadowElevation = 10.dp,
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.94f),
+                    shadowElevation = 12.dp,
                     modifier = Modifier
                         .graphicsLayer {
                             val cp = chipProgress.value
                             translationY = (1f - cp) * chipOffsetPx
                             alpha = cp.coerceIn(0f, 1f)
                         }
-                        .border(
-                            width = 0.8.dp,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
-                            shape = chipShape
-                        )
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -547,21 +543,10 @@ fun AssistantOverlayContent(
                 val pillShape = RoundedCornerShape(32.dp)
                 Surface(
                     shape = pillShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
-                    shadowElevation = 16.dp,
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.96f),
+                    shadowElevation = 18.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(
-                            width = 1.dp,
-                            brush = Brush.linearGradient(
-                                colors = listOf(
-                                    primaryGlow.copy(alpha = 0.36f),
-                                    secondaryGlow.copy(alpha = 0.16f),
-                                    primaryGlow.copy(alpha = 0.30f)
-                                )
-                            ),
-                            shape = pillShape
-                        )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,

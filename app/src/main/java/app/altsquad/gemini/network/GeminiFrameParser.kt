@@ -301,11 +301,17 @@ internal object GeminiFrameParser {
             thoughts = thoughts
         )
 
+        val audioCovers = videos.filter { it.isAudio }.mapNotNull { it.coverUrl }.toSet()
+        val filteredImages = if (audioCovers.isEmpty()) {
+            images
+        } else {
+            images.filterNot { img -> audioCovers.any { cov -> img.url.startsWith(cov.substringBefore('=')) } }
+        }
         return ParsedCandidate(
             rcid = rcid,
             text = resolvedText,
             thoughts = thoughts,
-            generatedImages = images,
+            generatedImages = filteredImages,
             generatedVideos = videos,
             canvasArtifact = canvasArtifact,
             taskStatus = taskExtraction.status,
@@ -371,15 +377,67 @@ internal object GeminiFrameParser {
             }
         }
 
-        // Official Lyria music payload: candidate[12] sparse key "87" -> [0][1] MP3, [1][1] MP4
+        fun titleFromUrl(rawUrl: String): Pair<String, String?> {
+            val fname = Regex("[?&]filename=([^&]+)", RegexOption.IGNORE_CASE)
+                .find(rawUrl)?.groupValues?.getOrNull(1)
+                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: "music.mp3"
+            val nice = fname.substringBeforeLast('.')
+                .replace('_', ' ')
+                .replace('-', ' ')
+                .trim()
+                .split(Regex("\\s+"))
+                .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+                .takeIf { it.isNotBlank() }
+            return fname to nice
+        }
+
+        var detectedCoverUrl: String? = null
+        var detectedMp3Url: String? = null
+        var detectedM140Url: String? = null
+        fun scanMusicAssets(el: JsonElement, depth: Int) {
+            if (depth > 16) return
+            when (el) {
+                is JsonPrimitive -> {
+                    val s = el.contentOrNull?.trim().orEmpty()
+                    if (!s.startsWith("https://")) return
+                    if (s.contains("usercontent.google.com/download", ignoreCase = true) &&
+                        (s.contains(".mp3", ignoreCase = true) || s.contains("audio", ignoreCase = true))
+                    ) {
+                        if (detectedMp3Url == null) detectedMp3Url = s
+                    } else if (s.contains("lh3.googleusercontent.com/gg/", ignoreCase = true)) {
+                        if (s.contains("=m140", ignoreCase = true)) {
+                            if (detectedM140Url == null) detectedM140Url = s
+                        } else if (detectedCoverUrl == null) {
+                            detectedCoverUrl = s
+                        }
+                    }
+                }
+                is JsonArray -> el.forEach { scanMusicAssets(it, depth + 1) }
+                is JsonObject -> el.values.forEach { scanMusicAssets(it, depth + 1) }
+            }
+        }
+        scanMusicAssets(richContent, 0)
+
         val card87 = sparseField(richContent, arrayIndex = 86, objectKey = "87") as? JsonArray
-        if (card87 != null) {
-            val mp4Url = card87.arrAt(1)?.strAt(1)
-            val mp3Url = card87.arrAt(0)?.strAt(1)
-            if (!mp4Url.isNullOrBlank()) {
-                addVideo(url = mp4Url, mimeType = "video/mp4", fileName = "music.mp4")
-            } else if (!mp3Url.isNullOrBlank()) {
-                addVideo(url = mp3Url, mimeType = "audio/mpeg", fileName = "music.mp3")
+        val musicUrl = card87?.arrAt(0)?.strAt(1)?.takeIf { it.isNotBlank() }
+            ?: detectedMp3Url
+            ?: card87?.arrAt(1)?.strAt(1)?.takeIf { it.isNotBlank() }
+            ?: detectedM140Url
+        if (!musicUrl.isNullOrBlank()) {
+            val (fname, niceTitle) = titleFromUrl(musicUrl)
+            if (seenUrls.add(musicUrl)) {
+                found.add(
+                    GeneratedVideo(
+                        url = musicUrl,
+                        mimeType = if (musicUrl.contains(".mp4", ignoreCase = true)) "video/mp4" else "audio/mpeg",
+                        fileName = fname,
+                        coverUrl = detectedCoverUrl,
+                        title = niceTitle
+                    )
+                )
             }
         }
 
@@ -473,7 +531,7 @@ internal object GeminiFrameParser {
             val cleanTitle = title.trim()
             val cleanUrl = url?.trim()?.takeIf {
                 (it.startsWith("https://") || it.startsWith("http://")) &&
-                    !it.contains("googleusercontent.com", ignoreCase = true)
+                    !it.contains("googleusercontent.com", ignoreCase = true) && !it.contains("usercontent.google.com", ignoreCase = true)
             }
             if (cleanTitle.isEmpty() && cleanUrl == null) return
             val key = "${cleanTitle.lowercase()}|${cleanUrl.orEmpty()}"
@@ -624,6 +682,7 @@ internal object GeminiFrameParser {
         text = IMMERSIVE_TAG_REGEX.replace(text, "")
         text = IMMERSIVE_CHIP_REGEX.replace(text, "")
         text = PLACEHOLDER_URL_REGEX.replace(text, "")
+        text = Regex("https?://googleusercontent\\.com/generated_music_content/\\d+").replace(text, "")
         text = EXCESS_NEWLINES_REGEX.replace(text, "\n\n")
         return text.trim()
     }
@@ -717,7 +776,8 @@ internal object GeminiFrameParser {
             is JsonPrimitive -> {
                 val rawUrl = element.contentOrNull ?: return
                 val url = normalizeImageUrl(rawUrl)
-                if (isGoogleUserContentImageUrl(url) && seenKeys.add(imageDeduplicationKey(url))) {
+                val isAudioStream = url.contains("=m140", ignoreCase = true) || url.contains("=m18", ignoreCase = true) || url.contains("=m22", ignoreCase = true)
+                if (!isAudioStream && isGoogleUserContentImageUrl(url) && seenKeys.add(imageDeduplicationKey(url))) {
                     out.add(GeneratedImage(url = url, title = "", alt = ""))
                 }
             }

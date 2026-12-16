@@ -99,7 +99,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             for ((rawName, rawValue) in cookieVault.getAllCookies()) {
                 val name = rawName.trim()
                 val value = rawValue.trim()
-                if (name in GLOBAL_IMAGE_COOKIE_NAMES && value.isNotEmpty() && !merged.containsKey(name)) {
+                if (name.isNotEmpty() && value.isNotEmpty() && !merged.containsKey(name)) {
                     runCatching {
                         Cookie.Builder()
                             .name(name)
@@ -119,7 +119,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val host = rawUrl.host.lowercase(Locale.US)
         val path = rawUrl.encodedPath
         if (host != "lh3.googleusercontent.com") return rawUrl
-        val isGeminiGenerated = path.startsWith("/gg/") || path.startsWith("/gg-dl/")
+        val isGeminiGenerated = (path.startsWith("/gg/") || path.startsWith("/gg-dl/")) && !rawUrl.toString().contains("=m140", ignoreCase = true)
         if (!isGeminiGenerated) return rawUrl
 
         var urlStr = rawUrl.toString()
@@ -143,26 +143,51 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val host = targetUrl.host.lowercase(Locale.US)
         val isGoogleDomain = host == "google.com" || host.endsWith(".google.com")
         val isGoogleUserContent = host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")
+        val isRdSigned = targetUrl.encodedPath.startsWith("/rd-gg/") || targetUrl.encodedPath.startsWith("/rd-gg-dl/")
+        val cleanTarget = if (isRdSigned && targetUrl.queryParameter("alr") != null) {
+            targetUrl.newBuilder().removeAllQueryParameters("alr").build()
+        } else {
+            targetUrl
+        }
         val builder = template.newBuilder()
-            .url(targetUrl)
+            .url(cleanTarget)
             .removeHeader("X-Same-Domain")
             .removeHeader("X-Requested-With")
             .removeHeader("Authorization")
             .header("User-Agent", CHROME_ANDROID_UA)
-            .header("Accept", "*/*")
             .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
-            .header("Origin", GEMINI_ORIGIN)
             .header("Referer", GEMINI_REFERER)
-            .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Dest", "empty")
-        if (isGoogleDomain) {
-            builder.header("Sec-Fetch-Site", "same-site")
+        if (isRdSigned) {
+            builder
+                .removeHeader("Origin")
+                .removeHeader("Sec-Fetch-Storage-Access")
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .header("Sec-Fetch-Mode", "no-cors")
+                .header("Sec-Fetch-Dest", "image")
+                .header("Sec-Fetch-Site", "cross-site")
+        } else if (isGoogleDomain) {
+            builder
+                .header("Accept", "*/*")
+                .header("Origin", GEMINI_ORIGIN)
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Dest", "empty")
+                .header("Sec-Fetch-Site", "same-site")
                 .removeHeader("Sec-Fetch-Storage-Access")
         } else if (isGoogleUserContent) {
-            builder.header("Sec-Fetch-Site", "cross-site")
+            builder
+                .header("Accept", "*/*")
+                .header("Origin", GEMINI_ORIGIN)
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Dest", "empty")
+                .header("Sec-Fetch-Site", "cross-site")
                 .header("Sec-Fetch-Storage-Access", "active")
         } else {
-            builder.header("Sec-Fetch-Site", "cross-site")
+            builder
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .removeHeader("Origin")
+                .header("Sec-Fetch-Mode", "no-cors")
+                .header("Sec-Fetch-Dest", "image")
+                .header("Sec-Fetch-Site", "cross-site")
                 .removeHeader("Sec-Fetch-Storage-Access")
         }
         return builder.build()
@@ -2174,7 +2199,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             add(JsonPrimitive(19))
         }
         slots[41] = buildJsonArray { add(JsonPrimitive(1)) }
-        slots[45] = if (isGuest || isTaskMode || isVideoMode) JsonNull else if (isTemporaryChat) JsonPrimitive(1) else JsonNull
+        val isMusicMode = !isGuest && featureMode == 21
+        slots[45] = if (isGuest || isTaskMode || isVideoMode || isMusicMode) JsonNull else if (isTemporaryChat) JsonPrimitive(1) else JsonNull
         slots[49] = if (isGuest) JsonPrimitive(0) else if (isTaskMode) JsonPrimitive(40) else JsonPrimitive(featureMode ?: 0)
         slots[53] = JsonPrimitive(0)
         slots[54] = if (!isGuest && featureMode == 1) {
@@ -2189,7 +2215,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         } else {
             when (featureMode) {
                 11 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(16)) }) }
-                21 -> buildJsonArray {}
+                21 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(26)); add(JsonPrimitive(68)); add(JsonPrimitive(42)) }) }
                 1 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(1)) }) }
                 else -> JsonNull
             }
