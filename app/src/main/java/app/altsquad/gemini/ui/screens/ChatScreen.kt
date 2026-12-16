@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.compose.animation.animateContentSize
+import app.altsquad.gemini.network.GeminiWebClient
 import app.altsquad.gemini.network.GeminiWebMediaBridge
 import coil.compose.AsyncImagePainter
 import coil.compose.SubcomposeAsyncImageContent
@@ -4583,7 +4584,8 @@ private class GeminiGoogleImageFetcherFactory(
                     }
                 }.getOrNull()
             }
-            val resolved = okBytes ?: GeminiWebMediaBridge.fetchBytes(url)
+            val targetBridgeUrl = GeminiWebClient.peekResolvedMediaUrl(url) ?: url
+            val resolved = okBytes ?: GeminiWebMediaBridge.fetchBytes(targetBridgeUrl)
                 ?: throw IllegalStateException("Failed to fetch authenticated media: $url")
             SourceResult(
                 source = ImageSource(Buffer().write(resolved.first), options.context),

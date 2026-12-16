@@ -184,8 +184,27 @@ object GeminiWebMediaBridge {
     ): FetchOutcome {
         val result = withTimeoutOrNull(timeoutMs) {
             bridgeMutex.withLock {
-                val view = ensureWebViewReady(timeoutMs)
-                    ?: return@withLock FetchOutcome.Error("WebView unavailable or Gemini page not ready")
+                val ctx = resolveAppContext()
+                    ?: return@withLock FetchOutcome.Error("Application context unavailable")
+                val parsedUri = runCatching { Uri.parse(url) }.getOrNull()
+                val targetHost = parsedUri?.host?.lowercase(Locale.US).orEmpty()
+                val targetScheme = parsedUri?.scheme?.lowercase(Locale.US) ?: "https"
+                val sameOriginBase = if (targetHost.isNotEmpty() && !isGeminiHost(targetHost)) {
+                    "$targetScheme://$targetHost/robots.txt"
+                } else {
+                    null
+                }
+
+                val view = if (sameOriginBase == null) {
+                    ensureWebViewReady(timeoutMs)
+                        ?: return@withLock FetchOutcome.Error("WebView unavailable or Gemini page not ready")
+                } else {
+                    val wvDeferred = CompletableDeferred<WebView?>()
+                    mainHandler.post {
+                        wvDeferred.complete(runCatching { getOrCreateWebViewOnMain(ctx) }.getOrNull())
+                    }
+                    wvDeferred.await() ?: return@withLock FetchOutcome.Error("WebView unavailable")
+                }
 
                 val requestId = UUID.randomUUID().toString()
                 val deferred = CompletableDeferred<FetchOutcome>()
@@ -193,10 +212,18 @@ object GeminiWebMediaBridge {
                 activeRequests[requestId] = completer
 
                 try {
-                    val js = buildFetchScript(requestId, url)
+                    val js = buildFetchScript(requestId, url, sameOrigin = sameOriginBase != null)
                     mainHandler.post {
                         runCatching {
-                            view.evaluateJavascript(js, null)
+                            if (sameOriginBase != null) {
+                                pageReady = false
+                                isLoadingGeminiPage = false
+                                lastUrl = sameOriginBase
+                                val html = "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body><script>$js</script></body></html>"
+                                view.loadDataWithBaseURL(sameOriginBase, html, "text/html", "UTF-8", null)
+                            } else {
+                                view.evaluateJavascript(js, null)
+                            }
                         }.onFailure { err ->
                             activeRequests.remove(requestId)?.finishError(
                                 err.message ?: "evaluateJavascript failed"
@@ -214,6 +241,53 @@ object GeminiWebMediaBridge {
             return FetchOutcome.Error("Timed out after ${timeoutMs}ms")
         }
         return result
+    }
+
+    private fun isGeminiHost(host: String): Boolean {
+        return host == "gemini.google.com" || host.endsWith(".gemini.google.com")
+    }
+
+    suspend fun warmUpAndFetchHtml(url: String, timeoutMs: Long = 20_000L): Pair<String?, String>? {
+        val ctx = resolveAppContext() ?: return null
+        return withTimeoutOrNull(timeoutMs) {
+            bridgeMutex.withLock {
+                val wvDeferred = CompletableDeferred<WebView?>()
+                mainHandler.post {
+                    wvDeferred.complete(runCatching { getOrCreateWebViewOnMain(ctx) }.getOrNull())
+                }
+                val view = wvDeferred.await() ?: return@withLock null
+
+                val finishDeferred = CompletableDeferred<String>()
+                mainHandler.post {
+                    pageReady = false
+                    isLoadingGeminiPage = false
+                    view.loadUrl(url)
+                }
+
+                val pollStart = System.currentTimeMillis()
+                while (System.currentTimeMillis() - pollStart < timeoutMs - 2000L) {
+                    kotlinx.coroutines.delay(350L)
+                    if (pageReady) break
+                }
+
+                mainHandler.post {
+                    runCatching { CookieManager.getInstance().flush() }
+                    view.evaluateJavascript(
+                        "(function(){return JSON.stringify({url:window.location.href,html:document.documentElement?document.documentElement.outerHTML:''});})();"
+                    ) { raw ->
+                        finishDeferred.complete(raw ?: "")
+                    }
+                }
+                val rawJson = finishDeferred.await()
+                val parsed = runCatching {
+                    val unquoted = org.json.JSONTokener(rawJson).nextValue() as? String ?: ""
+                    JSONObject(unquoted)
+                }.getOrNull()
+                val finalUrl = parsed?.optString("url") ?: lastUrl
+                val html = parsed?.optString("html").orEmpty()
+                if (html.isEmpty()) null else (finalUrl to html)
+            }
+        }
     }
 
     private suspend fun ensureWebViewReady(timeoutMs: Long): WebView? {
@@ -347,7 +421,7 @@ object GeminiWebMediaBridge {
         return host == "gemini.google.com" || host.endsWith(".gemini.google.com")
     }
 
-    private fun buildFetchScript(requestId: String, url: String): String {
+    private fun buildFetchScript(requestId: String, url: String, sameOrigin: Boolean = false): String {
         val quotedId = JSONObject.quote(requestId)
         val quotedUrl = JSONObject.quote(url)
         return """
