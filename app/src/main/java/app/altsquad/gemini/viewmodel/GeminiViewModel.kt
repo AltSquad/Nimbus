@@ -124,16 +124,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         run {
             val hasSession = cookieVault.hasSession()
             val isGuest = cookieVault.isGuestMode()
-            val cachedSessions = runCatching {
-                localChatStore.loadSessions().sortedByDescending { it.updatedAt }
-            }.getOrDefault(emptyList())
             GeminiUiState(
                 screen = if (hasSession || isGuest) AppScreen.CHAT else AppScreen.AUTH,
                 isGuestMode = isGuest,
                 savedAccounts = cookieVault.getSavedAccounts(),
-                activeAccountId = cookieVault.getActiveAccountId(),
-                sessions = cachedSessions,
-                activeSessionId = cachedSessions.firstOrNull()?.id
+                activeAccountId = cookieVault.getActiveAccountId()
             )
         }
     )
