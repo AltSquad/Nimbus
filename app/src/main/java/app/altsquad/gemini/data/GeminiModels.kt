@@ -42,6 +42,13 @@ enum class GeminiModel(
 }
 
 @Serializable
+enum class AvatarLimitRingMode {
+    CURRENT,
+    WEEKLY,
+    HIDDEN
+}
+
+@Serializable
 data class ChatAttachment(
     val id: String,
     val localUri: String,
@@ -146,5 +153,6 @@ data class AppSettings(
     val defaultThinkingLevel: Int? = null,
     val notebookAutoSync: Boolean = false,
     val deviceControlEnabled: Boolean = false,
-    val contactsAccessEnabled: Boolean = false
+    val contactsAccessEnabled: Boolean = false,
+    val avatarLimitRingMode: AvatarLimitRingMode = AvatarLimitRingMode.CURRENT
 )

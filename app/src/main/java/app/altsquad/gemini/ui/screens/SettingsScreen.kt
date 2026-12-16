@@ -104,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.altsquad.gemini.BuildConfig
 import app.altsquad.gemini.data.AppSettings
+import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.NetworkDebugLog
 import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.UsageWindow
@@ -306,6 +307,10 @@ fun SettingsScreen(
                     hasProSubscription = uiState.hasProSubscription,
                     realUsageLimits = uiState.realUsageLimits,
                     isLoading = uiState.isLoadingUsageLimits,
+                    avatarLimitRingMode = uiState.settings.avatarLimitRingMode,
+                    onAvatarLimitRingModeChange = { mode ->
+                        viewModel.setAvatarLimitRingMode(mode)
+                    },
                     onRefresh = { viewModel.refreshUsageLimits() },
                     onOpenNetworkLog = { viewModel.navigateTo(AppScreen.DEBUG) }
                 )
@@ -649,6 +654,8 @@ private fun UsageLimitsSubPage(
     hasProSubscription: Boolean,
     realUsageLimits: RealUsageLimits?,
     isLoading: Boolean,
+    avatarLimitRingMode: AvatarLimitRingMode,
+    onAvatarLimitRingModeChange: (AvatarLimitRingMode) -> Unit,
     onRefresh: () -> Unit,
     onOpenNetworkLog: () -> Unit
 ) {
@@ -862,6 +869,53 @@ private fun UsageLimitsSubPage(
                                 shape = RoundedCornerShape(16.dp)
                             ) {
                                 Text("Сетевой лог (jSf9Qc)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        SettingsGroup(title = "Индикатор в верхней панели") {
+            SegmentedCard(position = SegmentedPosition.SINGLE) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Кольцо лимита вокруг аватара",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Отображает расход выбранного лимита вокруг значка профиля",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    val ringOptions = listOf(
+                        AvatarLimitRingMode.CURRENT to "Текущий",
+                        AvatarLimitRingMode.WEEKLY to "Недельный",
+                        AvatarLimitRingMode.HIDDEN to "Скрыть"
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        ringOptions.forEachIndexed { index, (mode, label) ->
+                            SegmentedButton(
+                                selected = avatarLimitRingMode == mode,
+                                onClick = { onAvatarLimitRingModeChange(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = ringOptions.size
+                                )
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
