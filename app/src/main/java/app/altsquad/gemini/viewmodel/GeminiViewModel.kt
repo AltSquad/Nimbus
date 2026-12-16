@@ -748,11 +748,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val replyingTo = _uiState.value.replyingToMessage
         val quotedText = replyingTo?.text?.take(280)?.trim()?.takeIf { it.isNotEmpty() }
         val apiPrompt = if (quotedText != null) {
-            "> ${quotedText.replace("
-", "
-> ")}
-
-$effectivePrompt"
+            "> ${quotedText.replace("\n", "\n> ")}\n\n$effectivePrompt"
         } else {
             effectivePrompt
         }
