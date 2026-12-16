@@ -189,7 +189,7 @@ import kotlin.math.sin
 private fun stripGeminiPrefix(raw: String?): String {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return ""
-    val stripped = trimmed.replace(Regex("(?i)^gemini\s*[-—:]?\s*"), "").trim()
+    val stripped = trimmed.replace(Regex("(?i)^gemini\\s*[-—:]?\\s*"), "").trim()
     return stripped.ifEmpty { trimmed }
 }
 
@@ -1428,7 +1428,7 @@ private fun QuickAccountSwitcherSheet(
                                     modifier = Modifier.size(36.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        val letter = acc.displayName.trim().firstOrNull()?.uppercaseChar()
+                                        val letter = acc.label.trim().firstOrNull()?.uppercaseChar()
                                         if (letter != null) {
                                             Text(
                                                 text = letter.toString(),
@@ -1451,7 +1451,7 @@ private fun QuickAccountSwitcherSheet(
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = acc.displayName,
+                                        text = acc.label,
                                         style = MaterialTheme.typography.bodyLarge.copy(
                                             fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
                                         ),
