@@ -14,7 +14,13 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -23,6 +29,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -101,11 +109,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -131,7 +142,11 @@ import app.altsquad.gemini.ui.components.Hero3DBadge
 import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.ThinkingCard
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
+import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
+import app.altsquad.gemini.ui.theme.expressiveSpatialSpring
+import androidx.lifecycle.viewmodel.compose.viewModel
 import app.altsquad.gemini.viewmodel.GeminiUiState
+import app.altsquad.gemini.viewmodel.GeminiViewModel
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
@@ -164,11 +179,12 @@ fun ChatScreen(
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
     onRegenerateLast: () -> Unit,
-    onOpenLiveMode: () -> Unit,
+    onClearActiveGem: (() -> Unit)? = null,
     onOpenSettings: () -> Unit,
     onOpenDebugLog: () -> Unit,
     onSnackbarShown: () -> Unit
 ) {
+    val sharedViewModel: GeminiViewModel = viewModel()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -441,7 +457,19 @@ fun ChatScreen(
                             onSendMessage(toSend)
                         },
                         onStop = onStopGeneration,
-                        onOpenLiveMode = onOpenLiveMode
+                        activeGemName = remember(
+                            uiState.settings.activeGemId,
+                            uiState.builtInGems,
+                            uiState.settings.customGems
+                        ) {
+                            val activeId = uiState.settings.activeGemId
+                            if (activeId == null) null
+                            else (uiState.builtInGems + uiState.settings.customGems)
+                                .firstOrNull { it.id == activeId }?.name
+                        },
+                        onClearActiveGem = { onClearActiveGem?.invoke() ?: sharedViewModel.selectActiveGem(null) },
+                        voiceLanguage = uiState.settings.voiceLanguage,
+                        voiceAutoSend = uiState.settings.voiceAutoSend
                     )
                 }
             ) { innerPadding ->
@@ -471,23 +499,25 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
                             items(activeMessages, key = { it.id }) { message ->
-                                if (message.isUser) {
-                                    UserMessageBubble(message = message)
-                                } else {
-                                    AssistantMessageBlock(
-                                        message = message,
-                                        isLastAssistant = message.id == lastAssistantId,
-                                        showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
-                                        imageLoader = authenticatedImageLoader,
-                                        onImageClick = { previewImage = it },
-                                        onOpenCanvas = { activeCanvasArtifact = it },
-                                        onRegenerate = onRegenerateLast,
-                                        onCopied = {
-                                            scope.launch {
-                                                snackbarHostState.showSnackbar("Ответ скопирован")
+                                Box(modifier = Modifier.animateItem()) {
+                                    if (message.isUser) {
+                                        UserMessageBubble(message = message)
+                                    } else {
+                                        AssistantMessageBlock(
+                                            message = message,
+                                            isLastAssistant = message.id == lastAssistantId,
+                                            showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
+                                            imageLoader = authenticatedImageLoader,
+                                            onImageClick = { previewImage = it },
+                                            onOpenCanvas = { activeCanvasArtifact = it },
+                                            onRegenerate = onRegenerateLast,
+                                            onCopied = {
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar("Ответ скопирован")
+                                                }
                                             }
-                                        }
-                                    )
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -532,13 +562,25 @@ private fun AccountAvatarButton(
     modifier: Modifier = Modifier
 ) {
     val initial = accountEmail?.trim()?.firstOrNull()?.uppercaseChar()
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.90f else 1f,
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "avatar_press_scale"
+    )
     Surface(
         shape = CircleShape,
         color = MaterialTheme.colorScheme.primaryContainer,
         modifier = modifier
             .size(34.dp)
+            .scale(scale)
             .clip(CircleShape)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
     ) {
         Box(contentAlignment = Alignment.Center) {
             if (initial != null) {
@@ -712,6 +754,13 @@ private fun ModelSelectorDropdownMenu(
                         ) {
                             THINKING_LEVEL_OPTIONS.forEach { (code, label) ->
                                 val selected = thinkingLevelOverride == code
+                                val pillInteraction = remember { MutableInteractionSource() }
+                                val isPillPressed by pillInteraction.collectIsPressedAsState()
+                                val pillScale by animateFloatAsState(
+                                    targetValue = if (isPillPressed) 0.94f else 1f,
+                                    animationSpec = expressiveFastSpatialSpring(),
+                                    label = "thinking_pill_scale"
+                                )
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
                                     color = if (selected) {
@@ -721,8 +770,12 @@ private fun ModelSelectorDropdownMenu(
                                     },
                                     modifier = Modifier
                                         .weight(1f)
+                                        .scale(pillScale)
                                         .clip(RoundedCornerShape(999.dp))
-                                        .clickable {
+                                        .clickable(
+                                            interactionSource = pillInteraction,
+                                            indication = null
+                                        ) {
                                             onSelectThinkingLevel(if (selected) null else code)
                                         }
                                 ) {
@@ -808,6 +861,27 @@ private fun EmptyChatGreeting(
         animationSpec = expressiveEffectsSpring(),
         label = "empty_greeting_badge_alpha"
     )
+    val ringAlpha by animateFloatAsState(
+        targetValue = if (isTemporaryChat) 1f else 0f,
+        animationSpec = expressiveEffectsSpring(),
+        label = "temp_chat_ring_alpha"
+    )
+    val ringScale by animateFloatAsState(
+        targetValue = if (isTemporaryChat) 1f else 0.86f,
+        animationSpec = expressiveSpatialSpring(),
+        label = "temp_chat_ring_scale"
+    )
+    val infiniteTransition = rememberInfiniteTransition(label = "temp_chat_ring_transition")
+    val dashPhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 32f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "temp_chat_dash_phase"
+    )
+    val ringColor = MaterialTheme.colorScheme.outline
 
     Box(
         modifier = modifier
@@ -819,13 +893,39 @@ private fun EmptyChatGreeting(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Hero3DBadge(
-                modifier = Modifier.size(152.dp),
-                primaryColor = MaterialTheme.colorScheme.primary,
-                secondaryColor = MaterialTheme.colorScheme.tertiary,
-                isMonochrome = isTemporaryChat,
-                badgeAlpha = badgeAlpha
-            )
+            Box(
+                modifier = Modifier.size(184.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (ringAlpha > 0.01f) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .scale(ringScale)
+                    ) {
+                        val strokeWidth = 2.5.dp.toPx()
+                        drawCircle(
+                            color = ringColor.copy(alpha = 0.65f * ringAlpha),
+                            radius = (size.minDimension / 2f) - strokeWidth,
+                            style = Stroke(
+                                width = strokeWidth,
+                                cap = StrokeCap.Round,
+                                pathEffect = PathEffect.dashPathEffect(
+                                    intervals = floatArrayOf(18f, 14f),
+                                    phase = dashPhase
+                                )
+                            )
+                        )
+                    }
+                }
+                Hero3DBadge(
+                    modifier = Modifier.size(152.dp),
+                    primaryColor = MaterialTheme.colorScheme.primary,
+                    secondaryColor = MaterialTheme.colorScheme.tertiary,
+                    isMonochrome = isTemporaryChat,
+                    badgeAlpha = badgeAlpha
+                )
+            }
             Spacer(modifier = Modifier.height(16.dp))
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1634,6 +1734,13 @@ private fun DrawerChatRow(
     onDelete: () -> Unit
 ) {
     val shape = RoundedCornerShape(18.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.975f else 1f,
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "drawer_row_scale"
+    )
     Surface(
         shape = shape,
         color = if (isSelected) {
@@ -1643,8 +1750,13 @@ private fun DrawerChatRow(
         },
         modifier = Modifier
             .fillMaxWidth()
+            .scale(scale)
             .clip(shape)
-            .clickable(onClick = onSelect)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onSelect
+            )
     ) {
         Row(
             modifier = Modifier

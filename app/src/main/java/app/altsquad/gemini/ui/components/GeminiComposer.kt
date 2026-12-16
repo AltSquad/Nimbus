@@ -17,6 +17,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,8 +47,8 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.EditNote
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.School
@@ -89,9 +91,9 @@ import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
 import app.altsquad.gemini.voice.VoiceInputController
 import coil.compose.AsyncImage
+import java.util.Locale
 
 private enum class ComposerActionMode {
-    LIVE,
     SEND,
     STOP
 }
@@ -153,13 +155,17 @@ fun GeminiComposer(
     isStreaming: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
-    onOpenLiveMode: () -> Unit,
+    activeGemName: String? = null,
+    onClearActiveGem: () -> Unit = {},
+    voiceLanguage: String = "auto",
+    voiceAutoSend: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val canSend = text.isNotBlank() || attachments.isNotEmpty()
     var showAttachSheet by remember { mutableStateOf(false) }
+    var pendingVoiceAutoSend by remember { mutableStateOf(false) }
 
     val voiceController = remember(context) { VoiceInputController(context) }
     DisposableEffect(voiceController) {
@@ -182,8 +188,20 @@ fun GeminiComposer(
         }
     }
 
+    LaunchedEffect(text, pendingVoiceAutoSend) {
+        if (pendingVoiceAutoSend && text.isNotBlank() && !isStreaming) {
+            pendingVoiceAutoSend = false
+            onSend()
+        }
+    }
+
     val startVoiceRecognition: () -> Unit = {
         textBeforeVoice = text
+        val resolvedLang = if (voiceLanguage.isBlank() || voiceLanguage.equals("auto", ignoreCase = true)) {
+            Locale.getDefault().toLanguageTag()
+        } else {
+            voiceLanguage
+        }
         voiceController.startListening(
             onFinalResult = { spoken ->
                 val cleaned = spoken.trim()
@@ -194,9 +212,13 @@ fun GeminiComposer(
                         "${textBeforeVoice.trimEnd()} $cleaned"
                     }
                     onTextChange(combined)
+                    if (voiceAutoSend) {
+                        pendingVoiceAutoSend = true
+                    }
                 }
             },
-            onError = { /* VoiceInputController resets listening state */ }
+            onError = { /* VoiceInputController resets listening state */ },
+            languageTag = resolvedLang
         )
     }
 
@@ -212,30 +234,42 @@ fun GeminiComposer(
         COMPOSER_TOOL_OPTIONS.firstOrNull { it.code == selectedToolMode }
     }
 
-    val actionMode = when {
-        isStreaming -> ComposerActionMode.STOP
-        canSend -> ComposerActionMode.SEND
-        else -> ComposerActionMode.LIVE
-    }
+    val actionMode = if (isStreaming) ComposerActionMode.STOP else ComposerActionMode.SEND
+    val actionEnabled = isStreaming || canSend
+
+    val actionInteractionSource = remember { MutableInteractionSource() }
+    val isActionPressed by actionInteractionSource.collectIsPressedAsState()
 
     val actionBgColor by animateColorAsState(
-        targetValue = when (actionMode) {
-            ComposerActionMode.STOP -> MaterialTheme.colorScheme.primary
-            ComposerActionMode.SEND -> MaterialTheme.colorScheme.primary
-            ComposerActionMode.LIVE -> MaterialTheme.colorScheme.primaryContainer
+        targetValue = when {
+            isStreaming -> MaterialTheme.colorScheme.primary
+            canSend -> MaterialTheme.colorScheme.primary
+            else -> MaterialTheme.colorScheme.surfaceContainerHighest
         },
         animationSpec = expressiveEffectsSpring(),
         label = "composer_action_bg"
     )
     val actionContentColor by animateColorAsState(
-        targetValue = when (actionMode) {
-            ComposerActionMode.STOP -> MaterialTheme.colorScheme.onPrimary
-            ComposerActionMode.SEND -> MaterialTheme.colorScheme.onPrimary
-            ComposerActionMode.LIVE -> MaterialTheme.colorScheme.onPrimaryContainer
+        targetValue = when {
+            isStreaming -> MaterialTheme.colorScheme.onPrimary
+            canSend -> MaterialTheme.colorScheme.onPrimary
+            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
         },
         animationSpec = expressiveEffectsSpring(),
         label = "composer_action_fg"
     )
+    val actionScale by animateFloatAsState(
+        targetValue = when {
+            isActionPressed && actionEnabled -> 0.90f
+            actionEnabled -> 1.0f
+            else -> 0.94f
+        },
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "composer_action_scale"
+    )
+
+    val micInteractionSource = remember { MutableInteractionSource() }
+    val isMicPressed by micInteractionSource.collectIsPressedAsState()
 
     val micBgColor by animateColorAsState(
         targetValue = if (isListening) {
@@ -256,10 +290,10 @@ fun GeminiComposer(
         label = "composer_mic_fg"
     )
     val micScale by animateFloatAsState(
-        targetValue = if (isListening) {
-            1.04f + (rmsLevel.coerceIn(0f, 10f) * 0.018f)
-        } else {
-            1f
+        targetValue = when {
+            isMicPressed -> 0.90f
+            isListening -> 1.04f + (rmsLevel.coerceIn(0f, 10f) * 0.018f)
+            else -> 1f
         },
         animationSpec = expressiveFastSpatialSpring(),
         label = "composer_mic_scale"
@@ -315,6 +349,55 @@ fun GeminiComposer(
                     }
                 }
             )
+        }
+
+        AnimatedVisibility(
+            visible = !activeGemName.isNullOrBlank(),
+            enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+            exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+        ) {
+            val gemLabel = activeGemName.orEmpty()
+            if (gemLabel.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Diamond,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = gemLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onClearActiveGem()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Отключить Gem-бота",
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         AnimatedVisibility(
@@ -453,7 +536,10 @@ fun GeminiComposer(
                             .size(38.dp)
                             .scale(micScale)
                             .clip(CircleShape)
-                            .clickable {
+                            .clickable(
+                                interactionSource = micInteractionSource,
+                                indication = null
+                            ) {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 if (isListening) {
                                     voiceController.stopListening()
@@ -488,18 +574,19 @@ fun GeminiComposer(
                         contentColor = actionContentColor,
                         modifier = Modifier
                             .size(40.dp)
+                            .scale(actionScale)
                             .clip(CircleShape)
-                            .clickable {
+                            .clickable(
+                                interactionSource = actionInteractionSource,
+                                indication = null,
+                                enabled = actionEnabled
+                            ) {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 when (actionMode) {
                                     ComposerActionMode.STOP -> onStop()
                                     ComposerActionMode.SEND -> {
                                         if (isListening) voiceController.stopListening()
                                         onSend()
-                                    }
-                                    ComposerActionMode.LIVE -> {
-                                        if (isListening) voiceController.stopListening()
-                                        onOpenLiveMode()
                                     }
                                 }
                             }
@@ -526,7 +613,6 @@ fun GeminiComposer(
                                 val (icon, desc) = when (mode) {
                                     ComposerActionMode.STOP -> Icons.Rounded.Stop to "Остановить генерацию"
                                     ComposerActionMode.SEND -> Icons.Rounded.ArrowUpward to "Отправить"
-                                    ComposerActionMode.LIVE -> Icons.Rounded.GraphicEq to "Режим Live"
                                 }
                                 Icon(
                                     imageVector = icon,
@@ -570,6 +656,13 @@ private fun ModePillItem(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.94f else 1f,
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "mode_pill_scale"
+    )
     val bgColor by animateColorAsState(
         targetValue = if (selected) {
             MaterialTheme.colorScheme.secondaryContainer
@@ -593,8 +686,13 @@ private fun ModePillItem(
         shape = RoundedCornerShape(999.dp),
         color = bgColor,
         modifier = Modifier
+            .scale(scale)
             .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
     ) {
         Text(
             text = label,

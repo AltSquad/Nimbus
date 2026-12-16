@@ -92,11 +92,59 @@ data class ChatSession(
 )
 
 @Serializable
+data class GemBot(
+    val id: String,
+    val name: String,
+    val description: String,
+    val instructions: String,
+    val isBuiltIn: Boolean = false
+)
+
+@Serializable
+data class UsageStats(
+    val dateKey: String = "",
+    val totalMessagesToday: Int = 0,
+    val proMessagesToday: Int = 0,
+    val imageGenToday: Int = 0,
+    val deepResearchToday: Int = 0,
+    val canvasToday: Int = 0,
+    val totalMessagesAllTime: Int = 0
+)
+
+@Serializable
+data class MemoryExportBundle(
+    val customInstructions: String = "",
+    val personalizationEnabled: Boolean = true,
+    val activeGemId: String? = null,
+    val customGems: List<GemBot> = emptyList(),
+    val usageStats: UsageStats = UsageStats(),
+    val sessions: List<ChatSession> = emptyList()
+)
+
+@Serializable
 data class AppSettings(
     val themeMode: String = "SYSTEM",
     val useDynamicColor: Boolean = true,
     val amoledBlack: Boolean = false,
     val selectedModelId: String = "default",
     val showThoughtsByDefault: Boolean = false,
-    val autoRotateCookies: Boolean = true
+    val autoRotateCookies: Boolean = true,
+    val customInstructions: String = "",
+    val personalizationEnabled: Boolean = true,
+    val activeGemId: String? = null,
+    val customGems: List<GemBot> = emptyList(),
+    val voiceLanguage: String = "auto",
+    val voiceAutoSend: Boolean = false,
+    val notificationsEnabled: Boolean = true,
+    val notifyOnLimitReset: Boolean = false,
+    val mediaHighQuality: Boolean = true,
+    val autoLoadImages: Boolean = true,
+    val openLinksInExternalBrowser: Boolean = true,
+    val saveHistory: Boolean = true,
+    val defaultTemporaryChat: Boolean = false,
+    val enhancedAnimations: Boolean = true,
+    val defaultThinkingLevel: Int? = null,
+    val notebookAutoSync: Boolean = false,
+    val deviceControlEnabled: Boolean = false,
+    val contactsAccessEnabled: Boolean = false
 )
