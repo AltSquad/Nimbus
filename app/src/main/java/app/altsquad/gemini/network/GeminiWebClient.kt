@@ -3,6 +3,8 @@ package app.altsquad.gemini.network
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.NetworkDebugLog
+import app.altsquad.gemini.data.RealUsageLimits
+import app.altsquad.gemini.data.UsageWindow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,8 +21,13 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
@@ -43,6 +50,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.time.Instant
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 class GeminiWebClient(private val cookieVault: CookieVault) {
@@ -503,6 +512,304 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             combined.contains("gemini 3")
     }
 
+    suspend fun fetchUsageLimits(): Result<RealUsageLimits> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = executeBatchRpc(
+                rpcId = RPC_USAGE_LIMITS,
+                payloadJson = "[]",
+                sourcePath = "/usage",
+                hlOverride = "ru"
+            )
+
+            val tuples = mutableListOf<ExtractedUsageTuple>()
+            val detectedPlans = mutableListOf<String>()
+            collectUsageData(payload, tuples, detectedPlans)
+
+            val planFromPayload = resolvePlanLabel(detectedPlans)
+            if (planFromPayload == "PRO" ||
+                planFromPayload == "ULTRA" ||
+                planFromPayload == "AI Plus" ||
+                planFromPayload == "Advanced"
+            ) {
+                _hasProSubscription.value = true
+            }
+            val resolvedPlan = planFromPayload ?: if (_hasProSubscription.value) "PRO" else "Free"
+
+            val deduplicated = deduplicateUsageTuples(tuples)
+            val nowSec = System.currentTimeMillis() / 1000L
+
+            val withTimestamps = deduplicated.filter { it.resetEpochSec != null }
+            val withoutTimestamps = deduplicated.filter { it.resetEpochSec == null }
+
+            var currentWindow: UsageWindow? = null
+            var weeklyWindow: UsageWindow? = null
+
+            if (withTimestamps.isNotEmpty()) {
+                val sortedByReset = withTimestamps.sortedBy { it.resetEpochSec!! }
+                val shortCandidates = sortedByReset.filter { (it.resetEpochSec!! - nowSec) <= SECONDS_IN_DAY }
+                val longCandidates = sortedByReset.filter { (it.resetEpochSec!! - nowSec) > SECONDS_IN_DAY }
+
+                currentWindow = shortCandidates.firstOrNull()?.toUsageWindow()
+                weeklyWindow = longCandidates.lastOrNull()?.toUsageWindow()
+
+                if (currentWindow == null && weeklyWindow != null && sortedByReset.size >= 2) {
+                    currentWindow = sortedByReset.first().toUsageWindow()
+                    weeklyWindow = sortedByReset.last().toUsageWindow()
+                } else if (weeklyWindow == null && currentWindow != null && sortedByReset.size >= 2) {
+                    currentWindow = sortedByReset.first().toUsageWindow()
+                    weeklyWindow = sortedByReset.last().toUsageWindow()
+                }
+            }
+
+            if (currentWindow == null && withoutTimestamps.isNotEmpty()) {
+                currentWindow = withoutTimestamps.first().toUsageWindow()
+            }
+            if (weeklyWindow == null && withoutTimestamps.size >= 2) {
+                weeklyWindow = withoutTimestamps[1].toUsageWindow()
+            }
+
+            RealUsageLimits(
+                planLabel = resolvedPlan,
+                currentWindow = currentWindow,
+                weeklyWindow = weeklyWindow,
+                fetchedAtMs = System.currentTimeMillis()
+            )
+        }
+    }
+
+    private data class ExtractedUsageTuple(
+        val percentUsed: Int,
+        val resetEpochSec: Long?,
+        val periodHint: Int?
+    ) {
+        fun toUsageWindow(): UsageWindow = UsageWindow(
+            percentUsed = percentUsed.coerceIn(0, 100),
+            resetEpochSeconds = resetEpochSec
+        )
+    }
+
+    private fun collectUsageData(
+        element: JsonElement,
+        tuples: MutableList<ExtractedUsageTuple>,
+        detectedPlans: MutableList<String>
+    ) {
+        when (element) {
+            is JsonPrimitive -> {
+                if (element.isString) {
+                    extractPlanToken(element.contentOrNull)?.let { detectedPlans.add(it) }
+                }
+            }
+
+            is JsonObject -> {
+                val pctPrimitive = (element["percentageUsed"]
+                    ?: element["percentUsed"]
+                    ?: element["fractionUsed"]) as? JsonPrimitive
+                val rawPct = pctPrimitive?.doubleOrNull
+                val isFractionKey = element.containsKey("fractionUsed") &&
+                    !element.containsKey("percentageUsed") &&
+                    !element.containsKey("percentUsed")
+
+                val resetEl = element["windowRefreshesAt"]
+                    ?: element["resetAt"]
+                    ?: element["resetEpochSeconds"]
+                    ?: element["resetsAt"]
+                val resetEpochSec = resetEl?.let { extractResetEpochSeconds(it) }
+
+                if (rawPct != null) {
+                    val percentUsed = normalizeUsagePercent(rawPct, preferFraction = isFractionKey)
+                    if (percentUsed != null) {
+                        val periodHint = (element["period"] as? JsonPrimitive)?.intOrNull
+                            ?: (element["windowType"] as? JsonPrimitive)?.intOrNull
+                        tuples.add(
+                            ExtractedUsageTuple(
+                                percentUsed = percentUsed,
+                                resetEpochSec = resetEpochSec,
+                                periodHint = periodHint
+                            )
+                        )
+                    }
+                }
+
+                for ((_, value) in element) {
+                    collectUsageData(value, tuples, detectedPlans)
+                }
+            }
+
+            is JsonArray -> {
+                val directTuple = tryExtractArrayUsageTuple(element)
+                if (directTuple != null) {
+                    tuples.add(directTuple)
+                }
+                for (child in element) {
+                    collectUsageData(child, tuples, detectedPlans)
+                }
+            }
+        }
+    }
+
+    private fun tryExtractArrayUsageTuple(array: JsonArray): ExtractedUsageTuple? {
+        if (array.size < 2) return null
+
+        var timestampIdx = -1
+        var resetEpochSec: Long? = null
+        for (i in array.indices) {
+            val child = array[i]
+            if (child is JsonArray) {
+                val ts = extractResetEpochSeconds(child)
+                if (ts != null) {
+                    timestampIdx = i
+                    resetEpochSec = ts
+                    break
+                }
+            }
+        }
+        if (timestampIdx < 0 || resetEpochSec == null) return null
+
+        // Canonical shape: [limit, fractionUsed, periodEnum, [[resetEpochSec, nanos]]]
+        if (timestampIdx >= 3) {
+            val fractionPrim = array[1] as? JsonPrimitive
+            val rawFraction = fractionPrim?.takeIf { !it.isString }?.doubleOrNull
+            val percent = rawFraction?.let { normalizeUsagePercent(it, preferFraction = true) }
+            if (percent != null) {
+                val periodHint = (array[2] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+                return ExtractedUsageTuple(
+                    percentUsed = percent,
+                    resetEpochSec = resetEpochSec,
+                    periodHint = periodHint
+                )
+            }
+        }
+
+        // General fallback: find numeric fraction in 0.0..1.0 or >1.0..100.0 in the same array
+        val numericCandidates = mutableListOf<Pair<Int, Double>>()
+        for (i in array.indices) {
+            if (i == timestampIdx) continue
+            val prim = array[i] as? JsonPrimitive ?: continue
+            if (prim.isString) continue
+            val d = prim.doubleOrNull ?: continue
+            if (d.isFinite() && d in 0.0..100.0) {
+                numericCandidates.add(i to d)
+            }
+        }
+        if (numericCandidates.isEmpty()) return null
+
+        val chosen = numericCandidates.firstOrNull { (_, v) -> v > 0.0 && v < 1.0 }
+            ?: numericCandidates.firstOrNull { (idx, v) -> idx == 1 && v in 0.0..1.0 }
+            ?: numericCandidates.firstOrNull { (_, v) -> v in 0.0..1.0 }
+            ?: numericCandidates.firstOrNull { (_, v) -> v > 1.0 && v <= 100.0 }
+            ?: return null
+
+        val percent = normalizeUsagePercent(chosen.second, preferFraction = true) ?: return null
+        val periodHint = numericCandidates
+            .firstOrNull { (idx, v) -> idx != chosen.first && idx < timestampIdx && v == v.roundToInt().toDouble() }
+            ?.second?.roundToInt()
+
+        return ExtractedUsageTuple(
+            percentUsed = percent,
+            resetEpochSec = resetEpochSec,
+            periodHint = periodHint
+        )
+    }
+
+    private fun extractResetEpochSeconds(element: JsonElement): Long? {
+        return when (element) {
+            is JsonPrimitive -> {
+                val rawLong = element.longOrNull
+                if (rawLong != null) {
+                    return normalizeEpochSeconds(rawLong)
+                }
+                val text = element.contentOrNull?.trim().orEmpty()
+                if (text.isEmpty()) return null
+                text.toLongOrNull()?.let { normalizeEpochSeconds(it) }
+                    ?: runCatching { Instant.parse(text).epochSecond }
+                        .getOrNull()
+                        ?.takeIf { it in MIN_VALID_USAGE_EPOCH_SEC..MAX_VALID_USAGE_EPOCH_SEC }
+            }
+
+            is JsonArray -> {
+                if (element.isEmpty()) return null
+                val first = element[0]
+                if (first is JsonPrimitive && !first.isString) {
+                    val epoch = first.longOrNull?.let { normalizeEpochSeconds(it) }
+                    if (epoch != null) {
+                        if (element.size == 1) return epoch
+                        if (element.size == 2) {
+                            val second = element[1]
+                            val validSecond = second is JsonNull ||
+                                (second is JsonPrimitive && !second.isString && (second.longOrNull ?: -1L) in 0L..1_000_000_000L)
+                            if (validSecond) return epoch
+                        }
+                    }
+                }
+                if (element.size == 1 && first is JsonArray) {
+                    return extractResetEpochSeconds(first)
+                }
+                null
+            }
+
+            is JsonObject -> {
+                val sec = (element["seconds"] as? JsonPrimitive)?.longOrNull
+                    ?: (element["epochSeconds"] as? JsonPrimitive)?.longOrNull
+                sec?.let { normalizeEpochSeconds(it) }
+            }
+        }
+    }
+
+    private fun normalizeEpochSeconds(raw: Long): Long? {
+        val normalized = if (raw in 1_700_000_000_000L..2_500_000_000_000L) raw / 1000L else raw
+        return normalized.takeIf { it in MIN_VALID_USAGE_EPOCH_SEC..MAX_VALID_USAGE_EPOCH_SEC }
+    }
+
+    private fun normalizeUsagePercent(value: Double, preferFraction: Boolean): Int? {
+        if (!value.isFinite() || value < 0.0 || value > 100.0) return null
+        return when {
+            preferFraction && value in 0.0..1.0 -> (value * 100.0).roundToInt().coerceIn(0, 100)
+            !preferFraction && value > 0.0 && value < 1.0 -> (value * 100.0).roundToInt().coerceIn(0, 100)
+            else -> value.roundToInt().coerceIn(0, 100)
+        }
+    }
+
+    private fun extractPlanToken(raw: String?): String? {
+        val text = raw?.trim() ?: return null
+        if (text.isEmpty() || text.length > 48) return null
+        if (text.startsWith("http://", ignoreCase = true) || text.startsWith("https://", ignoreCase = true)) {
+            return null
+        }
+        return when {
+            PLAN_ULTRA_REGEX.containsMatchIn(text) -> "ULTRA"
+            PLAN_PRO_REGEX.containsMatchIn(text) -> "PRO"
+            PLAN_ADVANCED_REGEX.containsMatchIn(text) -> "Advanced"
+            PLAN_AI_PLUS_REGEX.containsMatchIn(text) -> "AI Plus"
+            PLAN_PLUS_REGEX.containsMatchIn(text) -> "AI Plus"
+            else -> null
+        }
+    }
+
+    private fun resolvePlanLabel(candidates: List<String>): String? {
+        if (candidates.isEmpty()) return null
+        val priority = listOf("ULTRA", "PRO", "Advanced", "AI Plus")
+        return priority.firstOrNull { it in candidates } ?: candidates.firstOrNull()
+    }
+
+    private fun deduplicateUsageTuples(tuples: List<ExtractedUsageTuple>): List<ExtractedUsageTuple> {
+        val byReset = LinkedHashMap<Long, ExtractedUsageTuple>()
+        val withoutReset = mutableListOf<ExtractedUsageTuple>()
+        for (tuple in tuples) {
+            val ts = tuple.resetEpochSec
+            if (ts != null) {
+                val existing = byReset[ts]
+                if (existing == null || (existing.percentUsed == 0 && tuple.percentUsed > 0)) {
+                    byReset[ts] = tuple
+                }
+            } else {
+                if (withoutReset.none { it.percentUsed == tuple.percentUsed && it.periodHint == tuple.periodHint }) {
+                    withoutReset.add(tuple)
+                }
+            }
+        }
+        return byReset.values.toList() + withoutReset
+    }
+
     suspend fun listChats(limit: Int = 25): Result<List<RemoteChatSummary>> = withContext(Dispatchers.IO) {
         runCatching {
             val clampedLimit = limit.coerceIn(1, 100)
@@ -922,12 +1229,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         }
     }
 
-    private suspend fun executeBatchRpc(rpcId: String, payloadJson: String): JsonElement {
+    private suspend fun executeBatchRpc(
+        rpcId: String,
+        payloadJson: String,
+        sourcePath: String = "/app",
+        hlOverride: String? = null
+    ): JsonElement {
         ensureSessionReady()
         val activeAt = snlm0e
             ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
 
-        val url = buildBatchExecuteUrl(rpcId)
+        val url = buildBatchExecuteUrl(rpcId, sourcePath = sourcePath, hlOverride = hlOverride)
         val fReq = json.encodeToString(
             buildJsonArray {
                 add(
@@ -1199,11 +1511,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         )
     }
 
-    private fun buildBatchExecuteUrl(rpcId: String): String {
+    private fun buildBatchExecuteUrl(
+        rpcId: String,
+        sourcePath: String = "/app",
+        hlOverride: String? = null
+    ): String {
         val builder = BATCH_EXECUTE_URL.toHttpUrl().newBuilder()
             .addQueryParameter("rpcids", rpcId)
-            .addQueryParameter("source-path", "/app")
-            .addQueryParameter("hl", hl)
+            .addQueryParameter("source-path", sourcePath)
+            .addQueryParameter("hl", hlOverride?.takeIf { it.isNotBlank() } ?: hl)
             .addQueryParameter("_reqid", nextReqId().toString())
             .addQueryParameter("rt", "c")
         bl?.takeIf { it.isNotBlank() }?.let { builder.addQueryParameter("bl", it) }
@@ -1306,9 +1622,20 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val COOKIE_ROTATION_MIN_INTERVAL_MS = 60_000L
 
         private const val RPC_DISCOVER_MODELS = "otAQ7b"
+        private const val RPC_USAGE_LIMITS = "jSf9Qc"
         private const val RPC_LIST_CHATS = "MaZiqc"
         private const val RPC_LOAD_CHAT = "hNvQHb"
         private const val RPC_DELETE_CHAT = "GzXR5e"
+
+        private const val MIN_VALID_USAGE_EPOCH_SEC = 1_700_000_000L
+        private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L
+        private const val SECONDS_IN_DAY = 86_400L
+
+        private val PLAN_ULTRA_REGEX = Regex("\bultra\b", RegexOption.IGNORE_CASE)
+        private val PLAN_PRO_REGEX = Regex("\bpro\b", RegexOption.IGNORE_CASE)
+        private val PLAN_ADVANCED_REGEX = Regex("\badvanced\b", RegexOption.IGNORE_CASE)
+        private val PLAN_AI_PLUS_REGEX = Regex("\bai\s+plus\b", RegexOption.IGNORE_CASE)
+        private val PLAN_PLUS_REGEX = Regex("\bplus\b", RegexOption.IGNORE_CASE)
 
         private val REGEX_SNLM0E = Regex("\"SNlM0e\":\\s*\"(.*?)\"")
         private val REGEX_CFB2H = Regex("\"cfb2h\":\\s*\"(.*?)\"")

@@ -47,7 +47,8 @@ fun Hero3DBadge(
     secondaryColor: Color = MaterialTheme.colorScheme.tertiary,
     surfaceColor: Color = MaterialTheme.colorScheme.surface,
     isMonochrome: Boolean = false,
-    badgeAlpha: Float = 1f
+    badgeAlpha: Float = 1f,
+    showDashedOutline: Boolean = false
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -58,7 +59,13 @@ fun Hero3DBadge(
 
     val badgeView = remember(context) {
         Hero3DTextureView(context).apply {
-            setColors(effectivePrimary, effectiveSecondary, effectiveSurface, clampedAlpha)
+            setColors(
+                effectivePrimary,
+                effectiveSecondary,
+                effectiveSurface,
+                clampedAlpha,
+                showDashedOutline
+            )
         }
     }
 
@@ -83,9 +90,15 @@ fun Hero3DBadge(
 
     AndroidView(
         factory = { badgeView },
-        modifier = modifier.graphicsLayer { alpha = clampedAlpha },
+        modifier = modifier.graphicsLayer { alpha = if (showDashedOutline) 1f else clampedAlpha },
         update = { view ->
-            view.setColors(effectivePrimary, effectiveSecondary, effectiveSurface, clampedAlpha)
+            view.setColors(
+                effectivePrimary,
+                effectiveSecondary,
+                effectiveSurface,
+                clampedAlpha,
+                showDashedOutline
+            )
         }
     )
 }
@@ -117,8 +130,14 @@ private class Hero3DTextureView(context: Context) :
         surfaceTextureListener = this
     }
 
-    fun setColors(primary: Color, secondary: Color, surface: Color, alpha: Float = 1f) {
-        renderer.updateColors(primary, secondary, surface, alpha)
+    fun setColors(
+        primary: Color,
+        secondary: Color,
+        surface: Color,
+        alpha: Float = 1f,
+        showDashedOutline: Boolean = false
+    ) {
+        renderer.updateColors(primary, secondary, surface, alpha, showDashedOutline)
     }
 
     fun startInteractiveSession() {
@@ -488,6 +507,7 @@ private class Nimbus3DRenderer(private val context: Context) {
     private val mvpMatrix = FloatArray(16)
 
     private var program = 0
+    private var outlineProgram = 0
     private var vboId = 0
     private var flecksTexId = 0
     private var vertexCount = 0
@@ -509,6 +529,13 @@ private class Nimbus3DRenderer(private val context: Context) {
     private var uSpec2Loc = -1
     private var uNormalSpecLoc = -1
 
+    // Outline shader attribute & uniform locations
+    private var outlinePositionLoc = -1
+    private var outlineNormalLoc = -1
+    private var outlineMvpMatrixLoc = -1
+    private var outlineTimeLoc = -1
+    private var outlineAlphaLoc = -1
+
     // Volatile theme colors updated from Compose thread
     @Volatile private var primaryR = 0.56f
     @Volatile private var primaryG = 0.72f
@@ -522,6 +549,7 @@ private class Nimbus3DRenderer(private val context: Context) {
     @Volatile private var surfaceG = 0.08f
     @Volatile private var surfaceB = 0.10f
     @Volatile private var badgeAlpha = 1f
+    @Volatile private var showDashedOutline = false
 
     // Physical tilt spring state
     @Volatile private var sensorTargetYaw = 0f
@@ -546,7 +574,13 @@ private class Nimbus3DRenderer(private val context: Context) {
     private var xOffset = 0f
     private var cameraZ = 3.55f
 
-    fun updateColors(primary: Color, secondary: Color, surface: Color, alpha: Float = 1f) {
+    fun updateColors(
+        primary: Color,
+        secondary: Color,
+        surface: Color,
+        alpha: Float = 1f,
+        showDashedOutline: Boolean = false
+    ) {
         primaryR = primary.red
         primaryG = primary.green
         primaryB = primary.blue
@@ -560,6 +594,7 @@ private class Nimbus3DRenderer(private val context: Context) {
         surfaceB = surface.blue
 
         badgeAlpha = alpha.coerceIn(0f, 1f)
+        this.showDashedOutline = showDashedOutline
     }
 
     fun setSensorTarget(yawDeg: Float, pitchDeg: Float) {
@@ -695,6 +730,32 @@ private class Nimbus3DRenderer(private val context: Context) {
         Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, worldMatrix, 0)
         Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, mvpMatrix, 0)
 
+        val stride = 8 * 4 // 3 pos + 3 normal + 2 uv floats
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboId)
+
+        if (showDashedOutline && outlineProgram != 0) {
+            GLES20.glEnable(GLES20.GL_CULL_FACE)
+            GLES20.glCullFace(GLES20.GL_FRONT)
+            GLES20.glDepthMask(true)
+
+            GLES20.glUseProgram(outlineProgram)
+            GLES20.glUniformMatrix4fv(outlineMvpMatrixLoc, 1, false, mvpMatrix, 0)
+            GLES20.glUniform1f(outlineTimeLoc, elapsedSec)
+            GLES20.glUniform1f(outlineAlphaLoc, enterAlpha)
+
+            GLES20.glEnableVertexAttribArray(outlinePositionLoc)
+            GLES20.glVertexAttribPointer(outlinePositionLoc, 3, GLES20.GL_FLOAT, false, stride, 0)
+
+            GLES20.glEnableVertexAttribArray(outlineNormalLoc)
+            GLES20.glVertexAttribPointer(outlineNormalLoc, 3, GLES20.GL_FLOAT, false, stride, 3 * 4)
+
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertexCount)
+
+            GLES20.glDisableVertexAttribArray(outlinePositionLoc)
+            GLES20.glDisableVertexAttribArray(outlineNormalLoc)
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+        }
+
         GLES20.glUseProgram(program)
 
         GLES20.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, mvpMatrix, 0)
@@ -716,9 +777,6 @@ private class Nimbus3DRenderer(private val context: Context) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flecksTexId)
         GLES20.glUniform1i(uNormalMapLoc, 0)
-
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboId)
-        val stride = 8 * 4 // 3 pos + 3 normal + 2 uv floats
 
         GLES20.glEnableVertexAttribArray(aPositionLoc)
         GLES20.glVertexAttribPointer(aPositionLoc, 3, GLES20.GL_FLOAT, false, stride, 0)
@@ -749,6 +807,10 @@ private class Nimbus3DRenderer(private val context: Context) {
         if (program != 0) {
             GLES20.glDeleteProgram(program)
             program = 0
+        }
+        if (outlineProgram != 0) {
+            GLES20.glDeleteProgram(outlineProgram)
+            outlineProgram = 0
         }
         vertexCount = 0
     }
@@ -787,6 +849,30 @@ private class Nimbus3DRenderer(private val context: Context) {
         uSpec1Loc = GLES20.glGetUniformLocation(prog, "u_Spec1")
         uSpec2Loc = GLES20.glGetUniformLocation(prog, "u_Spec2")
         uNormalSpecLoc = GLES20.glGetUniformLocation(prog, "u_NormalSpec")
+
+        val outlineVs = compileShader(GLES20.GL_VERTEX_SHADER, OUTLINE_VERTEX_SHADER)
+        val outlineFs = compileShader(GLES20.GL_FRAGMENT_SHADER, OUTLINE_FRAGMENT_SHADER)
+        val outProg = GLES20.glCreateProgram()
+        GLES20.glAttachShader(outProg, outlineVs)
+        GLES20.glAttachShader(outProg, outlineFs)
+        GLES20.glLinkProgram(outProg)
+        GLES20.glDeleteShader(outlineVs)
+        GLES20.glDeleteShader(outlineFs)
+
+        val outlineLinkStatus = IntArray(1)
+        GLES20.glGetProgramiv(outProg, GLES20.GL_LINK_STATUS, outlineLinkStatus, 0)
+        if (outlineLinkStatus[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(outProg)
+            GLES20.glDeleteProgram(outProg)
+            throw RuntimeException("Hero3DBadge outline shader link failed: $log")
+        }
+
+        outlineProgram = outProg
+        outlinePositionLoc = GLES20.glGetAttribLocation(outProg, "a_Position")
+        outlineNormalLoc = GLES20.glGetAttribLocation(outProg, "a_Normal")
+        outlineMvpMatrixLoc = GLES20.glGetUniformLocation(outProg, "u_MVPMatrix")
+        outlineTimeLoc = GLES20.glGetUniformLocation(outProg, "u_Time")
+        outlineAlphaLoc = GLES20.glGetUniformLocation(outProg, "u_Alpha")
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -942,6 +1028,42 @@ private class Nimbus3DRenderer(private val context: Context) {
                     + rimGlow;
 
                 gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0) * u_Alpha, u_Alpha);
+            }
+        """
+
+        private const val OUTLINE_VERTEX_SHADER = """
+            uniform mat4 u_MVPMatrix;
+            attribute vec3 a_Position;
+            attribute vec3 a_Normal;
+
+            varying vec3 v_LocalPos;
+
+            void main() {
+                vec3 normalDir = length(a_Normal) > 0.0001 ? normalize(a_Normal) : vec3(0.0, 0.0, 1.0);
+                vec3 extruded = a_Position + normalDir * 0.055;
+                v_LocalPos = a_Position;
+                gl_Position = u_MVPMatrix * vec4(extruded, 1.0);
+            }
+        """
+
+        private const val OUTLINE_FRAGMENT_SHADER = """
+            precision highp float;
+
+            uniform float u_Time;
+            uniform float u_Alpha;
+
+            varying vec3 v_LocalPos;
+
+            void main() {
+                float angle = length(v_LocalPos.xy) > 0.0001 ? atan(v_LocalPos.y, v_LocalPos.x) : 0.0;
+                float linearCoord = (v_LocalPos.x * 1.15 - v_LocalPos.y * 0.95) * 14.0;
+                float phase = angle * 16.0 + linearCoord * 0.55 - u_Time * 1.6;
+                float dash = smoothstep(-0.15, 0.15, sin(phase));
+                if (dash < 0.5) {
+                    discard;
+                }
+                float alpha = 0.78 * u_Alpha;
+                gl_FragColor = vec4(vec3(0.72, 0.76, 0.82) * alpha, alpha);
             }
         """
     }
