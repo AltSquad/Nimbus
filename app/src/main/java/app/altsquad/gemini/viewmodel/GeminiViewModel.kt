@@ -14,6 +14,8 @@ import app.altsquad.gemini.data.ChatAttachment
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeminiNotebook
+import app.altsquad.gemini.data.LibraryDocument
+import app.altsquad.gemini.data.LibraryMediaItem
 import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.MemoryExportBundle
@@ -87,6 +89,9 @@ data class GeminiUiState(
     val replyingToQuote: String? = null,
     val notebooks: List<GeminiNotebook> = emptyList(),
     val isLoadingNotebooks: Boolean = false,
+    val libraryDocuments: List<LibraryDocument> = emptyList(),
+    val libraryMedia: List<LibraryMediaItem> = emptyList(),
+    val isLoadingLibrary: Boolean = false,
     val editingMessage: ChatMessage? = null,
     val snackbarMessage: String? = null,
     val canNavigateBackFromAuth: Boolean = false
@@ -828,6 +833,45 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun refreshLibrary(silent: Boolean = false) {
+        if (_uiState.value.isGuestMode) {
+            if (!silent) showSnackbar("Библиотека доступна после входа в аккаунт Google")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingLibrary = true) }
+            val result = webClient.fetchServerLibrary(count = 40)
+            result.onSuccess { data ->
+                val mediaCids = data.media.mapNotNull { it.conversationId }.toSet()
+                val docCids = data.documents.mapNotNull { it.conversationId }.toSet()
+                _uiState.update { state ->
+                    val taggedSessions = state.sessions.map { sess ->
+                        val cid = sess.cid
+                        if (cid != null) {
+                            sess.copy(
+                                hasServerMedia = sess.hasServerMedia || cid in mediaCids,
+                                hasServerCanvas = sess.hasServerCanvas || cid in docCids
+                            )
+                        } else {
+                            sess
+                        }
+                    }
+                    state.copy(
+                        sessions = taggedSessions,
+                        libraryDocuments = data.documents,
+                        libraryMedia = data.media,
+                        isLoadingLibrary = false
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingLibrary = false) }
+                if (!silent) {
+                    showSnackbar(err.message ?: "Не удалось загрузить библиотеку")
+                }
+            }
+        }
+    }
+
     fun refreshNotebooks() {
         if (_uiState.value.isGuestMode) {
             showSnackbar("Блокноты доступны после входа в аккаунт Google")
@@ -1375,6 +1419,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                     taskStatus = chunk.taskStatus ?: msg.taskStatus,
                                     taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else msg.taskSteps,
                                     browserUrl = chunk.browserUrl ?: msg.browserUrl,
+                                    browserScreenshotUrl = chunk.browserScreenshotUrl ?: msg.browserScreenshotUrl,
                                     rcid = chunk.rcid ?: msg.rcid,
                                     turnRid = chunk.rid ?: msg.turnRid,
                                     turnRcid = chunk.rcid ?: msg.turnRcid,
