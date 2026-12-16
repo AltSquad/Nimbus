@@ -1,6 +1,8 @@
 package app.altsquad.gemini.ui.screens
 
+import android.content.Intent
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.Assistant
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -54,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.altsquad.gemini.data.AppSettings
@@ -101,6 +105,7 @@ fun SettingsScreen(
     onAutoRotateChange: (Boolean) -> Unit,
     onOpenDebugLog: () -> Unit
 ) {
+    val context = LocalContext.current
     var showSignOutDialog by remember { mutableStateOf(false) }
     val currentTheme = ThemeMode.fromString(settings.themeMode)
     val supportsDynamicColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -314,6 +319,31 @@ fun SettingsScreen(
                     subtitle = "Периодически продлевать сессию каждые 10 минут",
                     checked = settings.autoRotateCookies,
                     onCheckedChange = onAutoRotateChange
+                )
+            }
+
+            SettingsGroup(title = "Система") {
+                SettingsActionCard(
+                    position = SegmentedPosition.SINGLE,
+                    icon = Icons.Rounded.Assistant,
+                    title = "ИИ-помощник по умолчанию",
+                    subtitle = "Назначить Gemini помощником системы для быстрого вызова",
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+                            }
+                        }
+                    }
                 )
             }
 

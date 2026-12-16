@@ -58,6 +58,13 @@ data class GeneratedImage(
 )
 
 @Serializable
+data class CanvasArtifact(
+    val title: String,
+    val language: String = "html",
+    val content: String
+)
+
+@Serializable
 data class ChatMessage(
     val id: String,
     val isUser: Boolean,
@@ -65,6 +72,7 @@ data class ChatMessage(
     val thoughts: String? = null,
     val attachments: List<ChatAttachment> = emptyList(),
     val generatedImages: List<GeneratedImage> = emptyList(),
+    val canvasArtifact: CanvasArtifact? = null,
     val timestamp: Long = System.currentTimeMillis(),
     val isStreaming: Boolean = false,
     val isError: Boolean = false,

@@ -1,5 +1,6 @@
 package app.altsquad.gemini.network
 
+import app.altsquad.gemini.data.CanvasArtifact
 import app.altsquad.gemini.data.GeneratedImage
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -41,6 +42,27 @@ internal object GeminiFrameParser {
 
     private val CARD_CONTENT_REGEX = Regex("^https?://googleusercontent\\.com/card_content/\\d+")
     private val PLACEHOLDER_URL_REGEX = Regex("https?://googleusercontent\\.com/(?:\\w+/)+\\d+\\n*")
+    private val IMMERSIVE_CHIP_REGEX = Regex(
+        "https?://googleusercontent\\.com/immersive_entry_chip/\\d+\\n*",
+        RegexOption.IGNORE_CASE
+    )
+    private val IMAGE_TAG_REGEX = Regex(
+        "<Image\\b[^>]*?/?>",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val IMMERSIVE_TAG_REGEX = Regex(
+        "<Immersive\\b[^>]*?/?>",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val EXCESS_NEWLINES_REGEX = Regex("\\n{3,}")
+    private val CODE_FENCE_REGEX = Regex(
+        "```([a-zA-Z0-9_+\\-#.]*)\\s*\\n([\\s\\S]*?)\\n```"
+    )
+    private val HTML_TITLE_REGEX = Regex(
+        "<title>(.*?)</title>",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+
     private const val XSSI_PREFIX = ")]}'"
     private const val MAX_MULTILINE_BUFFER_CHARS = 2 * 1024 * 1024
 
@@ -202,6 +224,7 @@ internal object GeminiFrameParser {
             rcid = parsedCandidate?.rcid,
             contextToken = contextToken,
             generatedImages = parsedCandidate?.generatedImages.orEmpty(),
+            canvasArtifact = parsedCandidate?.canvasArtifact,
             isComplete = parsedCandidate?.isComplete == true
         )
     }
@@ -216,20 +239,37 @@ internal object GeminiFrameParser {
                 rawText = fallback
             }
         }
-        val cleanedText = PLACEHOLDER_URL_REGEX.replace(rawText, "")
 
+        val cleanedText = cleanMessageText(rawText)
         val thoughts = candidate.arrAt(37)?.arrAt(0)?.strAt(0)?.takeIf { it.isNotBlank() }
         val isComplete = candidate.arrAt(8)?.intAt(0) == 2
 
-        val images = extractImages(candidate.getOrNull(12))
+        val richContent = candidate.getOrNull(12)
+        val images = extractImages(richContent)
+        val canvasArtifact = extractCanvasArtifact(
+            richContent = richContent,
+            rawText = rawText,
+            cleanedText = cleanedText
+        )
 
         return ParsedCandidate(
             rcid = rcid,
             text = cleanedText,
             thoughts = thoughts,
             generatedImages = images,
+            canvasArtifact = canvasArtifact,
             isComplete = isComplete
         )
+    }
+
+    private fun cleanMessageText(rawText: String): String {
+        if (rawText.isEmpty()) return ""
+        var text = IMAGE_TAG_REGEX.replace(rawText, "")
+        text = IMMERSIVE_TAG_REGEX.replace(text, "")
+        text = IMMERSIVE_CHIP_REGEX.replace(text, "")
+        text = PLACEHOLDER_URL_REGEX.replace(text, "")
+        text = EXCESS_NEWLINES_REGEX.replace(text, "\n\n")
+        return text.trim()
     }
 
     fun extractImages(richContent: JsonElement?): List<GeneratedImage> {
@@ -246,6 +286,9 @@ internal object GeminiFrameParser {
         val generatedField = sparseField(richContent, arrayIndex = 7, objectKey = "8")
         parseGeneratedImages(generatedField, images, seenUrls)
 
+        // Recursive fallback scan over candidate[12] for any real googleusercontent image URLs
+        collectGoogleUserContentImages(richContent, images, seenUrls)
+
         return images
     }
 
@@ -259,7 +302,7 @@ internal object GeminiFrameParser {
             val entry = entryEl as? JsonArray ?: continue
             val inner = entry.arrAt(0)
             val url = inner?.strAt(0) ?: entry.strAt(0) ?: continue
-            if (!isValidImageUrl(url) || !seenUrls.add(url)) continue
+            if (!isDownloadableImageUrl(url) || !seenUrls.add(url)) continue
             val title = entry.arrAt(7)?.strAt(0)
                 ?: entry.strAt(1)
                 ?: ""
@@ -280,12 +323,15 @@ internal object GeminiFrameParser {
         for (entryEl in items) {
             val entry = entryEl as? JsonArray ?: continue
             val node0 = entry.arrAt(0)
-            val url = node0?.arrAt(3)?.strAt(3)
-                ?: node0?.arrAt(3)?.strAt(0)
-                ?: entry.arrAt(3)?.strAt(3)
-                ?: findFirstImageUrl(entry)
-                ?: continue
-            if (!isValidImageUrl(url) || !seenUrls.add(url)) continue
+            val candidateUrls = listOfNotNull(
+                node0?.arrAt(3)?.strAt(3),
+                node0?.arrAt(3)?.strAt(0),
+                entry.arrAt(3)?.strAt(3),
+                findFirstGoogleImageUrl(entry),
+                findFirstImageUrl(entry)
+            )
+            val url = candidateUrls.firstOrNull { isDownloadableImageUrl(it) } ?: continue
+            if (!seenUrls.add(url)) continue
 
             val alt = node0?.strAt(6)
                 ?: entry.arrAt(3)?.strAt(5)
@@ -298,9 +344,233 @@ internal object GeminiFrameParser {
         }
     }
 
+    private fun collectGoogleUserContentImages(
+        element: JsonElement,
+        out: MutableList<GeneratedImage>,
+        seenUrls: MutableSet<String>
+    ) {
+        when (element) {
+            is JsonPrimitive -> {
+                val url = element.contentOrNull ?: return
+                if (isGoogleUserContentImageUrl(url) && seenUrls.add(url)) {
+                    out.add(GeneratedImage(url = url, title = "", alt = ""))
+                }
+            }
+            is JsonArray -> {
+                for (child in element) {
+                    collectGoogleUserContentImages(child, out, seenUrls)
+                }
+            }
+            is JsonObject -> {
+                for (child in element.values) {
+                    collectGoogleUserContentImages(child, out, seenUrls)
+                }
+            }
+        }
+    }
+
+    private fun extractCanvasArtifact(
+        richContent: JsonElement?,
+        rawText: String,
+        cleanedText: String
+    ): CanvasArtifact? {
+        if (richContent != null && richContent !is JsonNull) {
+            findImmersiveArtifactInJson(richContent)?.let { return it }
+        }
+
+        val hasImmersiveHint = IMMERSIVE_TAG_REGEX.containsMatchIn(rawText) ||
+            IMMERSIVE_CHIP_REGEX.containsMatchIn(rawText)
+
+        var bestBlock: Pair<String, String>? = null
+        for (match in CODE_FENCE_REGEX.findAll(cleanedText)) {
+            val lang = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            val code = match.groupValues.getOrNull(2)?.trim().orEmpty()
+            val minLen = if (hasImmersiveHint) 80 else 200
+            if (code.length > minLen) {
+                val isWebOrRichCode = lang.equals("html", ignoreCase = true) ||
+                    lang.equals("htm", ignoreCase = true) ||
+                    lang.equals("svg", ignoreCase = true) ||
+                    lang.equals("css", ignoreCase = true) ||
+                    lang.equals("js", ignoreCase = true) ||
+                    lang.equals("javascript", ignoreCase = true) ||
+                    lang.equals("tsx", ignoreCase = true) ||
+                    lang.equals("jsx", ignoreCase = true) ||
+                    code.contains("<!DOCTYPE html", ignoreCase = true) ||
+                    code.contains("<html", ignoreCase = true) ||
+                    code.contains("<svg", ignoreCase = true)
+
+                if (hasImmersiveHint || isWebOrRichCode) {
+                    if (bestBlock == null || code.length > bestBlock.second.length) {
+                        bestBlock = lang to code
+                    }
+                }
+            }
+        }
+
+        if (bestBlock != null) {
+            val (rawLang, code) = bestBlock
+            val normalizedLang = normalizeLanguage(rawLang, code)
+            val title = inferCanvasTitle(code, normalizedLang)
+            return CanvasArtifact(
+                title = title,
+                language = normalizedLang,
+                content = code
+            )
+        }
+
+        return null
+    }
+
+    private fun findImmersiveArtifactInJson(element: JsonElement): CanvasArtifact? {
+        when (element) {
+            is JsonArray -> {
+                // Check if this array directly contains a substantial HTML/SVG/code payload
+                var bestCode: String? = null
+                var candidateTitle: String? = null
+                var candidateLang: String? = null
+
+                for (child in element) {
+                    val str = (child as? JsonPrimitive)?.contentOrNull ?: continue
+                    if (looksLikeCanvasPayload(str)) {
+                        if (bestCode == null || str.length > bestCode.length) {
+                            bestCode = str
+                        }
+                    } else if (candidateLang == null && isKnownLanguageTag(str)) {
+                        candidateLang = str.lowercase()
+                    } else if (candidateTitle == null && looksLikeArtifactTitle(str)) {
+                        candidateTitle = str.trim()
+                    }
+                }
+
+                if (bestCode != null) {
+                    val lang = normalizeLanguage(candidateLang.orEmpty(), bestCode)
+                    val title = candidateTitle ?: inferCanvasTitle(bestCode, lang)
+                    return CanvasArtifact(
+                        title = title,
+                        language = lang,
+                        content = bestCode.trim()
+                    )
+                }
+
+                for (child in element) {
+                    val nested = findImmersiveArtifactInJson(child)
+                    if (nested != null) return nested
+                }
+            }
+            is JsonObject -> {
+                for (child in element.values) {
+                    val nested = findImmersiveArtifactInJson(child)
+                    if (nested != null) return nested
+                }
+            }
+            else -> Unit
+        }
+        return null
+    }
+
+    private fun looksLikeCanvasPayload(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.length < 180) return false
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return false
+        if (trimmed.contains("<!DOCTYPE html", ignoreCase = true) ||
+            trimmed.contains("<html", ignoreCase = true) ||
+            (trimmed.contains("<svg", ignoreCase = true) && trimmed.contains("</svg>", ignoreCase = true))
+        ) {
+            return true
+        }
+        val lineCount = trimmed.count { it == '\n' } + 1
+        val hasCodeMarkers = trimmed.contains("function ") ||
+            trimmed.contains("const ") ||
+            trimmed.contains("class ") ||
+            trimmed.contains("import ") ||
+            trimmed.contains("def ") ||
+            trimmed.contains("fun ")
+        return lineCount >= 8 && hasCodeMarkers
+    }
+
+    private fun isKnownLanguageTag(raw: String): Boolean {
+        val lower = raw.trim().lowercase()
+        return lower in setOf(
+            "html", "htm", "svg", "css", "js", "javascript", "ts", "typescript",
+            "jsx", "tsx", "python", "py", "kotlin", "kt", "java", "json", "xml",
+            "markdown", "md", "sql", "bash", "sh", "cpp", "c", "rust", "go"
+        )
+    }
+
+    private fun looksLikeArtifactTitle(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.length !in 3..100) return false
+        if (trimmed.contains('\n')) return false
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return false
+        if (trimmed.startsWith("rc_") || trimmed.startsWith("c_") || trimmed.startsWith("r_")) return false
+        if (trimmed.all { it.isLetterOrDigit() || it == '_' || it == '-' } && !trimmed.contains(' ') && trimmed.length > 24) {
+            return false
+        }
+        return true
+    }
+
+    private fun normalizeLanguage(rawLang: String, content: String): String {
+        val lower = rawLang.trim().lowercase()
+        if (lower.isNotEmpty()) {
+            return when (lower) {
+                "htm" -> "html"
+                "js" -> "javascript"
+                "ts" -> "typescript"
+                "py" -> "python"
+                "kt" -> "kotlin"
+                "md" -> "markdown"
+                else -> lower
+            }
+        }
+        val trimmed = content.trim()
+        return when {
+            trimmed.contains("<!DOCTYPE html", ignoreCase = true) ||
+                trimmed.contains("<html", ignoreCase = true) -> "html"
+            trimmed.contains("<svg", ignoreCase = true) &&
+                trimmed.contains("</svg>", ignoreCase = true) -> "svg"
+            trimmed.contains("function ") || trimmed.contains("const ") -> "javascript"
+            else -> "html"
+        }
+    }
+
+    private fun inferCanvasTitle(content: String, language: String): String {
+        val htmlTitle = HTML_TITLE_REGEX.find(content)?.groupValues?.getOrNull(1)?.trim()
+        if (!htmlTitle.isNullOrBlank()) {
+            return htmlTitle.take(80)
+        }
+        return when (language) {
+            "html" -> "Веб-страница Canvas"
+            "svg" -> "Векторная графика SVG"
+            "javascript", "typescript", "jsx", "tsx" -> "Скрипт Canvas"
+            "css" -> "Стили CSS"
+            "markdown" -> "Документ Canvas"
+            else -> "Фрагмент кода (${language.uppercase()})"
+        }
+    }
+
+    private fun findFirstGoogleImageUrl(element: JsonElement): String? {
+        return when (element) {
+            is JsonPrimitive -> element.contentOrNull?.takeIf { isGoogleUserContentImageUrl(it) }
+            is JsonArray -> {
+                for (child in element) {
+                    val found = findFirstGoogleImageUrl(child)
+                    if (found != null) return found
+                }
+                null
+            }
+            is JsonObject -> {
+                for (child in element.values) {
+                    val found = findFirstGoogleImageUrl(child)
+                    if (found != null) return found
+                }
+                null
+            }
+        }
+    }
+
     private fun findFirstImageUrl(element: JsonElement): String? {
         return when (element) {
-            is JsonPrimitive -> element.contentOrNull?.takeIf { isValidImageUrl(it) }
+            is JsonPrimitive -> element.contentOrNull?.takeIf { isDownloadableImageUrl(it) }
             is JsonArray -> {
                 for (child in element) {
                     val found = findFirstImageUrl(child)
@@ -339,8 +609,27 @@ internal object GeminiFrameParser {
         }
     }
 
-    private fun isValidImageUrl(url: String): Boolean {
-        return url.startsWith("https://") || url.startsWith("http://")
+    private fun isPlaceholderUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("/image_generation_content/") ||
+            lower.contains("/card_content/") ||
+            lower.contains("/immersive_entry_chip/") ||
+            lower.startsWith("image_generation_content/") ||
+            lower.startsWith("card_content/")
+    }
+
+    private fun isDownloadableImageUrl(url: String): Boolean {
+        if (!url.startsWith("https://") && !url.startsWith("http://")) return false
+        if (isPlaceholderUrl(url)) return false
+        return true
+    }
+
+    private fun isGoogleUserContentImageUrl(url: String): Boolean {
+        if (!isDownloadableImageUrl(url)) return false
+        val lower = url.lowercase()
+        return lower.contains("lh3.googleusercontent.com/") ||
+            lower.contains(".googleusercontent.com/") ||
+            lower.contains("://googleusercontent.com/")
     }
 
     private fun sparseField(container: JsonElement, arrayIndex: Int, objectKey: String): JsonElement? {

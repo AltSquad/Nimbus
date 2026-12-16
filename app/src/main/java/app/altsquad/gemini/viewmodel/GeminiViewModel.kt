@@ -29,13 +29,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import java.util.UUID
 
 enum class AppScreen {
     AUTH,
     CHAT,
     SETTINGS,
-    DEBUG
+    DEBUG,
+    LIVE
 }
 
 data class GeminiUiState(
@@ -79,11 +81,18 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     private var streamingJob: Job? = null
     private var cookieRotationJob: Job? = null
+    private var pendingAssistantLive: Boolean = false
+    private var pendingAssistantNewChat: Boolean = false
+    private var isBootstrapped: Boolean = false
 
     init {
         observeClientFlows()
         bootstrapApp()
     }
+
+    val webClientInstance: GeminiWebClient get() = webClient
+
+    fun getAuthenticatedImageClient(): OkHttpClient = webClient.createAuthenticatedImageClient()
 
     fun getCookieHeader(): String = cookieVault.getCookieHeader()
 
@@ -122,14 +131,27 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             val hasSession = cookieVault.hasSession()
             val initialSessionId = loadedSessions.firstOrNull()?.id
 
+            val targetScreen = when {
+                !hasSession -> AppScreen.AUTH
+                pendingAssistantLive -> AppScreen.LIVE
+                else -> AppScreen.CHAT
+            }
+            val shouldStartNewChat = hasSession && pendingAssistantNewChat && !pendingAssistantLive
+            pendingAssistantLive = false
+            pendingAssistantNewChat = false
+            isBootstrapped = true
+
             _uiState.update {
                 it.copy(
                     settings = loadedSettings,
                     sessions = loadedSessions,
                     activeSessionId = initialSessionId,
-                    screen = if (hasSession) AppScreen.CHAT else AppScreen.AUTH,
+                    screen = targetScreen,
                     canNavigateBackFromAuth = false
                 )
+            }
+            if (shouldStartNewChat) {
+                createNewChat()
             }
 
             if (hasSession) {
@@ -626,6 +648,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                     } else {
                                         msg.generatedImages
                                     },
+                                    canvasArtifact = chunk.canvasArtifact ?: msg.canvasArtifact,
                                     rcid = chunk.rcid ?: msg.rcid,
                                     isStreaming = !chunk.isComplete
                                 )
@@ -795,6 +818,24 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     // Navigation & Settings
 
+    fun handleAssistantLaunch(startLive: Boolean) {
+        if (!cookieVault.hasSession()) return
+        if (!isBootstrapped) {
+            if (startLive) {
+                pendingAssistantLive = true
+            } else {
+                pendingAssistantNewChat = true
+            }
+            return
+        }
+        if (startLive) {
+            _uiState.update { it.copy(screen = AppScreen.LIVE) }
+        } else {
+            createNewChat()
+            _uiState.update { it.copy(screen = AppScreen.CHAT) }
+        }
+    }
+
     fun navigateTo(screen: AppScreen) {
         _uiState.update { it.copy(screen = screen) }
     }
@@ -812,7 +853,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.screen
         when (current) {
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
-            AppScreen.SETTINGS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.SETTINGS, AppScreen.LIVE -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
             AppScreen.AUTH -> {
                 if (_uiState.value.canNavigateBackFromAuth && cookieVault.hasSession()) {
                     _uiState.update {

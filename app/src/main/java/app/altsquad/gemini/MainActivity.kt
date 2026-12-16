@@ -1,10 +1,12 @@
 package app.altsquad.gemini
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,12 +16,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.lifecycle.viewmodel.compose.viewModel
+import app.altsquad.gemini.assistant.AssistantConstants
 import app.altsquad.gemini.data.NetworkDebugLog
 import app.altsquad.gemini.ui.screens.AuthWebViewScreen
 import app.altsquad.gemini.ui.screens.ChatScreen
 import app.altsquad.gemini.ui.screens.DebugLogScreen
+import app.altsquad.gemini.ui.screens.LiveVoiceScreen
 import app.altsquad.gemini.ui.screens.SettingsScreen
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
@@ -28,16 +32,21 @@ import app.altsquad.gemini.viewmodel.AppScreen
 import app.altsquad.gemini.viewmodel.GeminiViewModel
 
 class MainActivity : ComponentActivity() {
+
+    private val viewModel: GeminiViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleAssistantIntent(intent)
+
         setContent {
-            val viewModel: GeminiViewModel = viewModel()
             val uiState by viewModel.uiState.collectAsState()
             val debugEntries by NetworkDebugLog.entries.collectAsState()
+            val authenticatedImageClient = remember { viewModel.getAuthenticatedImageClient() }
 
             val canHandleBack = when (uiState.screen) {
-                AppScreen.SETTINGS, AppScreen.DEBUG -> true
+                AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.LIVE -> true
                 AppScreen.AUTH -> uiState.canNavigateBackFromAuth
                 AppScreen.CHAT -> false
             }
@@ -76,7 +85,7 @@ class MainActivity : ComponentActivity() {
                             AppScreen.CHAT -> {
                                 ChatScreen(
                                     uiState = uiState,
-                                    cookieHeaderProvider = viewModel::getCookieHeader,
+                                    authenticatedImageClient = authenticatedImageClient,
                                     onCreateNewChat = viewModel::createNewChat,
                                     onSelectChat = viewModel::selectChat,
                                     onDeleteChat = viewModel::deleteChat,
@@ -91,9 +100,18 @@ class MainActivity : ComponentActivity() {
                                     onSendMessage = viewModel::sendMessage,
                                     onStopGeneration = viewModel::stopGeneration,
                                     onRegenerateLast = viewModel::regenerateLast,
+                                    onOpenLiveMode = { viewModel.navigateTo(AppScreen.LIVE) },
                                     onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                                     onOpenDebugLog = { viewModel.navigateTo(AppScreen.DEBUG) },
                                     onSnackbarShown = viewModel::clearSnackbar
+                                )
+                            }
+
+                            AppScreen.LIVE -> {
+                                LiveVoiceScreen(
+                                    webClient = viewModel.webClientInstance,
+                                    selectedModel = uiState.selectedModel,
+                                    onClose = { viewModel.navigateTo(AppScreen.CHAT) }
                                 )
                             }
 
@@ -125,6 +143,23 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAssistantIntent(intent)
+    }
+
+    private fun handleAssistantIntent(intent: Intent?) {
+        if (intent == null) return
+        val isAssist = intent.action == Intent.ACTION_ASSIST ||
+            intent.action == "android.intent.action.VOICE_ASSIST" ||
+            intent.getBooleanExtra(AssistantConstants.EXTRA_START_ASSISTANT, false)
+        val startLive = intent.getBooleanExtra(AssistantConstants.EXTRA_START_LIVE, false)
+        if (isAssist || startLive) {
+            viewModel.handleAssistantLaunch(startLive = startLive)
         }
     }
 }

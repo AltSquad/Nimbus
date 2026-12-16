@@ -1,5 +1,6 @@
 package app.altsquad.gemini.network
 
+import app.altsquad.gemini.data.CanvasArtifact
 import app.altsquad.gemini.data.GeneratedImage
 
 class GeminiAuthException(message: String) : Exception(message)
@@ -32,6 +33,7 @@ data class StreamChunk(
     val rcid: String? = null,
     val contextToken: String? = null,
     val generatedImages: List<GeneratedImage> = emptyList(),
+    val canvasArtifact: CanvasArtifact? = null,
     val isComplete: Boolean = false
 )
 
@@ -40,5 +42,6 @@ internal data class ParsedCandidate(
     val text: String,
     val thoughts: String?,
     val generatedImages: List<GeneratedImage>,
+    val canvasArtifact: CanvasArtifact? = null,
     val isComplete: Boolean
 )

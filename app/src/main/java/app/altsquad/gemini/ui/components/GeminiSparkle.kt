@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
@@ -91,6 +92,83 @@ fun GeminiSparkle(
                 scale(scale = scaleFactor, pivot = Offset.Zero) {
                     drawPath(path = basePath, brush = brush)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun GeminiOfficialSparkle(
+    modifier: Modifier = Modifier,
+    size: Dp = 20.dp,
+    isAnimating: Boolean = false
+) {
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val tertiaryColor = MaterialTheme.colorScheme.tertiary
+    val secondaryColor = MaterialTheme.colorScheme.secondary
+
+    val infiniteTransition = rememberInfiniteTransition(label = "gemini_official_sparkle")
+
+    val infinitePulse by infiniteTransition.animateFloat(
+        initialValue = 0.88f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1150, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "gemini_official_sparkle_pulse"
+    )
+
+    val infiniteRotation by infiniteTransition.animateFloat(
+        initialValue = -18f,
+        targetValue = 18f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "gemini_official_sparkle_rotation"
+    )
+
+    val settledScale by animateFloatAsState(
+        targetValue = if (isAnimating) infinitePulse else 1f,
+        animationSpec = ExpressiveSpatialSpring,
+        label = "gemini_official_sparkle_scale_spring"
+    )
+
+    val settledRotation by animateFloatAsState(
+        targetValue = if (isAnimating) infiniteRotation else 0f,
+        animationSpec = ExpressiveSpatialSpring,
+        label = "gemini_official_sparkle_rotation_spring"
+    )
+
+    val sparklePath = remember { Path() }
+
+    Canvas(modifier = modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val cx = w / 2f
+        val cy = h / 2f
+        val r = minOf(w, h) / 2f
+        // Circular-arc cubic Bezier constant for the official 4-pointed Gemini star
+        val k = r * 0.55228475f
+
+        sparklePath.reset()
+        sparklePath.moveTo(cx, cy - r)
+        sparklePath.cubicTo(cx, cy - r + k, cx + r - k, cy, cx + r, cy)
+        sparklePath.cubicTo(cx + r - k, cy, cx, cy + r - k, cx, cy + r)
+        sparklePath.cubicTo(cx, cy + r - k, cx - r + k, cy, cx - r, cy)
+        sparklePath.cubicTo(cx - r + k, cy, cx, cy - r + k, cx, cy - r)
+        sparklePath.close()
+
+        val brush = Brush.linearGradient(
+            colors = listOf(primaryColor, tertiaryColor, secondaryColor),
+            start = Offset(cx - r, cy - r),
+            end = Offset(cx + r, cy + r)
+        )
+
+        rotate(degrees = settledRotation, pivot = Offset(cx, cy)) {
+            scale(scale = settledScale, pivot = Offset(cx, cy)) {
+                drawPath(path = sparklePath, brush = brush)
             }
         }
     }
