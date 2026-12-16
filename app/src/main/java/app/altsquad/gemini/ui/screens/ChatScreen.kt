@@ -3,7 +3,9 @@ package app.altsquad.gemini.ui.screens
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
+import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
@@ -161,6 +163,8 @@ import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeminiNotebook
+import app.altsquad.gemini.data.LibraryDocument
+import app.altsquad.gemini.data.LibraryMediaItem
 import app.altsquad.gemini.data.GeneratedImage
 import app.altsquad.gemini.data.GeneratedVideo
 import app.altsquad.gemini.data.SavedAccount
@@ -185,6 +189,24 @@ import okhttp3.OkHttpClient
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+
+@Composable
+private fun NimbusCleanDragHandle() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 14.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .width(34.dp)
+                .height(4.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+        )
+    }
+}
 
 private fun stripGeminiPrefix(raw: String?): String {
     val trimmed = raw?.trim().orEmpty()
@@ -261,7 +283,8 @@ fun ChatScreen(
     onTakePhotoBitmap: (Bitmap) -> Unit = {},
     onAttachCodeSnippet: (String, String) -> Unit = { _, _ -> },
     onRefreshNotebooks: () -> Unit = {},
-    onCreateNotebook: (String) -> Unit = {}
+    onCreateNotebook: (String) -> Unit = {},
+    onRefreshLibrary: () -> Unit = {}
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -315,6 +338,22 @@ fun ChatScreen(
         }
     }
 
+    val drivePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data ?: return@rememberLauncherForActivityResult
+        val collected = mutableListOf<Uri>()
+        data.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { collected.add(it) }
+            }
+        }
+        data.data?.let { if (it !in collected) collected.add(it) }
+        if (collected.isNotEmpty()) {
+            onAddAttachments(collected)
+        }
+    }
+
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicturePreview()
     ) { bmp ->
@@ -349,6 +388,7 @@ fun ChatScreen(
         ModalBottomSheet(
             onDismissRequest = { contextMenuSession = null },
             sheetState = sheetState,
+        dragHandle = { NimbusCleanDragHandle() },
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ) {
@@ -579,9 +619,20 @@ fun ChatScreen(
     if (showLibrarySheet) {
         MediaLibrarySheet(
             sessions = uiState.sessions,
+            serverDocuments = uiState.libraryDocuments,
+            serverMedia = uiState.libraryMedia,
+            isLoading = uiState.isLoadingLibrary,
             imageLoader = authenticatedImageLoader,
             videosOnly = false,
             onDismiss = { showLibrarySheet = false },
+            onRefresh = onRefreshLibrary,
+            onOpenConversation = { cid ->
+                showLibrarySheet = false
+                val target = uiState.sessions.firstOrNull { it.cid == cid }
+                if (target != null) {
+                    onSelectChat(target.id)
+                }
+            },
             onImageClick = { img ->
                 showLibrarySheet = false
                 previewImage = img
@@ -601,9 +652,20 @@ fun ChatScreen(
     if (showVideosSheet) {
         MediaLibrarySheet(
             sessions = uiState.sessions,
+            serverDocuments = uiState.libraryDocuments,
+            serverMedia = uiState.libraryMedia,
+            isLoading = uiState.isLoadingLibrary,
             imageLoader = authenticatedImageLoader,
             videosOnly = true,
             onDismiss = { showVideosSheet = false },
+            onRefresh = onRefreshLibrary,
+            onOpenConversation = { cid ->
+                showVideosSheet = false
+                val target = uiState.sessions.firstOrNull { it.cid == cid }
+                if (target != null) {
+                    onSelectChat(target.id)
+                }
+            },
             onImageClick = { img ->
                 showVideosSheet = false
                 previewImage = img
@@ -650,10 +712,12 @@ fun ChatScreen(
                 onOpenLibrary = {
                     scope.launch { drawerState.close() }
                     showLibrarySheet = true
+                            onRefreshLibrary()
                 },
                 onOpenVideos = {
                     scope.launch { drawerState.close() }
                     showVideosSheet = true
+                            onRefreshLibrary()
                 },
                 onOpenNotebooks = {
                     scope.launch { drawerState.close() }
@@ -852,6 +916,22 @@ fun ChatScreen(
                         },
                         onPickFiles = {
                             filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onPickDrive = {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                putExtra(
+                                    DocumentsContract.EXTRA_INITIAL_URI,
+                                    Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D0%3Bdoc%3Droot")
+                                )
+                            }
+                            runCatching {
+                                drivePickerLauncher.launch(intent)
+                            }.onFailure {
+                                runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
+                            }
                         },
                         onTakePhoto = {
                             runCatching { cameraLauncher.launch(null) }
@@ -1266,6 +1346,7 @@ private fun ModelSelectorSheet(
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = sheetState,
+        dragHandle = { NimbusCleanDragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
@@ -1370,6 +1451,7 @@ private fun QuickAccountSwitcherSheet(
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = sheetState,
+        dragHandle = { NimbusCleanDragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
@@ -1987,6 +2069,18 @@ private fun AssistantMessageBlock(
             )
         }
 
+        if (!message.browserScreenshotUrl.isNullOrBlank()) {
+            TaskBrowserViewportCard(
+                screenshotUrl = message.browserScreenshotUrl,
+                browserUrl = message.browserUrl ?: "https://gemini.google.com/app",
+                imageLoader = imageLoader,
+                onControlClick = { url -> onOpenBrowser(url) },
+                onPreviewScreenshot = { url ->
+                    onImageClick(GeneratedImage(url = url, title = "Экран браузера"))
+                }
+            )
+        }
+
         if (message.generatedImages.isNotEmpty()) {
             GeneratedImagesGrid(
                 images = message.generatedImages,
@@ -2179,6 +2273,114 @@ private fun TaskProgressCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Открыть браузер")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskBrowserViewportCard(
+    screenshotUrl: String,
+    browserUrl: String,
+    imageLoader: ImageLoader,
+    onControlClick: (String) -> Unit,
+    onPreviewScreenshot: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var retryKey by remember(screenshotUrl) { mutableIntStateOf(0) }
+    var naturalRatio by remember(screenshotUrl) { mutableFloatStateOf(16f / 10f) }
+    val request = remember(screenshotUrl, retryKey) {
+        ImageRequest.Builder(context)
+            .data(screenshotUrl)
+            .setParameter("retry", retryKey)
+            .crossfade(true)
+            .build()
+    }
+
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            SubcomposeAsyncImage(
+                model = request,
+                imageLoader = imageLoader,
+                contentDescription = "Экран браузера",
+                contentScale = ContentScale.Fit,
+                onSuccess = { state ->
+                    val drawable = state.result.drawable
+                    val w = drawable.intrinsicWidth
+                    val h = drawable.intrinsicHeight
+                    if (w > 0 && h > 0) {
+                        naturalRatio = (w.toFloat() / h.toFloat()).coerceIn(0.6f, 2.2f)
+                    }
+                },
+                loading = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 10f)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        GeminiOfficialSparkle(size = 24.dp, isAnimating = true)
+                    }
+                },
+                error = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 10f)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .clickable { retryKey++ },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Повторить загрузку",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Text(
+                                text = "Повторить загрузку экрана",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(naturalRatio)
+                    .clip(RoundedCornerShape(16.dp))
+                    .border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    .clickable { onPreviewScreenshot(screenshotUrl) }
+            )
+
+            FilledTonalButton(
+                onClick = { onControlClick(browserUrl) },
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text(
+                    text = "Управление",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                )
             }
         }
     }
@@ -2664,10 +2866,10 @@ private fun ChatNavigationDrawerContent(
             ChatHistoryFilter.PINNED -> byQuery.filter { it.isPinned }
             ChatHistoryFilter.TASKS -> byQuery.filter { it.isTaskMode }
             ChatHistoryFilter.MEDIA -> byQuery.filter { s ->
-                s.messages.any { it.generatedImages.isNotEmpty() || it.generatedVideos.isNotEmpty() }
+                s.hasServerMedia || s.messages.any { it.generatedImages.isNotEmpty() || it.generatedVideos.isNotEmpty() }
             }
             ChatHistoryFilter.CANVAS -> byQuery.filter { s ->
-                s.messages.any { it.canvasArtifact != null }
+                s.hasServerCanvas || s.messages.any { it.canvasArtifact != null }
             }
         }
         byFilter.sortedByDescending { it.isPinned }
@@ -3375,6 +3577,7 @@ private fun NotebooksSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { NimbusCleanDragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
@@ -3520,26 +3723,102 @@ private fun NotebooksSheet(
 @Composable
 private fun MediaLibrarySheet(
     sessions: List<ChatSession>,
+    serverDocuments: List<LibraryDocument>,
+    serverMedia: List<LibraryMediaItem>,
+    isLoading: Boolean,
     imageLoader: ImageLoader,
     videosOnly: Boolean,
     onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpenConversation: (String) -> Unit,
     onImageClick: (GeneratedImage) -> Unit,
     onVideoClick: (GeneratedVideo) -> Unit,
     onStartCreateVideo: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val allVideos = remember(sessions) {
-        sessions.flatMap { s -> s.messages.flatMap { it.generatedVideos } }
-            .distinctBy { it.url }
+
+    val mergedDocs = remember(sessions, serverDocuments, videosOnly) {
+        if (videosOnly) {
+            emptyList()
+        } else {
+            val result = mutableListOf<LibraryDocument>()
+            val seen = linkedSetOf<String>()
+            for (doc in serverDocuments) {
+                val key = (doc.conversationId ?: doc.title).lowercase()
+                if (seen.add(key)) result.add(doc)
+            }
+            for (s in sessions) {
+                for (m in s.messages) {
+                    val art = m.canvasArtifact ?: continue
+                    val key = (s.cid ?: art.title).lowercase()
+                    if (seen.add(key)) {
+                        result.add(
+                            LibraryDocument(
+                                id = s.cid ?: m.id,
+                                title = art.title.ifBlank { s.title },
+                                updatedAtLabel = "",
+                                conversationId = s.cid
+                            )
+                        )
+                    }
+                }
+            }
+            result
+        }
     }
-    val allImages = remember(sessions, videosOnly) {
-        if (videosOnly) emptyList() else sessions.flatMap { s -> s.messages.flatMap { it.generatedImages } }
-            .distinctBy { it.url }
+
+    val mergedVideos = remember(sessions, serverMedia) {
+        val result = mutableListOf<GeneratedVideo>()
+        val seen = linkedSetOf<String>()
+        for (item in serverMedia.filter { it.isVideo }) {
+            if (seen.add(item.url.substringBefore('?'))) {
+                result.add(
+                    GeneratedVideo(
+                        url = item.url,
+                        mimeType = item.mimeType,
+                        fileName = item.title.ifBlank { "Видео Veo" }
+                    )
+                )
+            }
+        }
+        for (s in sessions) {
+            for (m in s.messages) {
+                for (v in m.generatedVideos) {
+                    if (seen.add(v.url.substringBefore('?'))) result.add(v)
+                }
+            }
+        }
+        result
+    }
+
+    val mergedImages = remember(sessions, serverMedia, videosOnly) {
+        if (videosOnly) {
+            emptyList()
+        } else {
+            val result = mutableListOf<GeneratedImage>()
+            val seen = linkedSetOf<String>()
+            for (item in serverMedia.filterNot { it.isVideo }) {
+                val key = item.url.substringBefore('?').substringBefore('=')
+                if (seen.add(key)) {
+                    result.add(GeneratedImage(url = item.url, title = item.title, alt = item.title))
+                }
+            }
+            for (s in sessions) {
+                for (m in s.messages) {
+                    for (img in m.generatedImages) {
+                        val key = img.url.substringBefore('?').substringBefore('=')
+                        if (seen.add(key)) result.add(img)
+                    }
+                }
+            }
+            result
+        }
     }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { NimbusCleanDragHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
@@ -3547,7 +3826,7 @@ private fun MediaLibrarySheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -3555,12 +3834,25 @@ private fun MediaLibrarySheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = if (videosOnly) "Видео (Veo)" else "Библиотека медиа",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(start = 6.dp)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = if (videosOnly) "Видео (Veo)" else "Библиотека",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(start = 6.dp)
+                    )
+                    IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Обновить библиотеку",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
                 FilledTonalButton(
                     onClick = onStartCreateVideo,
                     shape = RoundedCornerShape(14.dp)
@@ -3575,12 +3867,21 @@ private fun MediaLibrarySheet(
                 }
             }
 
-            if (allVideos.isEmpty() && allImages.isEmpty()) {
+            if (isLoading && mergedDocs.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GeminiOfficialSparkle(size = 32.dp, isAnimating = true)
+                }
+            } else if (mergedDocs.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
                 Text(
                     text = if (videosOnly) {
                         "Сгенерированных видео пока нет. Нажмите «Создать видео», чтобы запустить генератор Veo."
                     } else {
-                        "В синхронизированных чатах пока нет сгенерированных изображений и видео."
+                        "В библиотеке пока нет документов, изображений и видео."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3590,11 +3891,73 @@ private fun MediaLibrarySheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp),
+                        .heightIn(max = 520.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (allVideos.isNotEmpty()) {
-                        items(allVideos, key = { it.url }) { video ->
+                    if (mergedDocs.isNotEmpty()) {
+                        item(key = "lib_docs_header") {
+                            Text(
+                                text = "Документы",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                            )
+                        }
+                        items(mergedDocs.take(20), key = { "doc_${it.id}" }) { doc ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable(enabled = !doc.conversationId.isNullOrBlank()) {
+                                        doc.conversationId?.let { onOpenConversation(it) }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Code,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = doc.title,
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (doc.updatedAtLabel.isNotBlank()) {
+                                            Text(
+                                                text = doc.updatedAtLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (mergedVideos.isNotEmpty()) {
+                        item(key = "lib_videos_header") {
+                            Text(
+                                text = "Видео",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                            )
+                        }
+                        items(mergedVideos, key = { "vid_${it.url}" }) { video ->
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -3641,11 +4004,19 @@ private fun MediaLibrarySheet(
                         }
                     }
 
-                    if (allImages.isNotEmpty()) {
-                        items(allImages.chunked(2)) { rowImgs ->
+                    if (mergedImages.isNotEmpty()) {
+                        item(key = "lib_media_header") {
+                            Text(
+                                text = "Мультимедиа",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                            )
+                        }
+                        items(mergedImages.chunked(3)) { rowImgs ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 rowImgs.forEach { img ->
                                     AsyncImage(
@@ -3659,12 +4030,12 @@ private fun MediaLibrarySheet(
                                         modifier = Modifier
                                             .weight(1f)
                                             .aspectRatio(1f)
-                                            .clip(RoundedCornerShape(16.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                             .clickable { onImageClick(img) }
                                     )
                                 }
-                                if (rowImgs.size == 1) {
+                                repeat(3 - rowImgs.size) {
                                     Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
@@ -3672,7 +4043,7 @@ private fun MediaLibrarySheet(
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(6.dp))
         }
     }
 }

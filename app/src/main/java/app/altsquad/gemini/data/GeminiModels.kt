@@ -125,7 +125,8 @@ data class ChatMessage(
     val quotedText: String? = null,
     val taskStatus: String? = null,
     val taskSteps: List<TaskStep> = emptyList(),
-    val browserUrl: String? = null
+    val browserUrl: String? = null,
+    val browserScreenshotUrl: String? = null
 )
 
 @Serializable
@@ -139,7 +140,31 @@ data class ChatSession(
     val messages: List<ChatMessage> = emptyList(),
     val isTaskMode: Boolean = false,
     val hasUnreadUpdate: Boolean = false,
-    val isPinned: Boolean = false
+    val isPinned: Boolean = false,
+    val hasServerMedia: Boolean = false,
+    val hasServerCanvas: Boolean = false
+)
+
+@Serializable
+data class LibraryDocument(
+    val id: String,
+    val title: String,
+    val updatedAtLabel: String = "",
+    val conversationId: String? = null
+)
+
+@Serializable
+data class LibraryMediaItem(
+    val url: String,
+    val title: String = "",
+    val conversationId: String? = null,
+    val isVideo: Boolean = false,
+    val mimeType: String = "image/jpeg"
+)
+
+data class ServerLibraryData(
+    val documents: List<LibraryDocument> = emptyList(),
+    val media: List<LibraryMediaItem> = emptyList()
 )
 
 @Serializable

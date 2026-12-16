@@ -44,6 +44,7 @@ data class StreamChunk(
     val taskStatus: String? = null,
     val taskSteps: List<TaskStep> = emptyList(),
     val browserUrl: String? = null,
+    val browserScreenshotUrl: String? = null,
     val isComplete: Boolean = false
 )
 
@@ -57,6 +58,7 @@ internal data class ParsedCandidate(
     val taskStatus: String? = null,
     val taskSteps: List<TaskStep> = emptyList(),
     val browserUrl: String? = null,
+    val browserScreenshotUrl: String? = null,
     val isComplete: Boolean,
     val controlToken: String? = null,
     val isAsyncTaskRunning: Boolean = false

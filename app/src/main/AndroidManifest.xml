@@ -40,6 +40,18 @@
             </intent-filter>
         </activity>
 
+        <activity-alias
+            android:name=".QuoteProcessTextAlias"
+            android:exported="true"
+            android:label="Цитировать в Nimbus"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
+
         <service
             android:name="app.altsquad.gemini.assistant.GeminiVoiceInteractionService"
             android:exported="true"

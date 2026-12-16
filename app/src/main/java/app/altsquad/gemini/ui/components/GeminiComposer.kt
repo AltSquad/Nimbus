@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Movie
@@ -160,6 +161,7 @@ fun GeminiComposer(
     onRemoveAttachment: (String) -> Unit,
     onPickPhotos: () -> Unit,
     onPickFiles: () -> Unit,
+    onPickDrive: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
     onAttachCode: () -> Unit = {},
     hasProSubscription: Boolean = false,
@@ -326,6 +328,22 @@ fun GeminiComposer(
         ModalBottomSheet(
             onDismissRequest = { showAttachSheet = false },
             sheetState = sheetState,
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(34.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                    )
+                }
+            },
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ) {
@@ -342,6 +360,10 @@ fun GeminiComposer(
                 onPickFiles = {
                     showAttachSheet = false
                     onPickFiles()
+                },
+                onPickDrive = {
+                    showAttachSheet = false
+                    onPickDrive()
                 },
                 onAttachCode = {
                     showAttachSheet = false
@@ -821,6 +843,7 @@ private fun ComposerAttachSheetContent(
     onPickPhotos: () -> Unit,
     onTakePhoto: () -> Unit,
     onPickFiles: () -> Unit,
+    onPickDrive: () -> Unit,
     onAttachCode: () -> Unit,
     onSelectTool: (Int) -> Unit
 ) {
@@ -866,6 +889,12 @@ private fun ComposerAttachSheetContent(
                     modifier = Modifier.weight(1f)
                 )
             }
+            AttachSquircleTile(
+                icon = Icons.Rounded.CloudUpload,
+                label = "Google Диск",
+                onClick = onPickDrive,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
 
         Column(

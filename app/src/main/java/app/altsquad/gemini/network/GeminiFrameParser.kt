@@ -254,6 +254,7 @@ internal object GeminiFrameParser {
             taskStatus = streamTaskStatus ?: parsedCandidate?.taskStatus,
             taskSteps = parsedCandidate?.taskSteps.orEmpty(),
             browserUrl = parsedCandidate?.browserUrl,
+            browserScreenshotUrl = parsedCandidate?.browserScreenshotUrl,
             isComplete = parsedCandidate?.isComplete == true
         )
     }
@@ -270,13 +271,21 @@ internal object GeminiFrameParser {
         }
 
         val cleanedText = cleanMessageText(rawText)
-        val thoughts = candidate.arrAt(37)?.arrAt(0)?.strAt(0)?.takeIf { it.isNotBlank() }
+        val thoughts = candidate.arrAt(37)?.arrAt(0)?.strAt(0)
+            ?.replace(EXCESS_NEWLINES_REGEX, "\n\n")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
         val isComplete = candidate.arrAt(8)?.intAt(0) == 2
 
         val richContent = candidate.getOrNull(12)
-        val images = extractImages(richContent)
+        val browserScreenshotUrl = extractBrowserScreenshotUrl(richContent)
+        val images = extractImages(richContent).filterNot { img ->
+            browserScreenshotUrl != null &&
+                img.url.substringBefore('?').substringBefore('=') ==
+                browserScreenshotUrl.substringBefore('?').substringBefore('=')
+        }
         val videos = extractVideos(richContent)
-        val taskExtraction = extractTaskStepsAndBrowser(candidate, richContent)
+        val taskExtraction = extractTaskStepsAndBrowser(candidate, richContent, cleanedText)
         var resolvedText = cleanedText
         if (resolvedText.length < 120) {
             val docReport = extractCandidateDocumentMarkdown(candidate)
@@ -302,6 +311,7 @@ internal object GeminiFrameParser {
             taskStatus = taskExtraction.status,
             taskSteps = taskExtraction.steps,
             browserUrl = taskExtraction.browserUrl,
+            browserScreenshotUrl = browserScreenshotUrl,
             isComplete = isComplete
         )
     }
@@ -413,9 +423,34 @@ internal object GeminiFrameParser {
         return null
     }
 
+    private fun extractBrowserScreenshotUrl(richContent: JsonElement?): String? {
+        if (richContent == null || richContent is JsonNull) return null
+        val card62 = sparseField(richContent, arrayIndex = 61, objectKey = "62") ?: return null
+        var found: String? = null
+        fun walk(el: JsonElement, depth: Int) {
+            if (found != null || depth > 10) return
+            when (el) {
+                is JsonPrimitive -> {
+                    val str = el.contentOrNull?.trim().orEmpty()
+                    if (str.startsWith("https://lh3.googleusercontent.com/") ||
+                        str.startsWith("https://lh3.google.com/") ||
+                        str.startsWith("https://work.fife.usercontent.google.com/")
+                    ) {
+                        found = str
+                    }
+                }
+                is JsonArray -> el.forEach { walk(it, depth + 1) }
+                is JsonObject -> el.values.forEach { walk(it, depth + 1) }
+            }
+        }
+        walk(card62, 0)
+        return found
+    }
+
     private fun extractTaskStepsAndBrowser(
         candidate: JsonArray,
-        richContent: JsonElement?
+        richContent: JsonElement?,
+        cleanedText: String = ""
     ): TaskExtractionResult {
         val steps = mutableListOf<TaskStep>()
         val seenKeys = linkedSetOf<String>()
@@ -508,6 +543,15 @@ internal object GeminiFrameParser {
             }
         }
 
+        if (detectedBrowserUrl == null && cleanedText.isNotBlank()) {
+            val mdLinkMatch = Regex("\\[[^\\]]+\\]\\((https?://[^\\s)]+)\\)").find(cleanedText)
+            val candidateUrl = mdLinkMatch?.groupValues?.getOrNull(1)?.trim()
+            if (!candidateUrl.isNullOrBlank() &&
+                !candidateUrl.contains("googleusercontent.com", ignoreCase = true)
+            ) {
+                detectedBrowserUrl = candidateUrl
+            }
+        }
         return TaskExtractionResult(
             status = detectedStatus,
             steps = steps.take(20),

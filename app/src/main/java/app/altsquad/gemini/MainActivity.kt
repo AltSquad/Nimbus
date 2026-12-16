@@ -174,7 +174,8 @@ class MainActivity : ComponentActivity() {
                                     onTakePhotoBitmap = viewModel::addCameraBitmapAttachment,
                                     onAttachCodeSnippet = viewModel::addCodeSnippetAttachment,
                                     onRefreshNotebooks = viewModel::refreshNotebooks,
-                                    onCreateNotebook = viewModel::createNotebook
+                                    onCreateNotebook = viewModel::createNotebook,
+                                    onRefreshLibrary = { viewModel.refreshLibrary(silent = false) }
                                 )
                             }
 
@@ -217,6 +218,13 @@ class MainActivity : ComponentActivity() {
 
     private fun handleAssistantIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.action == Intent.ACTION_PROCESS_TEXT) {
+            val selected = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty()
+            if (selected.isNotEmpty()) {
+                viewModel.startReplyWithQuote(selected)
+                return
+            }
+        }
         val isAssist = intent.action == Intent.ACTION_ASSIST ||
             intent.action == "android.intent.action.VOICE_ASSIST" ||
             intent.getBooleanExtra(AssistantConstants.EXTRA_START_ASSISTANT, false)
