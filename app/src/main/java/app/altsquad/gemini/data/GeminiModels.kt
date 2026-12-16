@@ -88,8 +88,17 @@ data class GeneratedVideo(
     val fileName: String = "video.mp4",
     val durationSeconds: Int? = null,
     val width: Int? = null,
-    val height: Int? = null
-)
+    val height: Int? = null,
+    val coverUrl: String? = null,
+    val title: String? = null
+) {
+    val isAudio: Boolean
+        get() = mimeType.startsWith("audio/", ignoreCase = true) ||
+            fileName.endsWith(".mp3", ignoreCase = true) ||
+            fileName.endsWith(".m4a", ignoreCase = true) ||
+            url.contains(".mp3", ignoreCase = true) ||
+            url.contains("=m140", ignoreCase = true)
+}
 
 @Serializable
 data class GeminiNotebook(

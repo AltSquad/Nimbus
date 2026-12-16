@@ -137,6 +137,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                     AssistantOverlayContent(
                         showTrigger = showTrigger,
                         voiceLanguage = settings.voiceLanguage,
+                        useImePadding = false,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
                         onDismiss = { hide() },
                         onLaunchMain = { prompt, toolMode, action, attachScreenshot ->

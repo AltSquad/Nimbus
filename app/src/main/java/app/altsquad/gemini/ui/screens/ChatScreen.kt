@@ -178,7 +178,7 @@ import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.ui.components.CanvasPreviewCard
 import app.altsquad.gemini.ui.components.CanvasViewerSheet
 import app.altsquad.gemini.ui.components.GeminiComposer
-import app.altsquad.gemini.ui.components.GoogleDrivePickerDialog
+import app.altsquad.gemini.ui.components.MusicMiniPlayerCard
 import app.altsquad.gemini.ui.components.LibraryWebViewExtractor
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.Hero3DBadge
@@ -347,6 +347,24 @@ fun ChatScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             onAddAttachments(uris)
+        }
+    }
+    val drivePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data ?: return@rememberLauncherForActivityResult
+        val collected = buildList {
+            val clip = data.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let(::add)
+                }
+            } else {
+                data.data?.let(::add)
+            }
+        }
+        if (collected.isNotEmpty()) {
+            onAddAttachments(collected)
         }
     }
 
@@ -602,15 +620,7 @@ fun ChatScreen(
         onLibraryCaptured = onWebViewLibraryCaptured
     )
 
-    if (showDrivePickerDialog) {
-        GoogleDrivePickerDialog(
-            onDismiss = { showDrivePickerDialog = false },
-            onAttachDriveFile = onAttachDriveFile,
-            onOpenLocalFilesFallback = {
-                runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
-            }
-        )
-    }
+
 
     if (showAttachCodeDialog) {
         AttachCodeSnippetDialog(
@@ -945,10 +955,16 @@ fun ChatScreen(
                             filePickerLauncher.launch(arrayOf("*/*"))
                         },
                         onPickDrive = {
-                            if (uiState.isGuestMode) {
+                            val driveIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                type = "*/*"
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                setPackage("com.google.android.apps.docs")
+                            }
+                            runCatching {
+                                drivePickerLauncher.launch(driveIntent)
+                            }.onFailure {
                                 runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
-                            } else {
-                                showDrivePickerDialog = true
                             }
                         },
                         onTakePhoto = {
@@ -1032,6 +1048,7 @@ fun ChatScreen(
                                             isLastAssistant = message.id == lastAssistantId,
                                             showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
                                             imageLoader = authenticatedImageLoader,
+                                            httpClient = authenticatedImageClient,
                                             onImageClick = { previewImage = it },
                                             onOpenCanvas = { activeCanvasArtifact = it },
                                             onOpenBrowser = { url -> activeBrowserUrl = url },
@@ -1990,6 +2007,7 @@ private fun AssistantMessageBlock(
     isLastAssistant: Boolean,
     showThoughtsByDefault: Boolean,
     imageLoader: ImageLoader,
+    httpClient: okhttp3.OkHttpClient,
     onImageClick: (GeneratedImage) -> Unit,
     onOpenCanvas: (CanvasArtifact) -> Unit,
     onOpenBrowser: (String) -> Unit,
@@ -2120,6 +2138,8 @@ private fun AssistantMessageBlock(
         if (message.generatedVideos.isNotEmpty()) {
             GeneratedVideosList(
                 videos = message.generatedVideos,
+                imageLoader = imageLoader,
+                httpClient = httpClient,
                 onOpenExternal = onOpenBrowser
             )
         }
@@ -3382,10 +3402,20 @@ private fun DrawerChatRow(
 @Composable
 private fun GeneratedVideosList(
     videos: List<GeneratedVideo>,
+    imageLoader: ImageLoader,
+    httpClient: okhttp3.OkHttpClient,
     onOpenExternal: (String) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         videos.forEach { video ->
+            if (video.isAudio) {
+                MusicMiniPlayerCard(
+                    track = video,
+                    imageLoader = imageLoader,
+                    httpClient = httpClient
+                )
+                return@forEach
+            }
             val escapedUrl = video.url
                 .replace("&", "&amp;")
                 .replace("\"", "&quot;")
