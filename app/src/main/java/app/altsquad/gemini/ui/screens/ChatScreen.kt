@@ -3158,7 +3158,7 @@ private fun GeneratedVideosList(
         videos.forEach { video ->
             val escapedUrl = video.url
                 .replace("&", "&amp;")
-                .replace(""", "&quot;")
+                .replace("\"", "&quot;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")
             val html = remember(video.url) {
