@@ -19,6 +19,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -44,14 +45,20 @@ fun Hero3DBadge(
     modifier: Modifier = Modifier,
     primaryColor: Color = MaterialTheme.colorScheme.primary,
     secondaryColor: Color = MaterialTheme.colorScheme.tertiary,
-    surfaceColor: Color = MaterialTheme.colorScheme.surface
+    surfaceColor: Color = MaterialTheme.colorScheme.surface,
+    isMonochrome: Boolean = false,
+    badgeAlpha: Float = 1f
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val clampedAlpha = badgeAlpha.coerceIn(0f, 1f)
+    val effectivePrimary = if (isMonochrome) Color(0xFF9A9A9A) else primaryColor
+    val effectiveSecondary = if (isMonochrome) Color(0xFF686868) else secondaryColor
+    val effectiveSurface = if (isMonochrome) Color(0xFF4A4A4A) else surfaceColor
 
     val badgeView = remember(context) {
         Hero3DTextureView(context).apply {
-            setColors(primaryColor, secondaryColor, surfaceColor)
+            setColors(effectivePrimary, effectiveSecondary, effectiveSurface, clampedAlpha)
         }
     }
 
@@ -76,9 +83,9 @@ fun Hero3DBadge(
 
     AndroidView(
         factory = { badgeView },
-        modifier = modifier,
+        modifier = modifier.graphicsLayer { alpha = clampedAlpha },
         update = { view ->
-            view.setColors(primaryColor, secondaryColor, surfaceColor)
+            view.setColors(effectivePrimary, effectiveSecondary, effectiveSurface, clampedAlpha)
         }
     )
 }
@@ -110,8 +117,8 @@ private class Hero3DTextureView(context: Context) :
         surfaceTextureListener = this
     }
 
-    fun setColors(primary: Color, secondary: Color, surface: Color) {
-        renderer.updateColors(primary, secondary, surface)
+    fun setColors(primary: Color, secondary: Color, surface: Color, alpha: Float = 1f) {
+        renderer.updateColors(primary, secondary, surface, alpha)
     }
 
     fun startInteractiveSession() {
@@ -514,6 +521,7 @@ private class Nimbus3DRenderer(private val context: Context) {
     @Volatile private var surfaceR = 0.08f
     @Volatile private var surfaceG = 0.08f
     @Volatile private var surfaceB = 0.10f
+    @Volatile private var badgeAlpha = 1f
 
     // Physical tilt spring state
     @Volatile private var sensorTargetYaw = 0f
@@ -538,7 +546,7 @@ private class Nimbus3DRenderer(private val context: Context) {
     private var xOffset = 0f
     private var cameraZ = 3.55f
 
-    fun updateColors(primary: Color, secondary: Color, surface: Color) {
+    fun updateColors(primary: Color, secondary: Color, surface: Color, alpha: Float = 1f) {
         primaryR = primary.red
         primaryG = primary.green
         primaryB = primary.blue
@@ -550,6 +558,8 @@ private class Nimbus3DRenderer(private val context: Context) {
         surfaceR = surface.red
         surfaceG = surface.green
         surfaceB = surface.blue
+
+        badgeAlpha = alpha.coerceIn(0f, 1f)
     }
 
     fun setSensorTarget(yawDeg: Float, pitchDeg: Float) {
@@ -698,7 +708,7 @@ private class Nimbus3DRenderer(private val context: Context) {
             (totalYaw * (PI.toFloat() / 180f)) * 0.22f,
             (totalPitch * (PI.toFloat() / 180f)) * 0.22f
         )
-        GLES20.glUniform1f(uAlphaLoc, enterAlpha)
+        GLES20.glUniform1f(uAlphaLoc, enterAlpha * badgeAlpha)
         GLES20.glUniform1f(uSpec1Loc, 1.35f)
         GLES20.glUniform1f(uSpec2Loc, 0.28f)
         GLES20.glUniform1f(uNormalSpecLoc, 0.58f)
@@ -931,7 +941,7 @@ private class Nimbus3DRenderer(private val context: Context) {
                     + fleckColor * (fleckSpec1 + fleckSpec2)
                     + rimGlow;
 
-                gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), u_Alpha);
+                gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0) * u_Alpha, u_Alpha);
             }
         """
     }

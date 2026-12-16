@@ -24,6 +24,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,9 +51,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
@@ -78,8 +79,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -101,7 +104,6 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.sin
 
 private enum class LiveVoicePhase(val label: String) {
@@ -458,18 +460,19 @@ fun LiveVoiceScreen(
     }
 
     val colorScheme = MaterialTheme.colorScheme
-    val darkBackdrop = Color(0xFF0A0B10)
-    val darkSurfacePill = Color(0xFF1A1C26)
+    val darkBackdrop = Color(0xFF060B14)
+    val dockSurface = Color(0xFF0E1726)
+    val dockButtonSurface = Color(0xFF162032)
     val primaryAccent = colorScheme.primary
-    val tertiaryAccent = colorScheme.tertiary
-    val secondaryAccent = colorScheme.secondary
+    val capsuleGlowBlue = Color(0xFF4C8DFF)
+    val micActiveCyan = Color(0xFF19B5FE)
 
     val activeAccent by animateColorAsState(
         targetValue = when (phase) {
             LiveVoicePhase.LISTENING -> primaryAccent
-            LiveVoicePhase.THINKING -> tertiaryAccent
-            LiveVoicePhase.SPEAKING -> Color(0xFF8AB4F8)
-            LiveVoicePhase.PAUSED -> secondaryAccent.copy(alpha = 0.7f)
+            LiveVoicePhase.THINKING -> Color(0xFF7AA7FF)
+            LiveVoicePhase.SPEAKING -> capsuleGlowBlue
+            LiveVoicePhase.PAUSED -> Color(0xFF6B7B96)
         },
         animationSpec = expressiveEffectsSpring(),
         label = "live_voice_accent"
@@ -483,26 +486,35 @@ fun LiveVoiceScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
+            .background(darkBackdrop)
+    ) {
+        // Subtle bottom-rising Monet radial glow
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val glowCenter = Offset(size.width / 2f, size.height * 0.94f)
+            val glowRadius = size.maxDimension * 0.65f
+            drawRect(
+                brush = Brush.radialGradient(
                     colors = listOf(
-                        darkBackdrop,
-                        Color(0xFF0E1019),
-                        darkBackdrop
-                    )
+                        primaryAccent.copy(alpha = 0.25f),
+                        capsuleGlowBlue.copy(alpha = 0.12f),
+                        Color.Transparent
+                    ),
+                    center = glowCenter,
+                    radius = glowRadius
                 )
             )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-    ) {
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 16.dp),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Top bar: Gemini Live + model shortName + language chip + status pill
+            // Top bar: Gemini Live + model shortName, RU/EN toggle chip, subtle status pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -512,7 +524,7 @@ fun LiveVoiceScreen(
                     Text(
                         text = "Gemini Live",
                         style = MaterialTheme.typography.titleLarge,
-                        color = Color(0xFFF2F3F8),
+                        color = Color(0xFFF2F5FA),
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -520,7 +532,7 @@ fun LiveVoiceScreen(
                     Text(
                         text = selectedModel?.shortName ?: "Auto",
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF9EA2B3),
+                        color = Color(0xFF8C9BB5),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -532,7 +544,6 @@ fun LiveVoiceScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Language toggle chip (RU / EN)
                     Surface(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -548,30 +559,31 @@ fun LiveVoiceScreen(
                             }
                         },
                         shape = RoundedCornerShape(50),
-                        color = darkSurfacePill
+                        color = dockSurface,
+                        border = BorderStroke(1.dp, Color(0xFF1F2D45))
                     ) {
                         Text(
                             text = selectedLanguage.code,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = primaryAccent,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            color = micActiveCyan,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }
 
-                    // Status pill
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = darkSurfacePill
+                        color = dockSurface,
+                        border = BorderStroke(1.dp, Color(0xFF1F2D45))
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(8.dp)
+                                    .size(7.dp)
                                     .clip(CircleShape)
                                     .background(activeAccent)
                             )
@@ -586,7 +598,7 @@ fun LiveVoiceScreen(
                                 Text(
                                     text = label,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color(0xFFE6E8F0)
+                                    color = Color(0xFFE2ECFF)
                                 )
                             }
                         }
@@ -594,31 +606,29 @@ fun LiveVoiceScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Center orb area
+            // Center area: Live transcript / subtitles or permission prompt
             Box(
                 modifier = Modifier
-                    .weight(1.1f)
+                    .weight(1f)
                     .fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
                 if (!hasAudioPermission && !isKeyboardOpen) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.padding(horizontal = 16.dp)
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.padding(horizontal = 20.dp)
                     ) {
                         Text(
                             text = "Нужен доступ к микрофону",
                             style = MaterialTheme.typography.titleMedium,
-                            color = Color(0xFFF2F3F8),
+                            color = Color(0xFFF2F5FA),
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            text = "Разрешите запись аудио для голосового общения или нажмите кнопку клавиатуры внизу.",
+                            text = "Разрешите запись аудио для голосового общения или нажмите плюс внизу, чтобы написать.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = Color(0xFF9EA2B3),
+                            color = Color(0xFF8C9BB5),
                             textAlign = TextAlign.Center
                         )
                         Button(
@@ -627,127 +637,103 @@ fun LiveVoiceScreen(
                             },
                             shape = RoundedCornerShape(50),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = primaryAccent,
-                                contentColor = colorScheme.onPrimary
+                                containerColor = micActiveCyan,
+                                contentColor = Color(0xFF061320)
                             )
                         ) {
-                            Text(text = "Разрешить микрофон")
+                            Text(text = "Разрешить микрофон", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 } else {
                     Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(subtitleScrollState)
+                            .padding(horizontal = 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        AudioReactiveOrb(
-                            phase = phase,
-                            rmsLevel = rmsLevel,
-                            primaryColor = primaryAccent,
-                            tertiaryColor = tertiaryAccent,
-                            activeAccent = activeAccent,
-                            onTap = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                when (phase) {
-                                    LiveVoicePhase.SPEAKING, LiveVoicePhase.THINKING -> {
-                                        // Barge-in: interrupt Gemini and start listening immediately
-                                        generationJob?.cancel()
-                                        restartListeningJob?.cancel()
-                                        stopSpeakingInternal()
-                                        isPaused = false
-                                        isMuted = false
-                                        if (!isKeyboardOpen && hasAudioPermission) {
-                                            beginListening()
-                                        } else {
-                                            phase = LiveVoicePhase.PAUSED
-                                        }
-                                    }
-                                    LiveVoicePhase.PAUSED -> {
-                                        isKeyboardOpen = false
-                                        isPaused = false
-                                        isMuted = false
-                                        statusNotice = null
-                                        if (hasAudioPermission) {
-                                            beginListening()
-                                        } else {
-                                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                        }
-                                    }
-                                    LiveVoicePhase.LISTENING -> {
-                                        // Force finish speech capture and deliver results early
-                                        voiceController.forceFinishAndDeliver()
-                                    }
-                                }
-                            }
-                        )
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        val orbHint = when {
-                            phase == LiveVoicePhase.SPEAKING -> "Нажмите на сферу, чтобы перебить"
-                            phase == LiveVoicePhase.THINKING -> "Нажмите на сферу, чтобы отменить"
-                            isKeyboardOpen -> "Введите текст ниже — Gemini ответит голосом"
-                            isMuted -> "Микрофон выключен"
-                            phase == LiveVoicePhase.PAUSED -> "Нажмите на сферу, чтобы продолжить"
-                            else -> "Говорите, я слушаю • Нажмите, чтобы отправить"
+                        if (statusNotice != null) {
+                            Text(
+                                text = statusNotice.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colorScheme.error,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
                         }
 
-                        Text(
-                            text = orbHint,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color(0xFF8C90A1),
-                            textAlign = TextAlign.Center
-                        )
+                        val liveUserLine = when {
+                            partialText.isNotBlank() -> partialText
+                            phase == LiveVoicePhase.THINKING && lastUserText.isNotBlank() -> lastUserText
+                            else -> ""
+                        }
+
+                        AnimatedVisibility(
+                            visible = liveUserLine.isNotBlank(),
+                            enter = fadeIn(expressiveEffectsSpring()),
+                            exit = fadeOut(expressiveEffectsSpring())
+                        ) {
+                            Text(
+                                text = liveUserLine,
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = Color(0xFFF2F5FA),
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = assistantText.isNotBlank() && phase != LiveVoicePhase.LISTENING,
+                            enter = fadeIn(expressiveEffectsSpring()),
+                            exit = fadeOut(expressiveEffectsSpring())
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                if (liveUserLine.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                }
+                                Text(
+                                    text = assistantText,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color(0xFFC5D5F0),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+
+                        if (liveUserLine.isBlank() &&
+                            (assistantText.isBlank() || phase == LiveVoicePhase.LISTENING) &&
+                            statusNotice == null
+                        ) {
+                            val idlePrompt = when {
+                                isKeyboardOpen -> "Введите сообщение ниже"
+                                isMuted -> "Микрофон выключен"
+                                phase == LiveVoicePhase.PAUSED -> "Нажмите на капсулу, чтобы продолжить"
+                                phase == LiveVoicePhase.THINKING -> "Думаю над ответом..."
+                                phase == LiveVoicePhase.SPEAKING -> "Говорю..."
+                                else -> "Говорите, я слушаю"
+                            }
+                            Text(
+                                text = idlePrompt,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = Color(0xFF7D8DA8),
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             }
 
-            // Live subtitle area
-            Column(
+            // Gentle ambient Monet wave/aura above the bottom dock
+            AmbientMonetWave(
+                phase = phase,
+                rmsLevel = rmsLevel,
+                primaryColor = primaryAccent,
+                glowColor = capsuleGlowBlue,
                 modifier = Modifier
-                    .weight(0.65f)
                     .fillMaxWidth()
-                    .verticalScroll(subtitleScrollState)
-                    .padding(horizontal = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                if (statusNotice != null) {
-                    Text(
-                        text = statusNotice.orEmpty(),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.error,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-
-                val liveUserLine = when {
-                    partialText.isNotBlank() -> partialText
-                    phase == LiveVoicePhase.THINKING && lastUserText.isNotBlank() -> lastUserText
-                    else -> ""
-                }
-
-                if (liveUserLine.isNotBlank()) {
-                    Text(
-                        text = liveUserLine,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color(0xFFF2F3F8),
-                        textAlign = TextAlign.Center
-                    )
-                }
-
-                if (assistantText.isNotBlank() && phase != LiveVoicePhase.LISTENING) {
-                    if (liveUserLine.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                    }
-                    Text(
-                        text = assistantText,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = Color(0xFFD0D4E4),
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
+                    .height(54.dp)
+            )
 
             // Inline keyboard fallback input bar
             AnimatedVisibility(
@@ -766,10 +752,11 @@ fun LiveVoiceScreen(
 
                 Surface(
                     shape = RoundedCornerShape(28.dp),
-                    color = darkSurfacePill,
+                    color = dockSurface,
+                    border = BorderStroke(1.dp, Color(0xFF1F2D45)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp, bottom = 12.dp)
+                        .padding(bottom = 12.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -788,7 +775,7 @@ fun LiveVoiceScreen(
                                 Text(
                                     text = "Написать Gemini...",
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = Color(0xFF7D8296)
+                                    color = Color(0xFF7D8DA8)
                                 )
                             }
                             BasicTextField(
@@ -796,9 +783,9 @@ fun LiveVoiceScreen(
                                 onValueChange = { typedPrompt = it },
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    color = Color(0xFFF2F3F8)
+                                    color = Color(0xFFF2F5FA)
                                 ),
-                                cursorBrush = SolidColor(primaryAccent),
+                                cursorBrush = SolidColor(micActiveCyan),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(onSend = { sendTyped() }),
                                 modifier = Modifier.fillMaxWidth()
@@ -813,14 +800,14 @@ fun LiveVoiceScreen(
                                 }
                             },
                             shape = CircleShape,
-                            color = if (canSendTyped) primaryAccent else Color(0xFF282B38),
+                            color = if (canSendTyped) micActiveCyan else dockButtonSurface,
                             modifier = Modifier.size(40.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowUpward,
                                     contentDescription = "Отправить",
-                                    tint = if (canSendTyped) colorScheme.onPrimary else Color(0xFF7D8296),
+                                    tint = if (canSendTyped) Color(0xFF061320) else Color(0xFF7D8DA8),
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -829,151 +816,190 @@ fun LiveVoiceScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-            // Bottom controls: Keyboard, Mute/Unmute, Pause/Resume, End Call
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
+            // Bottom Floating Capsule Dock (matching 2026 Gemini Live UI)
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = dockSurface,
+                border = BorderStroke(1.dp, Color(0xFF1B283E)),
+                modifier = Modifier.padding(bottom = 10.dp)
             ) {
-                // Keyboard text fallback toggle
-                val keyboardContainerColor by animateColorAsState(
-                    targetValue = if (isKeyboardOpen) primaryAccent else darkSurfacePill,
-                    animationSpec = expressiveEffectsSpring(),
-                    label = "keyboard_bg"
-                )
-                val keyboardIconColor by animateColorAsState(
-                    targetValue = if (isKeyboardOpen) colorScheme.onPrimary else Color(0xFFE6E8F0),
-                    animationSpec = expressiveEffectsSpring(),
-                    label = "keyboard_fg"
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1. '+' button (toggles inline keyboard input bar)
+                    val plusContainerColor by animateColorAsState(
+                        targetValue = if (isKeyboardOpen) micActiveCyan else dockButtonSurface,
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "plus_bg"
+                    )
+                    val plusIconColor by animateColorAsState(
+                        targetValue = if (isKeyboardOpen) Color(0xFF061320) else Color(0xFFD6E4FF),
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "plus_fg"
+                    )
 
-                LiveControlButton(
-                    containerColor = keyboardContainerColor,
-                    contentColor = keyboardIconColor,
-                    icon = Icons.Rounded.Keyboard,
-                    contentDescription = if (isKeyboardOpen) "Скрыть клавиатуру" else "Ввести текст",
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        val nextOpen = !isKeyboardOpen
-                        isKeyboardOpen = nextOpen
-                        if (nextOpen) {
-                            restartListeningJob?.cancel()
-                            voiceController.stopListening()
-                            if (phase == LiveVoicePhase.LISTENING) {
-                                phase = LiveVoicePhase.PAUSED
-                            }
-                        } else if (!isPaused && !isMuted && hasAudioPermission && phase == LiveVoicePhase.PAUSED) {
-                            beginListening()
-                        }
-                    }
-                )
-
-                // Mute / Unmute Mic
-                val muteContainerColor by animateColorAsState(
-                    targetValue = if (isMuted) Color(0xFF3A2429) else darkSurfacePill,
-                    animationSpec = expressiveEffectsSpring(),
-                    label = "mute_bg"
-                )
-                val muteIconColor by animateColorAsState(
-                    targetValue = if (isMuted) Color(0xFFFFB4AB) else Color(0xFFE6E8F0),
-                    animationSpec = expressiveEffectsSpring(),
-                    label = "mute_fg"
-                )
-
-                LiveControlButton(
-                    containerColor = muteContainerColor,
-                    contentColor = muteIconColor,
-                    icon = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = if (isMuted) "Включить микрофон" else "Выключить микрофон",
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (!hasAudioPermission) {
-                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            return@LiveControlButton
-                        }
-                        val nextMuted = !isMuted
-                        isMuted = nextMuted
-                        if (nextMuted) {
-                            restartListeningJob?.cancel()
-                            voiceController.stopListening()
-                            if (phase == LiveVoicePhase.LISTENING) {
-                                phase = LiveVoicePhase.PAUSED
-                            }
-                        } else {
-                            isKeyboardOpen = false
-                            if (!isPaused && phase == LiveVoicePhase.PAUSED) {
+                    DockCircleButton(
+                        containerColor = plusContainerColor,
+                        contentColor = plusIconColor,
+                        icon = Icons.Rounded.Add,
+                        contentDescription = if (isKeyboardOpen) "Скрыть клавиатуру" else "Ввести текст",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val nextOpen = !isKeyboardOpen
+                            isKeyboardOpen = nextOpen
+                            if (nextOpen) {
+                                restartListeningJob?.cancel()
+                                voiceController.stopListening()
+                                if (phase == LiveVoicePhase.LISTENING) {
+                                    phase = LiveVoicePhase.PAUSED
+                                }
+                            } else if (!isPaused && !isMuted && hasAudioPermission && phase == LiveVoicePhase.PAUSED) {
                                 beginListening()
                             }
                         }
-                    }
-                )
+                    )
 
-                // Pause / Resume
-                val pauseContainerColor by animateColorAsState(
-                    targetValue = if (isPaused) primaryAccent else darkSurfacePill,
-                    animationSpec = expressiveEffectsSpring(),
-                    label = "pause_bg"
-                )
-                val pauseIconColor by animateColorAsState(
-                    targetValue = if (isPaused) colorScheme.onPrimary else Color(0xFFE6E8F0),
-                    animationSpec = expressiveEffectsSpring(),
-                    label = "pause_fg"
-                )
+                    // 2. Pause / Resume button
+                    val pauseContainerColor by animateColorAsState(
+                        targetValue = if (isPaused) Color(0xFF203352) else dockButtonSurface,
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "pause_bg"
+                    )
 
-                LiveControlButton(
-                    containerColor = pauseContainerColor,
-                    contentColor = pauseIconColor,
-                    icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    contentDescription = if (isPaused) "Продолжить" else "Пауза",
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (!hasAudioPermission) {
-                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            return@LiveControlButton
+                    DockCircleButton(
+                        containerColor = pauseContainerColor,
+                        contentColor = Color(0xFFD6E4FF),
+                        icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = if (isPaused) "Продолжить" else "Пауза",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (!hasAudioPermission) {
+                                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                return@DockCircleButton
+                            }
+                            val nextPaused = !isPaused
+                            isPaused = nextPaused
+                            if (nextPaused) {
+                                generationJob?.cancel()
+                                restartListeningJob?.cancel()
+                                voiceController.stopListening()
+                                stopSpeakingInternal()
+                                phase = LiveVoicePhase.PAUSED
+                            } else {
+                                isMuted = false
+                                isKeyboardOpen = false
+                                statusNotice = null
+                                beginListening()
+                            }
                         }
-                        val nextPaused = !isPaused
-                        isPaused = nextPaused
-                        if (nextPaused) {
+                    )
+
+                    // 3. Center Glowing Voice Capsule (88.dp x 52.dp)
+                    CenterVoiceCapsule(
+                        phase = phase,
+                        rmsLevel = rmsLevel,
+                        primaryColor = primaryAccent,
+                        glowColor = capsuleGlowBlue,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            when (phase) {
+                                LiveVoicePhase.SPEAKING, LiveVoicePhase.THINKING -> {
+                                    generationJob?.cancel()
+                                    restartListeningJob?.cancel()
+                                    stopSpeakingInternal()
+                                    isPaused = false
+                                    isMuted = false
+                                    if (!isKeyboardOpen && hasAudioPermission) {
+                                        beginListening()
+                                    } else {
+                                        phase = LiveVoicePhase.PAUSED
+                                    }
+                                }
+                                LiveVoicePhase.PAUSED -> {
+                                    isKeyboardOpen = false
+                                    isPaused = false
+                                    isMuted = false
+                                    statusNotice = null
+                                    if (hasAudioPermission) {
+                                        beginListening()
+                                    } else {
+                                        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                                LiveVoicePhase.LISTENING -> {
+                                    voiceController.forceFinishAndDeliver()
+                                }
+                            }
+                        }
+                    )
+
+                    // 4. Mic Button (48.dp circle)
+                    val micContainerColor by animateColorAsState(
+                        targetValue = if (!isMuted) micActiveCyan else dockButtonSurface,
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "mic_bg"
+                    )
+                    val micIconColor by animateColorAsState(
+                        targetValue = if (!isMuted) Color(0xFF061320) else Color(0xFF8C9BB5),
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "mic_fg"
+                    )
+
+                    DockCircleButton(
+                        containerColor = micContainerColor,
+                        contentColor = micIconColor,
+                        icon = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        contentDescription = if (isMuted) "Включить микрофон" else "Выключить микрофон",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (!hasAudioPermission) {
+                                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                return@DockCircleButton
+                            }
+                            val nextMuted = !isMuted
+                            isMuted = nextMuted
+                            if (nextMuted) {
+                                restartListeningJob?.cancel()
+                                voiceController.stopListening()
+                                if (phase == LiveVoicePhase.LISTENING) {
+                                    phase = LiveVoicePhase.PAUSED
+                                }
+                            } else {
+                                isKeyboardOpen = false
+                                if (!isPaused && phase == LiveVoicePhase.PAUSED) {
+                                    beginListening()
+                                }
+                            }
+                        }
+                    )
+
+                    // 5. Close Button (48.dp circle)
+                    DockCircleButton(
+                        containerColor = dockButtonSurface,
+                        contentColor = Color(0xFFE2ECFF),
+                        icon = Icons.Rounded.Close,
+                        contentDescription = "Завершить разговор",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             generationJob?.cancel()
                             restartListeningJob?.cancel()
                             voiceController.stopListening()
                             stopSpeakingInternal()
-                            phase = LiveVoicePhase.PAUSED
-                        } else {
-                            isMuted = false
-                            isKeyboardOpen = false
-                            statusNotice = null
-                            beginListening()
+                            onClose()
                         }
-                    }
-                )
-
-                // End Call
-                LiveControlButton(
-                    containerColor = Color(0xFFD93025),
-                    contentColor = Color.White,
-                    icon = Icons.Rounded.Close,
-                    contentDescription = "Завершить разговор",
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        generationJob?.cancel()
-                        restartListeningJob?.cancel()
-                        voiceController.stopListening()
-                        stopSpeakingInternal()
-                        onClose()
-                    }
-                )
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun LiveControlButton(
+private fun DockCircleButton(
     containerColor: Color,
     contentColor: Color,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -984,151 +1010,149 @@ private fun LiveControlButton(
         onClick = onClick,
         shape = CircleShape,
         color = containerColor,
-        modifier = Modifier.size(58.dp)
+        modifier = Modifier.size(48.dp)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = contentColor,
-                modifier = Modifier.size(26.dp)
+                modifier = Modifier.size(22.dp)
             )
         }
     }
 }
 
 @Composable
-private fun AudioReactiveOrb(
+private fun CenterVoiceCapsule(
     phase: LiveVoicePhase,
     rmsLevel: Float,
     primaryColor: Color,
-    tertiaryColor: Color,
-    activeAccent: Color,
-    onTap: () -> Unit
+    glowColor: Color,
+    onClick: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "live_orb_motion")
-
-    val breathPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "orb_breath"
-    )
-
-    val rippleProgress by infiniteTransition.animateFloat(
+    val infiniteTransition = rememberInfiniteTransition(label = "capsule_pulse")
+    val breath by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "orb_ripple"
-    )
-
-    val speechPulse by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 720, easing = LinearEasing),
+            animation = tween(durationMillis = 1500, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "orb_speech_pulse"
+        label = "capsule_breath"
     )
 
     val targetScale = when (phase) {
-        LiveVoicePhase.LISTENING -> 1f + rmsLevel * 0.28f
-        LiveVoicePhase.THINKING -> 0.94f + 0.06f * sin(breathPhase)
-        LiveVoicePhase.SPEAKING -> 1.04f + speechPulse * 0.14f
-        LiveVoicePhase.PAUSED -> 0.86f
+        LiveVoicePhase.LISTENING -> 1f + (rmsLevel * 0.14f) + (breath * 0.03f)
+        LiveVoicePhase.SPEAKING -> 1.03f + (breath * 0.08f)
+        LiveVoicePhase.THINKING -> 0.98f + (breath * 0.05f)
+        LiveVoicePhase.PAUSED -> 0.96f
     }
 
     val animatedScale by animateFloatAsState(
         targetValue = targetScale,
         animationSpec = expressiveSpatialSpring(),
-        label = "orb_spring_scale"
+        label = "capsule_scale"
     )
+
+    val glowIntensity = when (phase) {
+        LiveVoicePhase.LISTENING -> (0.78f + rmsLevel * 0.22f).coerceIn(0f, 1f)
+        LiveVoicePhase.SPEAKING -> 0.88f + breath * 0.12f
+        LiveVoicePhase.THINKING -> 0.65f + breath * 0.2f
+        LiveVoicePhase.PAUSED -> 0.35f
+    }
 
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = Modifier
-            .size(260.dp)
+            .size(width = 88.dp, height = 52.dp)
+            .graphicsLayer {
+                scaleX = animatedScale
+                scaleY = animatedScale
+            }
+            .clip(RoundedCornerShape(999.dp))
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFF060B14),
+                        Color(0xFF0A162D),
+                        primaryColor.copy(alpha = 0.72f * glowIntensity),
+                        glowColor.copy(alpha = 0.96f * glowIntensity)
+                    )
+                )
+            )
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
-                onClick = onTap
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val baseRadius = size.minDimension * 0.24f * animatedScale
-            val isActive = phase != LiveVoicePhase.PAUSED
+                onClick = onClick
+            )
+    )
+}
 
-            // Concentric ripple rings
-            if (isActive) {
-                val ringCount = 3
-                val energyBoost = when (phase) {
-                    LiveVoicePhase.LISTENING -> 0.35f + rmsLevel * 0.65f
-                    LiveVoicePhase.SPEAKING -> 0.55f + speechPulse * 0.35f
-                    LiveVoicePhase.THINKING -> 0.45f
-                    LiveVoicePhase.PAUSED -> 0f
-                }
+@Composable
+private fun AmbientMonetWave(
+    phase: LiveVoicePhase,
+    rmsLevel: Float,
+    primaryColor: Color,
+    glowColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "ambient_wave")
+    val waveShift by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 3200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wave_shift"
+    )
 
-                for (i in 0 until ringCount) {
-                    val shifted = (rippleProgress + i / ringCount.toFloat()) % 1f
-                    val ringRadius = baseRadius * (1.05f + shifted * (1.15f + rmsLevel * 0.3f))
-                    val alpha = ((1f - shifted) * 0.42f * energyBoost).coerceIn(0f, 0.5f)
-                    drawCircle(
-                        color = activeAccent.copy(alpha = alpha),
-                        radius = ringRadius,
-                        center = center,
-                        style = Stroke(width = (3.5f - shifted * 2f).dp.toPx())
-                    )
-                }
+    val amplitudeFactor = when (phase) {
+        LiveVoicePhase.LISTENING -> 0.35f + rmsLevel * 0.65f
+        LiveVoicePhase.SPEAKING -> 0.65f
+        LiveVoicePhase.THINKING -> 0.4f
+        LiveVoicePhase.PAUSED -> 0.12f
+    }
+
+    val animatedAmplitude by animateFloatAsState(
+        targetValue = amplitudeFactor,
+        animationSpec = expressiveSpatialSpring(),
+        label = "wave_amp"
+    )
+
+    Canvas(modifier = modifier) {
+        val midY = size.height * 0.55f
+        val maxAmp = size.height * 0.34f * animatedAmplitude
+        val steps = 48
+        val path = Path()
+
+        for (i in 0..steps) {
+            val fraction = i / steps.toFloat()
+            val x = fraction * size.width
+            val envelope = sin(fraction * PI).toFloat()
+            val y = midY + sin(fraction * 4f * PI.toFloat() + waveShift) * maxAmp * envelope
+            if (i == 0) {
+                path.moveTo(x, y)
+            } else {
+                path.lineTo(x, y)
             }
-
-            // Ambient outer glow
-            val glowRadius = baseRadius * 1.95f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        activeAccent.copy(alpha = if (isActive) 0.34f else 0.12f),
-                        tertiaryColor.copy(alpha = if (isActive) 0.14f else 0.04f),
-                        Color.Transparent
-                    ),
-                    center = center,
-                    radius = glowRadius
-                ),
-                radius = glowRadius,
-                center = center
-            )
-
-            // Orbital highlight shift for fluid Monet look
-            val orbitOffset = Offset(
-                x = center.x + cos(breathPhase) * baseRadius * 0.28f,
-                y = center.y + sin(breathPhase) * baseRadius * 0.28f
-            )
-
-            // Core Monet orb
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = if (isActive) 0.92f else 0.45f),
-                        activeAccent.copy(alpha = if (isActive) 0.95f else 0.55f),
-                        primaryColor.copy(alpha = if (isActive) 0.85f else 0.40f),
-                        tertiaryColor.copy(alpha = if (isActive) 0.68f else 0.30f)
-                    ),
-                    center = orbitOffset,
-                    radius = baseRadius * 1.35f
-                ),
-                radius = baseRadius,
-                center = center
-            )
         }
+
+        drawPath(
+            path = path,
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    primaryColor.copy(alpha = 0.42f * animatedAmplitude + 0.12f),
+                    glowColor.copy(alpha = 0.68f * animatedAmplitude + 0.15f),
+                    primaryColor.copy(alpha = 0.42f * animatedAmplitude + 0.12f),
+                    Color.Transparent
+                )
+            ),
+            style = Stroke(width = 2.5.dp.toPx())
+        )
     }
 }
 

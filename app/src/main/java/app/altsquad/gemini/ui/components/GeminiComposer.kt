@@ -144,6 +144,7 @@ fun GeminiComposer(
     onRemoveAttachment: (String) -> Unit,
     onPickPhotos: () -> Unit,
     onPickFiles: () -> Unit,
+    hasProSubscription: Boolean = false,
     isTaskMode: Boolean,
     onSetTaskMode: (Boolean) -> Unit,
     isTemporaryChat: Boolean,
@@ -301,7 +302,7 @@ fun GeminiComposer(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         AnimatedVisibility(
-            visible = !isTemporaryChat,
+            visible = hasProSubscription && !isTemporaryChat,
             enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
             exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
         ) {
@@ -416,7 +417,7 @@ fun GeminiComposer(
                             Text(
                                 text = when {
                                     isListening -> "Слушаю..."
-                                    isTaskMode && !isTemporaryChat -> "Опишите задачу"
+                                    isTaskMode && hasProSubscription && !isTemporaryChat -> "Опишите задачу"
                                     else -> "Спросить Gemini..."
                                 },
                                 style = MaterialTheme.typography.bodyLarge,
