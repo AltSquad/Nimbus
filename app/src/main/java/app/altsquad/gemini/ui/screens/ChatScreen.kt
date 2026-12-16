@@ -14,13 +14,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -114,9 +108,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -143,7 +135,6 @@ import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.ThinkingCard
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
-import app.altsquad.gemini.ui.theme.expressiveSpatialSpring
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.altsquad.gemini.viewmodel.GeminiUiState
 import app.altsquad.gemini.viewmodel.GeminiViewModel
@@ -861,27 +852,6 @@ private fun EmptyChatGreeting(
         animationSpec = expressiveEffectsSpring(),
         label = "empty_greeting_badge_alpha"
     )
-    val ringAlpha by animateFloatAsState(
-        targetValue = if (isTemporaryChat) 1f else 0f,
-        animationSpec = expressiveEffectsSpring(),
-        label = "temp_chat_ring_alpha"
-    )
-    val ringScale by animateFloatAsState(
-        targetValue = if (isTemporaryChat) 1f else 0.86f,
-        animationSpec = expressiveSpatialSpring(),
-        label = "temp_chat_ring_scale"
-    )
-    val infiniteTransition = rememberInfiniteTransition(label = "temp_chat_ring_transition")
-    val dashPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 32f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "temp_chat_dash_phase"
-    )
-    val ringColor = MaterialTheme.colorScheme.outline
 
     Box(
         modifier = modifier
@@ -893,39 +863,14 @@ private fun EmptyChatGreeting(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Box(
-                modifier = Modifier.size(184.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                if (ringAlpha > 0.01f) {
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .scale(ringScale)
-                    ) {
-                        val strokeWidth = 2.5.dp.toPx()
-                        drawCircle(
-                            color = ringColor.copy(alpha = 0.65f * ringAlpha),
-                            radius = (size.minDimension / 2f) - strokeWidth,
-                            style = Stroke(
-                                width = strokeWidth,
-                                cap = StrokeCap.Round,
-                                pathEffect = PathEffect.dashPathEffect(
-                                    intervals = floatArrayOf(18f, 14f),
-                                    phase = dashPhase
-                                )
-                            )
-                        )
-                    }
-                }
-                Hero3DBadge(
-                    modifier = Modifier.size(152.dp),
-                    primaryColor = MaterialTheme.colorScheme.primary,
-                    secondaryColor = MaterialTheme.colorScheme.tertiary,
-                    isMonochrome = isTemporaryChat,
-                    badgeAlpha = badgeAlpha
-                )
-            }
+            Hero3DBadge(
+                modifier = Modifier.size(152.dp),
+                primaryColor = MaterialTheme.colorScheme.primary,
+                secondaryColor = MaterialTheme.colorScheme.tertiary,
+                isMonochrome = isTemporaryChat,
+                badgeAlpha = badgeAlpha,
+                showDashedOutline = isTemporaryChat
+            )
             Spacer(modifier = Modifier.height(16.dp))
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,

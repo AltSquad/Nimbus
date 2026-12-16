@@ -112,6 +112,21 @@ data class UsageStats(
 )
 
 @Serializable
+data class UsageWindow(
+    val percentUsed: Int,
+    val resetEpochSeconds: Long? = null
+)
+
+@Serializable
+data class RealUsageLimits(
+    val planLabel: String? = null,
+    val currentWindow: UsageWindow? = null,
+    val weeklyWindow: UsageWindow? = null,
+    val fetchedAtMs: Long = 0L,
+    val errorMessage: String? = null
+)
+
+@Serializable
 data class MemoryExportBundle(
     val customInstructions: String = "",
     val personalizationEnabled: Boolean = true,

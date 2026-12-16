@@ -16,3 +16,5 @@
 *.keystore
 *.jks
 local.properties
+
+!app/nimbus-debug.keystore

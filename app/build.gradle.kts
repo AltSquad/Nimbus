@@ -21,6 +21,15 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("nimbus-debug.keystore")
+            storePassword = "nimbusdebug"
+            keyAlias = "nimbus"
+            keyPassword = "nimbusdebug"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -32,6 +41,7 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

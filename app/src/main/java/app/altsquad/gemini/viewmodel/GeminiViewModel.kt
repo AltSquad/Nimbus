@@ -13,6 +13,7 @@ import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.GemBot
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.MemoryExportBundle
+import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.UsageStats
 import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.network.GeminiApiException
@@ -70,6 +71,8 @@ data class GeminiUiState(
     val thinkingLevelOverride: Int? = null,
     val settings: AppSettings = AppSettings(),
     val usageStats: UsageStats = UsageStats(),
+    val realUsageLimits: RealUsageLimits? = null,
+    val isLoadingUsageLimits: Boolean = false,
     val builtInGems: List<GemBot> = LocalChatStore.defaultBuiltInGems(),
     val snackbarMessage: String? = null,
     val canNavigateBackFromAuth: Boolean = false
@@ -222,8 +225,36 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
+            refreshUsageLimits()
             syncChatsInternal()
             _uiState.update { it.copy(isInitializing = false) }
+        }
+    }
+
+    fun refreshUsageLimits() {
+        if (_uiState.value.isLoadingUsageLimits) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingUsageLimits = true) }
+            val result = webClient.fetchUsageLimits()
+            result.onSuccess { limits ->
+                _uiState.update { state ->
+                    state.copy(
+                        realUsageLimits = limits,
+                        isLoadingUsageLimits = false
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        realUsageLimits = RealUsageLimits(
+                            planLabel = if (state.hasProSubscription) "PRO" else "Free",
+                            fetchedAtMs = System.currentTimeMillis(),
+                            errorMessage = err.message ?: "Не удалось загрузить лимиты"
+                        ),
+                        isLoadingUsageLimits = false
+                    )
+                }
+            }
         }
     }
 
@@ -1296,6 +1327,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 isSessionReady = false,
                 accountEmail = null,
                 hasProSubscription = false,
+                realUsageLimits = null,
+                isLoadingUsageLimits = false,
                 isTaskMode = false,
                 isTemporaryChat = false,
                 temporarySession = null,

@@ -44,20 +44,15 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Assistant
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.Diamond
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.ImportExport
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Psychology
@@ -65,16 +60,17 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SwitchAccount
-import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -82,12 +78,12 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -112,7 +108,8 @@ import app.altsquad.gemini.BuildConfig
 import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.GemBot
 import app.altsquad.gemini.data.NetworkDebugLog
-import app.altsquad.gemini.data.UsageStats
+import app.altsquad.gemini.data.RealUsageLimits
+import app.altsquad.gemini.data.UsageWindow
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
@@ -120,22 +117,20 @@ import app.altsquad.gemini.ui.theme.expressiveSpatialSpring
 import app.altsquad.gemini.viewmodel.AppScreen
 import app.altsquad.gemini.viewmodel.GeminiUiState
 import app.altsquad.gemini.viewmodel.GeminiViewModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private enum class SettingsPage(val title: String) {
     MAIN("Настройки"),
-    ACCOUNT("Настройки аккаунта"),
+    ACCOUNT("Аккаунт Google"),
     USAGE_LIMITS("Лимиты на использование"),
-    PERSONALIZATION("Персонализированный интеллект"),
-    APPEARANCE("Тема и оформление"),
-    GEMS("Менеджер Gem-ботов"),
-    TASKS_REASONING("Задачи и рассуждения"),
+    APPEARANCE("Внешний вид"),
+    MODELS_REASONING("Модели и рассуждения"),
+    INSTRUCTIONS_GEMS("Инструкции и Gem-боты"),
     VOICE_ASSISTANT("Голосовой ввод и ассистент"),
-    NOTIFICATIONS("Уведомления"),
-    MEDIA_BROWSER("Мультимедиа и браузер"),
-    HISTORY("История Gemini"),
-    MEMORY_IMPORT("Импорт и экспорт памяти"),
-    PRIVACY_NETWORK("Центр конфиденциальности"),
-    ABOUT("О Nimbus")
+    HISTORY_BACKUP("История и резервные копии"),
+    NETWORK_DIAGNOSTICS("Сеть и диагностика")
 }
 
 private enum class SegmentedPosition {
@@ -169,38 +164,23 @@ private object PastelBadges {
     val UsageBg = Color(0xFFF7DDA4)
     val UsageFg = Color(0xFF4A3500)
 
-    val PersonalizationBg = Color(0xFFE2BDF2)
-    val PersonalizationFg = Color(0xFF411557)
+    val AppearanceBg = Color(0xFFC6C4F7)
+    val AppearanceFg = Color(0xFF1F1B5A)
 
-    val ThemeBg = Color(0xFFC6C4F7)
-    val ThemeFg = Color(0xFF1F1B5A)
+    val ModelsBg = Color(0xFFF6C8A0)
+    val ModelsFg = Color(0xFF4D2700)
 
-    val GemsBg = Color(0xFFF2B8B5)
-    val GemsFg = Color(0xFF601410)
-
-    val TasksBg = Color(0xFFF6C8A0)
-    val TasksFg = Color(0xFF4D2700)
+    val InstructionsGemsBg = Color(0xFFE2BDF2)
+    val InstructionsGemsFg = Color(0xFF411557)
 
     val VoiceBg = Color(0xFFB6EAB8)
     val VoiceFg = Color(0xFF0B3D14)
 
-    val NotificationsBg = Color(0xFFF5B8C4)
-    val NotificationsFg = Color(0xFF5C1124)
+    val HistoryBackupBg = Color(0xFFA8E4E0)
+    val HistoryBackupFg = Color(0xFF003835)
 
-    val MediaBg = Color(0xFFA8E4E0)
-    val MediaFg = Color(0xFF003835)
-
-    val HistoryBg = Color(0xFFB8D4F8)
-    val HistoryFg = Color(0xFF0B2E59)
-
-    val MemoryBg = Color(0xFFB5E6C8)
-    val MemoryFg = Color(0xFF0D3B23)
-
-    val PrivacyBg = Color(0xFFEDD6A8)
-    val PrivacyFg = Color(0xFF4A3408)
-
-    val AboutBg = Color(0xFFC9CEFA)
-    val AboutFg = Color(0xFF1D2366)
+    val NetworkBg = Color(0xFFEDD6A8)
+    val NetworkFg = Color(0xFF4A3408)
 }
 
 @Composable
@@ -327,18 +307,10 @@ fun SettingsScreen(
 
                 SettingsPage.USAGE_LIMITS -> UsageLimitsSubPage(
                     hasProSubscription = uiState.hasProSubscription,
-                    usageStats = uiState.usageStats,
-                    onResetToday = { viewModel.resetTodayUsageStats() }
-                )
-
-                SettingsPage.PERSONALIZATION -> PersonalizationSubPage(
-                    settings = uiState.settings,
-                    onTogglePersonalization = { enabled ->
-                        viewModel.updateSettings { it.copy(personalizationEnabled = enabled) }
-                    },
-                    onSaveInstructions = { text ->
-                        viewModel.updateSettings { it.copy(customInstructions = text) }
-                    }
+                    realUsageLimits = uiState.realUsageLimits,
+                    isLoading = uiState.isLoadingUsageLimits,
+                    onRefresh = { viewModel.refreshUsageLimits() },
+                    onOpenNetworkLog = { viewModel.navigateTo(AppScreen.DEBUG) }
                 )
 
                 SettingsPage.APPEARANCE -> AppearanceSubPage(
@@ -357,19 +329,7 @@ fun SettingsScreen(
                     }
                 )
 
-                SettingsPage.GEMS -> GemsSubPage(
-                    builtInGems = uiState.builtInGems,
-                    customGems = uiState.settings.customGems,
-                    activeGemId = uiState.settings.activeGemId,
-                    onSelectGem = { viewModel.selectActiveGem(it) },
-                    onAddGem = { name, desc, instructions ->
-                        viewModel.addCustomGem(name, desc, instructions)
-                    },
-                    onDeleteGem = { viewModel.deleteCustomGem(it) }
-                )
-
-                SettingsPage.TASKS_REASONING -> TasksReasoningSubPage(
-                    hasProSubscription = uiState.hasProSubscription,
+                SettingsPage.MODELS_REASONING -> ModelsReasoningSubPage(
                     settings = uiState.settings,
                     onShowThoughtsChange = { enabled ->
                         viewModel.updateSettings { it.copy(showThoughtsByDefault = enabled) }
@@ -377,6 +337,22 @@ fun SettingsScreen(
                     onDefaultThinkingLevelChange = { level ->
                         viewModel.updateSettings { it.copy(defaultThinkingLevel = level) }
                     }
+                )
+
+                SettingsPage.INSTRUCTIONS_GEMS -> InstructionsAndGemsSubPage(
+                    settings = uiState.settings,
+                    builtInGems = uiState.builtInGems,
+                    onTogglePersonalization = { enabled ->
+                        viewModel.updateSettings { it.copy(personalizationEnabled = enabled) }
+                    },
+                    onSaveInstructions = { text ->
+                        viewModel.updateSettings { it.copy(customInstructions = text) }
+                    },
+                    onSelectGem = { viewModel.selectActiveGem(it) },
+                    onAddGem = { name, desc, instructions ->
+                        viewModel.addCustomGem(name, desc, instructions)
+                    },
+                    onDeleteGem = { viewModel.deleteCustomGem(it) }
                 )
 
                 SettingsPage.VOICE_ASSISTANT -> VoiceAssistantSubPage(
@@ -389,36 +365,7 @@ fun SettingsScreen(
                     }
                 )
 
-                SettingsPage.NOTIFICATIONS -> NotificationsSubPage(
-                    settings = uiState.settings,
-                    onNotificationsChange = { enabled ->
-                        viewModel.updateSettings { it.copy(notificationsEnabled = enabled) }
-                    },
-                    onLimitResetNotifyChange = { enabled ->
-                        viewModel.updateSettings { it.copy(notifyOnLimitReset = enabled) }
-                    }
-                )
-
-                SettingsPage.MEDIA_BROWSER -> MediaBrowserSubPage(
-                    settings = uiState.settings,
-                    onMediaHighQualityChange = { enabled ->
-                        viewModel.updateSettings { it.copy(mediaHighQuality = enabled) }
-                    },
-                    onAutoLoadImagesChange = { enabled ->
-                        viewModel.updateSettings { it.copy(autoLoadImages = enabled) }
-                    },
-                    onExternalBrowserChange = { enabled ->
-                        viewModel.updateSettings { it.copy(openLinksInExternalBrowser = enabled) }
-                    },
-                    onNotebookSyncChange = { enabled ->
-                        viewModel.updateSettings { it.copy(notebookAutoSync = enabled) }
-                    },
-                    onDeviceControlChange = { enabled ->
-                        viewModel.updateSettings { it.copy(deviceControlEnabled = enabled) }
-                    }
-                )
-
-                SettingsPage.HISTORY -> HistorySubPage(
+                SettingsPage.HISTORY_BACKUP -> HistoryAndBackupSubPage(
                     settings = uiState.settings,
                     savedChatsCount = uiState.sessions.size,
                     onSaveHistoryChange = { enabled ->
@@ -427,30 +374,19 @@ fun SettingsScreen(
                     onDefaultTempChatChange = { enabled ->
                         viewModel.updateSettings { it.copy(defaultTemporaryChat = enabled) }
                     },
+                    onExportJson = { viewModel.exportMemoryAndChatsJson() },
+                    onImportJson = { raw -> viewModel.importMemoryJson(raw) },
                     onClearAllChats = { viewModel.clearAllChats() }
                 )
 
-                SettingsPage.MEMORY_IMPORT -> MemoryImportSubPage(
-                    onExportJson = { viewModel.exportMemoryAndChatsJson() },
-                    onImportJson = { raw -> viewModel.importMemoryJson(raw) }
-                )
-
-                SettingsPage.PRIVACY_NETWORK -> PrivacyNetworkSubPage(
+                SettingsPage.NETWORK_DIAGNOSTICS -> NetworkDiagnosticsSubPage(
                     settings = uiState.settings,
                     debugEntryCount = debugEntries.size,
+                    modelsCount = uiState.availableModels.size,
                     onAutoRotateChange = { enabled ->
                         viewModel.updateSettings { it.copy(autoRotateCookies = enabled) }
                     },
-                    onContactsAccessChange = { enabled ->
-                        viewModel.updateSettings { it.copy(contactsAccessEnabled = enabled) }
-                    },
                     onOpenNetworkLog = { viewModel.navigateTo(AppScreen.DEBUG) }
-                )
-
-                SettingsPage.ABOUT -> AboutSubPage(
-                    modelsCount = uiState.availableModels.size,
-                    chatsCount = uiState.sessions.size,
-                    debugEntryCount = debugEntries.size
                 )
             }
         }
@@ -463,7 +399,6 @@ private fun MainSettingsList(
     onNavigate: (SettingsPage) -> Unit
 ) {
     val settings = uiState.settings
-    val planLabel = if (uiState.hasProSubscription) "Gemini Pro" else "Gemini Free"
     val themeLabel = when (ThemeMode.fromString(settings.themeMode)) {
         ThemeMode.SYSTEM -> "Системная"
         ThemeMode.LIGHT -> "Светлая"
@@ -482,6 +417,14 @@ private fun MainSettingsList(
         val activeId = settings.activeGemId ?: return@remember null
         (uiState.builtInGems + settings.customGems).firstOrNull { it.id == activeId }?.name
     }
+    val usageSubtitle = remember(uiState.realUsageLimits) {
+        val limits = uiState.realUsageLimits
+        when {
+            limits?.currentWindow != null -> "Текущее использование: ${limits.currentWindow.percentUsed} %"
+            limits?.weeklyWindow != null -> "Недельный лимит: ${limits.weeklyWindow.percentUsed} %"
+            else -> "Проверить квоты Gemini"
+        }
+    }
 
     SettingsScrollColumn {
         SettingsGroup(title = null) {
@@ -490,7 +433,7 @@ private fun MainSettingsList(
                 icon = Icons.Rounded.Person,
                 badgeBg = PastelBadges.AccountBg,
                 badgeFg = PastelBadges.AccountFg,
-                title = "Настройки аккаунта",
+                title = "Аккаунт Google",
                 subtitle = uiState.accountEmail ?: "Не выполнен вход",
                 onClick = { onNavigate(SettingsPage.ACCOUNT) }
             )
@@ -500,7 +443,7 @@ private fun MainSettingsList(
                 badgeBg = PastelBadges.UsageBg,
                 badgeFg = PastelBadges.UsageFg,
                 title = "Лимиты на использование",
-                subtitle = "Запросов сегодня: ${uiState.usageStats.totalMessagesToday} · $planLabel",
+                subtitle = usageSubtitle,
                 onClick = { onNavigate(SettingsPage.USAGE_LIMITS) }
             )
         }
@@ -508,42 +451,33 @@ private fun MainSettingsList(
         SettingsGroup(title = "Настройки") {
             PastelSettingsRow(
                 position = SegmentedPosition.FIRST,
-                icon = Icons.Rounded.AutoAwesome,
-                badgeBg = PastelBadges.PersonalizationBg,
-                badgeFg = PastelBadges.PersonalizationFg,
-                title = "Персонализированный интеллект",
-                subtitle = "Память и инструкции для ответов",
-                onClick = { onNavigate(SettingsPage.PERSONALIZATION) }
-            )
-            PastelSettingsRow(
-                position = SegmentedPosition.MIDDLE,
                 icon = Icons.Rounded.Palette,
-                badgeBg = PastelBadges.ThemeBg,
-                badgeFg = PastelBadges.ThemeFg,
-                title = "Тема и оформление",
+                badgeBg = PastelBadges.AppearanceBg,
+                badgeFg = PastelBadges.AppearanceFg,
+                title = "Внешний вид",
                 subtitle = themeSubtitle,
                 onClick = { onNavigate(SettingsPage.APPEARANCE) }
             )
             PastelSettingsRow(
                 position = SegmentedPosition.MIDDLE,
-                icon = Icons.Rounded.Diamond,
-                badgeBg = PastelBadges.GemsBg,
-                badgeFg = PastelBadges.GemsFg,
-                title = "Менеджер Gem-ботов",
-                subtitle = activeGemName ?: "Создавайте своих ботов",
-                onClick = { onNavigate(SettingsPage.GEMS) }
-            )
-            PastelSettingsRow(
-                position = SegmentedPosition.MIDDLE,
                 icon = Icons.Rounded.Psychology,
-                badgeBg = PastelBadges.TasksBg,
-                badgeFg = PastelBadges.TasksFg,
-                title = "Настройки задач и рассуждений",
-                subtitle = "Уровень мышления и задачи",
-                onClick = { onNavigate(SettingsPage.TASKS_REASONING) }
+                badgeBg = PastelBadges.ModelsBg,
+                badgeFg = PastelBadges.ModelsFg,
+                title = "Модели и рассуждения",
+                subtitle = "Блок размышлений и уровень мышления",
+                onClick = { onNavigate(SettingsPage.MODELS_REASONING) }
             )
             PastelSettingsRow(
                 position = SegmentedPosition.MIDDLE,
+                icon = Icons.Rounded.AutoAwesome,
+                badgeBg = PastelBadges.InstructionsGemsBg,
+                badgeFg = PastelBadges.InstructionsGemsFg,
+                title = "Инструкции и Gem-боты",
+                subtitle = activeGemName ?: "Персонализация и свои боты",
+                onClick = { onNavigate(SettingsPage.INSTRUCTIONS_GEMS) }
+            )
+            PastelSettingsRow(
+                position = SegmentedPosition.LAST,
                 icon = Icons.Rounded.Mic,
                 badgeBg = PastelBadges.VoiceBg,
                 badgeFg = PastelBadges.VoiceFg,
@@ -551,65 +485,26 @@ private fun MainSettingsList(
                 subtitle = "Диктовка и ИИ-помощник системы",
                 onClick = { onNavigate(SettingsPage.VOICE_ASSISTANT) }
             )
-            PastelSettingsRow(
-                position = SegmentedPosition.MIDDLE,
-                icon = Icons.Rounded.Notifications,
-                badgeBg = PastelBadges.NotificationsBg,
-                badgeFg = PastelBadges.NotificationsFg,
-                title = "Уведомления",
-                subtitle = "Оповещения генерации и лимитов",
-                onClick = { onNavigate(SettingsPage.NOTIFICATIONS) }
-            )
-            PastelSettingsRow(
-                position = SegmentedPosition.LAST,
-                icon = Icons.Rounded.Devices,
-                badgeBg = PastelBadges.MediaBg,
-                badgeFg = PastelBadges.MediaFg,
-                title = "Мультимедиа и браузер",
-                subtitle = "Изображения, Notebook, устройства",
-                onClick = { onNavigate(SettingsPage.MEDIA_BROWSER) }
-            )
         }
 
-        SettingsGroup(title = "Данные и конфиденциальность") {
+        SettingsGroup(title = "Данные и сеть") {
             PastelSettingsRow(
                 position = SegmentedPosition.FIRST,
                 icon = Icons.Rounded.History,
-                badgeBg = PastelBadges.HistoryBg,
-                badgeFg = PastelBadges.HistoryFg,
-                title = "История Gemini",
-                subtitle = "Чаты, временный режим и очистка",
-                onClick = { onNavigate(SettingsPage.HISTORY) }
-            )
-            PastelSettingsRow(
-                position = SegmentedPosition.MIDDLE,
-                icon = Icons.Rounded.ImportExport,
-                badgeBg = PastelBadges.MemoryBg,
-                badgeFg = PastelBadges.MemoryFg,
-                title = "Импорт и экспорт памяти",
-                subtitle = "Перенос инструкций и резервных копий",
-                onClick = { onNavigate(SettingsPage.MEMORY_IMPORT) }
+                badgeBg = PastelBadges.HistoryBackupBg,
+                badgeFg = PastelBadges.HistoryBackupFg,
+                title = "История и резервные копии",
+                subtitle = "Чаты, временный режим и JSON",
+                onClick = { onNavigate(SettingsPage.HISTORY_BACKUP) }
             )
             PastelSettingsRow(
                 position = SegmentedPosition.LAST,
                 icon = Icons.Rounded.Shield,
-                badgeBg = PastelBadges.PrivacyBg,
-                badgeFg = PastelBadges.PrivacyFg,
-                title = "Центр конфиденциальности",
-                subtitle = "Куки, контакты и сетевой лог",
-                onClick = { onNavigate(SettingsPage.PRIVACY_NETWORK) }
-            )
-        }
-
-        SettingsGroup(title = "О приложении") {
-            PastelSettingsRow(
-                position = SegmentedPosition.SINGLE,
-                icon = Icons.Rounded.Info,
-                badgeBg = PastelBadges.AboutBg,
-                badgeFg = PastelBadges.AboutFg,
-                title = "О Nimbus",
-                subtitle = "Версия, диагностика и сведения",
-                onClick = { onNavigate(SettingsPage.ABOUT) }
+                badgeBg = PastelBadges.NetworkBg,
+                badgeFg = PastelBadges.NetworkFg,
+                title = "Сеть и диагностика",
+                subtitle = "Куки, сетевой лог · Nimbus ${BuildConfig.VERSION_NAME}",
+                onClick = { onNavigate(SettingsPage.NETWORK_DIAGNOSTICS) }
             )
         }
     }
@@ -623,6 +518,8 @@ private fun AccountSubPage(
     onSignOut: () -> Unit
 ) {
     var showSignOutDialog by remember { mutableStateOf(false) }
+    val planBadgeText = uiState.realUsageLimits?.planLabel?.takeIf { it.isNotBlank() }
+        ?: if (uiState.hasProSubscription) "PRO" else "Free"
 
     if (showSignOutDialog) {
         AlertDialog(
@@ -707,7 +604,7 @@ private fun AccountSubPage(
                                 }
                             ) {
                                 Text(
-                                    text = if (uiState.hasProSubscription) "Gemini Pro" else "Gemini Free",
+                                    text = planBadgeText,
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = if (uiState.hasProSubscription) {
                                         MaterialTheme.colorScheme.onPrimaryContainer
@@ -736,7 +633,7 @@ private fun AccountSubPage(
             SettingsActionCard(
                 position = SegmentedPosition.FIRST,
                 icon = Icons.Rounded.Refresh,
-                title = "Обновить сессию (RotateCookies)",
+                title = "Обновить сессию",
                 subtitle = "Продлить токен авторизации вручную",
                 onClick = onRotateCookies
             )
@@ -750,7 +647,7 @@ private fun AccountSubPage(
             SettingsActionCard(
                 position = SegmentedPosition.LAST,
                 icon = Icons.AutoMirrored.Rounded.Logout,
-                title = "Выйти из аккаунта",
+                title = "Выйти",
                 subtitle = "Удалить сохранённые куки с устройства",
                 tint = MaterialTheme.colorScheme.error,
                 onClick = { showSignOutDialog = true }
@@ -762,150 +659,246 @@ private fun AccountSubPage(
 @Composable
 private fun UsageLimitsSubPage(
     hasProSubscription: Boolean,
-    usageStats: UsageStats,
-    onResetToday: () -> Unit
+    realUsageLimits: RealUsageLimits?,
+    isLoading: Boolean,
+    onRefresh: () -> Unit,
+    onOpenNetworkLog: () -> Unit
 ) {
-    val totalLimit = if (hasProSubscription) 500 else 50
-    val proLimit = if (hasProSubscription) 100 else 5
-    val imageLimit = if (hasProSubscription) 100 else 10
-    val researchLimit = if (hasProSubscription) 20 else 3
-    val canvasLimit = if (hasProSubscription) 150 else 15
+    LaunchedEffect(Unit) {
+        onRefresh()
+    }
+
+    val planLabel = realUsageLimits?.planLabel?.takeIf { it.isNotBlank() }
+        ?: if (hasProSubscription) "PRO" else "Free"
+
+    val statusText = when {
+        isLoading -> "Загрузка лимитов..."
+        realUsageLimits != null && realUsageLimits.fetchedAtMs > 0L -> {
+            "Обновлено в ${formatEpochMillisTime(realUsageLimits.fetchedAtMs)}"
+        }
+        else -> "Данные ещё не загружены"
+    }
 
     SettingsScrollColumn {
-        SettingsGroup(title = "Тариф и сброс") {
-            SegmentedCard(position = SegmentedPosition.SINGLE) {
-                Row(
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest
+            ) {
+                Text(
+                    text = planLabel,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+
+            Text(
+                text = "От лимитов тарифного плана зависит, как часто вы можете использовать Gemini за определённый период.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isLoading,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Обновить лимиты",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        val currentWindow = realUsageLimits?.currentWindow
+        val weeklyWindow = realUsageLimits?.weeklyWindow
+        val errorMessage = realUsageLimits?.errorMessage
+
+        when {
+            isLoading && realUsageLimits == null -> {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        .padding(vertical = 48.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    PastelCircleBadge(
-                        icon = Icons.Rounded.DataUsage,
-                        bgColor = PastelBadges.UsageBg,
-                        fgColor = PastelBadges.UsageFg
-                    )
+                    CircularProgressIndicator()
+                }
+            }
+
+            !errorMessage.isNullOrBlank() && currentWindow == null && weeklyWindow == null -> {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Text(
+                                text = "Не удалось загрузить лимиты",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
                         Text(
-                            text = if (hasProSubscription) "План Gemini Pro" else "План Gemini Free",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall
                         )
-                        Text(
-                            text = "Сброс суточных лимитов в 00:00",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer
-                    ) {
-                        Text(
-                            text = if (hasProSubscription) "Pro" else "Free",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                        )
+                        FilledTonalButton(
+                            onClick = onRefresh,
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Повторить")
+                        }
                     }
                 }
             }
-        }
 
-        SettingsGroup(title = "Дневные квоты") {
-            UsageQuotaRow(
-                position = SegmentedPosition.FIRST,
-                label = "Всего запросов за день",
-                used = usageStats.totalMessagesToday,
-                limit = totalLimit
-            )
-            UsageQuotaRow(
-                position = SegmentedPosition.MIDDLE,
-                label = "Модели Pro / Thinking",
-                used = usageStats.proMessagesToday,
-                limit = proLimit
-            )
-            UsageQuotaRow(
-                position = SegmentedPosition.MIDDLE,
-                label = "Генерация изображений",
-                used = usageStats.imageGenToday,
-                limit = imageLimit
-            )
-            UsageQuotaRow(
-                position = SegmentedPosition.MIDDLE,
-                label = "Deep Research",
-                used = usageStats.deepResearchToday,
-                limit = researchLimit
-            )
-            UsageQuotaRow(
-                position = SegmentedPosition.LAST,
-                label = "Canvas",
-                used = usageStats.canvasToday,
-                limit = canvasLimit
-            )
-        }
-
-        SettingsGroup(title = "Общая статистика") {
-            SegmentedCard(position = SegmentedPosition.FIRST) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+            currentWindow != null || weeklyWindow != null -> {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Всего запросов за всё время",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Локальный подсчёт отправленных сообщений",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (currentWindow != null) {
+                        val pos = if (weeklyWindow != null) SegmentedPosition.FIRST else SegmentedPosition.SINGLE
+                        UsageWindowCard(
+                            position = pos,
+                            title = "Текущее использование",
+                            window = currentWindow,
+                            resetText = currentWindow.resetEpochSeconds?.let { epoch ->
+                                "Сбрасывается в ${formatEpochSecondsTime(epoch)}"
+                            }
                         )
                     }
-                    Text(
-                        text = usageStats.totalMessagesAllTime.toString(),
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    if (weeklyWindow != null) {
+                        val pos = if (currentWindow != null) SegmentedPosition.LAST else SegmentedPosition.SINGLE
+                        UsageWindowCard(
+                            position = pos,
+                            title = "Недельный лимит",
+                            window = weeklyWindow,
+                            resetText = weeklyWindow.resetEpochSeconds?.let { epoch ->
+                                "Сбрасывается ${formatEpochSecondsDateTime(epoch)}"
+                            }
+                        )
+                    }
                 }
             }
-            SettingsActionCard(
-                position = SegmentedPosition.LAST,
-                icon = Icons.Rounded.Refresh,
-                title = "Сбросить локальный счётчик за сегодня",
-                subtitle = "Обнулит дневную статистику на этом устройстве",
-                onClick = onResetToday
-            )
+
+            else -> {
+                SegmentedCard(position = SegmentedPosition.SINGLE) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Text(
+                                text = "Активные окна не найдены",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = "Сервер Gemini не вернул активных окон лимитов для этого аккаунта.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = onRefresh,
+                                enabled = !isLoading,
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Text("Обновить")
+                            }
+                            OutlinedButton(
+                                onClick = onOpenNetworkLog,
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Text("Сетевой лог (jSf9Qc)")
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun UsageQuotaRow(
+private fun UsageWindowCard(
     position: SegmentedPosition,
-    label: String,
-    used: Int,
-    limit: Int
+    title: String,
+    window: UsageWindow,
+    resetText: String?
 ) {
-    val safeLimit = limit.coerceAtLeast(1)
-    val rawRatio = (used.toFloat() / safeLimit.toFloat()).coerceIn(0f, 1f)
+    val clampedPercent = window.percentUsed.coerceIn(0, 100)
     val animatedProgress by animateFloatAsState(
-        targetValue = rawRatio,
+        targetValue = clampedPercent / 100f,
         animationSpec = expressiveSpatialSpring(),
-        label = "quota_progress_$label"
+        label = "usage_window_progress_$title"
     )
-    val percent = (rawRatio * 100f).toInt()
     val barColor = when {
-        rawRatio >= 0.9f -> MaterialTheme.colorScheme.error
-        rawRatio >= 0.7f -> MaterialTheme.colorScheme.tertiary
+        clampedPercent >= 90 -> MaterialTheme.colorScheme.error
+        clampedPercent >= 75 -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
 
@@ -913,8 +906,8 @@ private fun UsageQuotaRow(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -922,17 +915,19 @@ private fun UsageQuotaRow(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = label,
-                    style = MaterialTheme.typography.bodyLarge,
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
                 )
+                Spacer(modifier = Modifier.width(12.dp))
                 Text(
-                    text = "$used / $limit ($percent%)",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = barColor
+                    text = "Израсходовано: $clampedPercent %",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
+
             LinearProgressIndicator(
                 progress = { animatedProgress },
                 modifier = Modifier
@@ -941,101 +936,35 @@ private fun UsageQuotaRow(
                     .clip(RoundedCornerShape(999.dp)),
                 color = barColor,
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                strokeCap = StrokeCap.Round
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+                drawStopIndicator = {}
             )
+
+            if (!resetText.isNullOrBlank()) {
+                Text(
+                    text = resetText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
 
-@Composable
-private fun PersonalizationSubPage(
-    settings: AppSettings,
-    onTogglePersonalization: (Boolean) -> Unit,
-    onSaveInstructions: (String) -> Unit
-) {
-    var draftInstructions by remember(settings.customInstructions) {
-        mutableStateOf(settings.customInstructions)
-    }
-    var savedBannerVisible by remember { mutableStateOf(false) }
+private fun formatEpochMillisTime(epochMillis: Long): String {
+    val formatter = SimpleDateFormat("HH:mm", Locale("ru"))
+    return formatter.format(Date(epochMillis))
+}
 
-    SettingsScrollColumn {
-        SettingsGroup(title = "Персонализация") {
-            SettingsToggleCard(
-                position = SegmentedPosition.SINGLE,
-                title = "Персонализировать ответы",
-                subtitle = "Учитывать ваши постоянные инструкции и стиль в новых чатах",
-                checked = settings.personalizationEnabled,
-                onCheckedChange = onTogglePersonalization
-            )
-        }
+private fun formatEpochSecondsTime(epochSeconds: Long): String {
+    val formatter = SimpleDateFormat("HH:mm", Locale("ru"))
+    return formatter.format(Date(epochSeconds * 1000L))
+}
 
-        SettingsGroup(title = "Пользовательские инструкции и память") {
-            SegmentedCard(position = SegmentedPosition.SINGLE) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "Расскажите Gemini о себе, предпочитаемом формате ответов или ограничениях.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedTextField(
-                        value = draftInstructions,
-                        onValueChange = {
-                            draftInstructions = it
-                            savedBannerVisible = false
-                        },
-                        placeholder = { Text("Например: отвечай кратко, на русском языке, с примерами кода...") },
-                        shape = RoundedCornerShape(18.dp),
-                        minLines = 4,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        AnimatedVisibility(
-                            visible = savedBannerVisible,
-                            enter = fadeIn(expressiveEffectsSpring()),
-                            exit = fadeOut(expressiveEffectsSpring())
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Сохранено",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
-                        Button(
-                            onClick = {
-                                onSaveInstructions(draftInstructions.trim())
-                                savedBannerVisible = true
-                            },
-                            shape = RoundedCornerShape(16.dp)
-                        ) {
-                            Text("Сохранить")
-                        }
-                    }
-                }
-            }
-        }
-    }
+private fun formatEpochSecondsDateTime(epochSeconds: Long): String {
+    val formatter = SimpleDateFormat("d MMMM 'в' HH:mm", Locale("ru"))
+    return formatter.format(Date(epochSeconds * 1000L))
 }
 
 @Composable
@@ -1111,7 +1040,7 @@ private fun AppearanceSubPage(
 
             SettingsToggleCard(
                 position = SegmentedPosition.LAST,
-                title = "Плавные расширенные анимации",
+                title = "Плавные анимации",
                 subtitle = "Пружинная физика Material 3 Expressive",
                 checked = settings.enhancedAnimations,
                 onCheckedChange = onEnhancedAnimationsChange
@@ -1121,14 +1050,78 @@ private fun AppearanceSubPage(
 }
 
 @Composable
-private fun GemsSubPage(
+private fun ModelsReasoningSubPage(
+    settings: AppSettings,
+    onShowThoughtsChange: (Boolean) -> Unit,
+    onDefaultThinkingLevelChange: (Int?) -> Unit
+) {
+    val thinkingOptions = listOf<Pair<Int?, String>>(
+        null to "Авто",
+        1 to "Низкий",
+        4 to "Средний",
+        2 to "Высокий"
+    )
+
+    SettingsScrollColumn {
+        SettingsGroup(title = "Рассуждения модели") {
+            SettingsToggleCard(
+                position = SegmentedPosition.FIRST,
+                title = "Показывать блок размышлений",
+                subtitle = "Раскрывать ход мыслей модели по умолчанию",
+                checked = settings.showThoughtsByDefault,
+                onCheckedChange = onShowThoughtsChange
+            )
+
+            SegmentedCard(position = SegmentedPosition.LAST) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Уровень мышления по умолчанию",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        thinkingOptions.forEachIndexed { index, (levelCode, label) ->
+                            SegmentedButton(
+                                selected = settings.defaultThinkingLevel == levelCode,
+                                onClick = { onDefaultThinkingLevelChange(levelCode) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = thinkingOptions.size
+                                )
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InstructionsAndGemsSubPage(
+    settings: AppSettings,
     builtInGems: List<GemBot>,
-    customGems: List<GemBot>,
-    activeGemId: String?,
+    onTogglePersonalization: (Boolean) -> Unit,
+    onSaveInstructions: (String) -> Unit,
     onSelectGem: (String?) -> Unit,
     onAddGem: (String, String, String) -> Unit,
     onDeleteGem: (String) -> Unit
 ) {
+    var draftInstructions by remember(settings.customInstructions) {
+        mutableStateOf(settings.customInstructions)
+    }
+    var savedBannerVisible by remember { mutableStateOf(false) }
     var showCreateDialog by remember { mutableStateOf(false) }
 
     if (showCreateDialog) {
@@ -1142,12 +1135,86 @@ private fun GemsSubPage(
     }
 
     SettingsScrollColumn {
-        SettingsGroup(title = "Активный режим") {
+        SettingsGroup(title = "Пользовательские инструкции") {
+            SettingsToggleCard(
+                position = SegmentedPosition.FIRST,
+                title = "Персонализировать ответы",
+                subtitle = "Учитывать ваши постоянные инструкции и стиль в новых чатах",
+                checked = settings.personalizationEnabled,
+                onCheckedChange = onTogglePersonalization
+            )
+            SegmentedCard(position = SegmentedPosition.LAST) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Расскажите Gemini о себе, предпочитаемом формате ответов или ограничениях.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = draftInstructions,
+                        onValueChange = {
+                            draftInstructions = it
+                            savedBannerVisible = false
+                        },
+                        placeholder = { Text("Например: отвечай кратко, на русском языке, с примерами кода...") },
+                        shape = RoundedCornerShape(18.dp),
+                        minLines = 3,
+                        maxLines = 7,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AnimatedVisibility(
+                            visible = savedBannerVisible,
+                            enter = fadeIn(expressiveEffectsSpring()),
+                            exit = fadeOut(expressiveEffectsSpring())
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Сохранено",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        Button(
+                            onClick = {
+                                onSaveInstructions(draftInstructions.trim())
+                                savedBannerVisible = true
+                            },
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Text("Сохранить")
+                        }
+                    }
+                }
+            }
+        }
+
+        SettingsGroup(title = "Активный Gem-бот") {
             GemSelectionCard(
                 position = SegmentedPosition.SINGLE,
                 title = "Без Gem-бота (обычный Gemini)",
                 subtitle = "Стандартный ассистент без системной роли",
-                selected = activeGemId == null,
+                selected = settings.activeGemId == null,
                 onClick = { onSelectGem(null) }
             )
         }
@@ -1159,7 +1226,7 @@ private fun GemsSubPage(
                         position = positionForIndex(index, builtInGems.size),
                         title = gem.name,
                         subtitle = gem.description.ifBlank { gem.instructions },
-                        selected = activeGemId == gem.id,
+                        selected = settings.activeGemId == gem.id,
                         onClick = { onSelectGem(gem.id) }
                     )
                 }
@@ -1167,7 +1234,7 @@ private fun GemsSubPage(
         }
 
         SettingsGroup(title = "Пользовательские Gem-боты") {
-            if (customGems.isEmpty()) {
+            if (settings.customGems.isEmpty()) {
                 SegmentedCard(position = SegmentedPosition.FIRST) {
                     Text(
                         text = "У вас пока нет собственных Gem-ботов. Создайте бота со своими правилами и ролью.",
@@ -1177,13 +1244,13 @@ private fun GemsSubPage(
                     )
                 }
             } else {
-                customGems.forEachIndexed { index, gem ->
+                settings.customGems.forEachIndexed { index, gem ->
                     val pos = if (index == 0) SegmentedPosition.FIRST else SegmentedPosition.MIDDLE
                     GemSelectionCard(
                         position = pos,
                         title = gem.name,
                         subtitle = gem.description.ifBlank { gem.instructions },
-                        selected = activeGemId == gem.id,
+                        selected = settings.activeGemId == gem.id,
                         onClick = { onSelectGem(gem.id) },
                         onDelete = { onDeleteGem(gem.id) }
                     )
@@ -1324,100 +1391,6 @@ private fun CreateGemDialog(
 }
 
 @Composable
-private fun TasksReasoningSubPage(
-    hasProSubscription: Boolean,
-    settings: AppSettings,
-    onShowThoughtsChange: (Boolean) -> Unit,
-    onDefaultThinkingLevelChange: (Int?) -> Unit
-) {
-    val thinkingOptions = listOf<Pair<Int?, String>>(
-        null to "Авто",
-        1 to "Низкий",
-        4 to "Средний",
-        2 to "Высокий"
-    )
-
-    SettingsScrollColumn {
-        SettingsGroup(title = "Рассуждения модели") {
-            SettingsToggleCard(
-                position = SegmentedPosition.FIRST,
-                title = "Показывать блок размышлений",
-                subtitle = "Раскрывать ход мыслей модели по умолчанию",
-                checked = settings.showThoughtsByDefault,
-                onCheckedChange = onShowThoughtsChange
-            )
-
-            SegmentedCard(position = SegmentedPosition.LAST) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Уровень мышления по умолчанию",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        thinkingOptions.forEachIndexed { index, (levelCode, label) ->
-                            SegmentedButton(
-                                selected = settings.defaultThinkingLevel == levelCode,
-                                onClick = { onDefaultThinkingLevelChange(levelCode) },
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = thinkingOptions.size
-                                )
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        SettingsGroup(title = "Режим задач (Pro)") {
-            SegmentedCard(position = SegmentedPosition.SINGLE) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    PastelCircleBadge(
-                        icon = Icons.Rounded.TaskAlt,
-                        bgColor = PastelBadges.TasksBg,
-                        fgColor = PastelBadges.TasksFg
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (hasProSubscription) "Режим задач доступен" else "Требуется подписка Gemini Pro",
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = if (hasProSubscription) {
-                                "Переключатель «Чат / Задача» отображается над полем ввода"
-                            } else {
-                                "Войдите в аккаунт с подпиской Pro для многошаговых задач"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun VoiceAssistantSubPage(
     settings: AppSettings,
     onVoiceLanguageChange: (String) -> Unit,
@@ -1440,7 +1413,7 @@ private fun VoiceAssistantSubPage(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Язык распознавания речи",
+                        text = "Язык диктовки",
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -1501,98 +1474,26 @@ private fun VoiceAssistantSubPage(
 }
 
 @Composable
-private fun NotificationsSubPage(
-    settings: AppSettings,
-    onNotificationsChange: (Boolean) -> Unit,
-    onLimitResetNotifyChange: (Boolean) -> Unit
-) {
-    SettingsScrollColumn {
-        SettingsGroup(title = "Оповещения") {
-            SettingsToggleCard(
-                position = SegmentedPosition.FIRST,
-                title = "Уведомления о завершении ответа",
-                subtitle = "Сообщать, когда длинная генерация готова в фоне",
-                checked = settings.notificationsEnabled,
-                onCheckedChange = onNotificationsChange
-            )
-            SettingsToggleCard(
-                position = SegmentedPosition.LAST,
-                title = "Напоминание о сбросе лимитов",
-                subtitle = "Уведомлять о возобновлении суточной квоты",
-                checked = settings.notifyOnLimitReset,
-                onCheckedChange = onLimitResetNotifyChange
-            )
-        }
-    }
-}
-
-@Composable
-private fun MediaBrowserSubPage(
-    settings: AppSettings,
-    onMediaHighQualityChange: (Boolean) -> Unit,
-    onAutoLoadImagesChange: (Boolean) -> Unit,
-    onExternalBrowserChange: (Boolean) -> Unit,
-    onNotebookSyncChange: (Boolean) -> Unit,
-    onDeviceControlChange: (Boolean) -> Unit
-) {
-    SettingsScrollColumn {
-        SettingsGroup(title = "Мультимедиа и браузер") {
-            SettingsToggleCard(
-                position = SegmentedPosition.FIRST,
-                title = "Высокое качество изображений",
-                subtitle = "Загружать сгенерированные изображения без сжатия",
-                checked = settings.mediaHighQuality,
-                onCheckedChange = onMediaHighQualityChange
-            )
-            SettingsToggleCard(
-                position = SegmentedPosition.MIDDLE,
-                title = "Автозагрузка картинок",
-                subtitle = "Сразу отображать изображения в ответах",
-                checked = settings.autoLoadImages,
-                onCheckedChange = onAutoLoadImagesChange
-            )
-            SettingsToggleCard(
-                position = SegmentedPosition.LAST,
-                title = "Открывать ссылки в системном браузере",
-                subtitle = "Использовать внешний браузер вместо встроенного окна",
-                checked = settings.openLinksInExternalBrowser,
-                onCheckedChange = onExternalBrowserChange
-            )
-        }
-
-        SettingsGroup(title = "Интеграции и устройства") {
-            SettingsToggleCard(
-                position = SegmentedPosition.FIRST,
-                title = "Синхронизация Gemini Notebook",
-                subtitle = "Автоматически связывать заметки и документы сессии",
-                checked = settings.notebookAutoSync,
-                onCheckedChange = onNotebookSyncChange
-            )
-            SettingsToggleCard(
-                position = SegmentedPosition.LAST,
-                title = "Управление устройствами",
-                subtitle = "Разрешить команды управления системными функциями",
-                checked = settings.deviceControlEnabled,
-                onCheckedChange = onDeviceControlChange
-            )
-        }
-    }
-}
-
-@Composable
-private fun HistorySubPage(
+private fun HistoryAndBackupSubPage(
     settings: AppSettings,
     savedChatsCount: Int,
     onSaveHistoryChange: (Boolean) -> Unit,
     onDefaultTempChatChange: (Boolean) -> Unit,
+    onExportJson: () -> String,
+    onImportJson: (String) -> Boolean,
     onClearAllChats: () -> Unit
 ) {
+    val clipboardManager = LocalClipboardManager.current
     var showClearDialog by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
+    var importInput by remember { mutableStateOf("") }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
 
     if (showClearDialog) {
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
-            title = { Text("Удалить все локальные чаты?") },
+            title = { Text("Очистить локальные чаты?") },
             text = {
                 Text("Будут удалены все $savedChatsCount сохранённых чатов на устройстве. Это действие нельзя отменить.")
             },
@@ -1613,68 +1514,6 @@ private fun HistorySubPage(
             }
         )
     }
-
-    SettingsScrollColumn {
-        SettingsGroup(title = "Поведение истории") {
-            SettingsToggleCard(
-                position = SegmentedPosition.FIRST,
-                title = "Сохранять историю чатов",
-                subtitle = "Локальное хранение диалогов на устройстве",
-                checked = settings.saveHistory,
-                onCheckedChange = onSaveHistoryChange
-            )
-            SettingsToggleCard(
-                position = SegmentedPosition.LAST,
-                title = "Открывать временный чат по умолчанию",
-                subtitle = "Новые сессии запускаются без сохранения в истории",
-                checked = settings.defaultTemporaryChat,
-                onCheckedChange = onDefaultTempChatChange
-            )
-        }
-
-        SettingsGroup(title = "Хранилище") {
-            SegmentedCard(position = SegmentedPosition.FIRST) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Сохранённых чатов",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = savedChatsCount.toString(),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-            SettingsActionCard(
-                position = SegmentedPosition.LAST,
-                icon = Icons.Rounded.DeleteOutline,
-                title = "Удалить все локальные чаты",
-                subtitle = "Очистить локальную историю переписок",
-                tint = MaterialTheme.colorScheme.error,
-                onClick = { showClearDialog = true }
-            )
-        }
-    }
-}
-
-@Composable
-private fun MemoryImportSubPage(
-    onExportJson: () -> String,
-    onImportJson: (String) -> Boolean
-) {
-    val clipboardManager = LocalClipboardManager.current
-    var showImportDialog by remember { mutableStateOf(false) }
-    var importInput by remember { mutableStateOf("") }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
-    var statusIsError by remember { mutableStateOf(false) }
 
     if (showImportDialog) {
         AlertDialog(
@@ -1728,12 +1567,29 @@ private fun MemoryImportSubPage(
     }
 
     SettingsScrollColumn {
-        SettingsGroup(title = "Резервное копирование") {
+        SettingsGroup(title = "История чатов") {
+            SettingsToggleCard(
+                position = SegmentedPosition.FIRST,
+                title = "Сохранять историю чатов",
+                subtitle = "Локальное хранение диалогов на устройстве",
+                checked = settings.saveHistory,
+                onCheckedChange = onSaveHistoryChange
+            )
+            SettingsToggleCard(
+                position = SegmentedPosition.LAST,
+                title = "Временный чат по умолчанию",
+                subtitle = "Новые сессии запускаются без сохранения в истории",
+                checked = settings.defaultTemporaryChat,
+                onCheckedChange = onDefaultTempChatChange
+            )
+        }
+
+        SettingsGroup(title = "Резервные копии (JSON)") {
             SettingsActionCard(
                 position = SegmentedPosition.FIRST,
                 icon = Icons.Rounded.ContentCopy,
-                title = "Скопировать резервную копию (JSON)",
-                subtitle = "Экспортирует инструкции, Gem-ботов и чаты в буфер обмена",
+                title = "Экспорт в JSON",
+                subtitle = "Скопировать инструкции, Gem-ботов и чаты в буфер обмена",
                 onClick = {
                     val json = onExportJson()
                     clipboardManager.setText(AnnotatedString(json))
@@ -1744,7 +1600,7 @@ private fun MemoryImportSubPage(
             SettingsActionCard(
                 position = SegmentedPosition.LAST,
                 icon = Icons.Rounded.Upload,
-                title = "Импортировать память (JSON)",
+                title = "Импорт из JSON",
                 subtitle = "Восстановить инструкции, Gem-ботов и историю из JSON",
                 onClick = { showImportDialog = true }
             )
@@ -1777,19 +1633,35 @@ private fun MemoryImportSubPage(
                 )
             }
         }
+
+        SettingsGroup(title = "Локальное хранилище") {
+            InfoRowCard(
+                position = SegmentedPosition.FIRST,
+                label = "Сохранённых чатов",
+                value = savedChatsCount.toString()
+            )
+            SettingsActionCard(
+                position = SegmentedPosition.LAST,
+                icon = Icons.Rounded.DeleteOutline,
+                title = "Очистить локальные чаты",
+                subtitle = "Удалить локальную историю переписок с устройства",
+                tint = MaterialTheme.colorScheme.error,
+                onClick = { showClearDialog = true }
+            )
+        }
     }
 }
 
 @Composable
-private fun PrivacyNetworkSubPage(
+private fun NetworkDiagnosticsSubPage(
     settings: AppSettings,
     debugEntryCount: Int,
+    modelsCount: Int,
     onAutoRotateChange: (Boolean) -> Unit,
-    onContactsAccessChange: (Boolean) -> Unit,
     onOpenNetworkLog: () -> Unit
 ) {
     SettingsScrollColumn {
-        SettingsGroup(title = "Сессия и разрешения") {
+        SettingsGroup(title = "Сессия и сеть") {
             SettingsToggleCard(
                 position = SegmentedPosition.FIRST,
                 title = "Автообновление кук сессии",
@@ -1797,20 +1669,10 @@ private fun PrivacyNetworkSubPage(
                 checked = settings.autoRotateCookies,
                 onCheckedChange = onAutoRotateChange
             )
-            SettingsToggleCard(
-                position = SegmentedPosition.LAST,
-                title = "Доступ к контактам устройств",
-                subtitle = "Использовать имена контактов для персонализации запросов",
-                checked = settings.contactsAccessEnabled,
-                onCheckedChange = onContactsAccessChange
-            )
-        }
-
-        SettingsGroup(title = "Диагностика сети") {
             SettingsActionCard(
-                position = SegmentedPosition.SINGLE,
+                position = SegmentedPosition.LAST,
                 icon = Icons.Rounded.BugReport,
-                title = "Открыть сетевой лог",
+                title = "Сетевой лог",
                 subtitle = "Записей в буфере: $debugEntryCount",
                 trailing = {
                     Icon(
@@ -1822,74 +1684,17 @@ private fun PrivacyNetworkSubPage(
                 onClick = onOpenNetworkLog
             )
         }
-    }
-}
 
-@Composable
-private fun AboutSubPage(
-    modelsCount: Int,
-    chatsCount: Int,
-    debugEntryCount: Int
-) {
-    SettingsScrollColumn {
-        SettingsGroup(title = null) {
-            SegmentedCard(position = SegmentedPosition.SINGLE) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = PastelBadges.AboutBg,
-                        modifier = Modifier.size(64.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = PastelBadges.AboutFg,
-                                modifier = Modifier.size(32.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Nimbus",
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Нативный клиент Gemini без WebView-настроек",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        SettingsGroup(title = "Сведения") {
+        SettingsGroup(title = "О приложении") {
             InfoRowCard(
                 position = SegmentedPosition.FIRST,
-                label = "Версия приложения",
-                value = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
-            )
-            InfoRowCard(
-                position = SegmentedPosition.MIDDLE,
-                label = "Доступных моделей",
-                value = modelsCount.toString()
-            )
-            InfoRowCard(
-                position = SegmentedPosition.MIDDLE,
-                label = "Локальных чатов",
-                value = chatsCount.toString()
+                label = "Версия Nimbus",
+                value = BuildConfig.VERSION_NAME
             )
             InfoRowCard(
                 position = SegmentedPosition.LAST,
-                label = "Событий в сетевом логе",
-                value = debugEntryCount.toString()
+                label = "Доступных моделей",
+                value = modelsCount.toString()
             )
         }
     }
@@ -2168,14 +1973,7 @@ private fun SettingsToggleCard(
             Switch(
                 checked = checked,
                 enabled = enabled,
-                onCheckedChange = onCheckedChange,
-                thumbContent = {
-                    Icon(
-                        imageVector = if (checked) Icons.Rounded.Check else Icons.Rounded.Close,
-                        contentDescription = null,
-                        modifier = Modifier.size(SwitchDefaults.IconSize)
-                    )
-                }
+                onCheckedChange = onCheckedChange
             )
         }
     }
