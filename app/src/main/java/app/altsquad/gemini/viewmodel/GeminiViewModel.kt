@@ -1513,6 +1513,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                     browserUrl = chunk.browserUrl ?: msg.browserUrl,
                                     browserScreenshotUrl = chunk.browserScreenshotUrl ?: msg.browserScreenshotUrl,
                                     approvalCommand = chunk.approvalCommand ?: msg.approvalCommand,
+                                    elicitationGroup = chunk.elicitationGroup ?: msg.elicitationGroup,
                                     rcid = chunk.rcid ?: msg.rcid,
                                     turnRid = chunk.rid ?: msg.turnRid,
                                     turnRcid = chunk.rcid ?: msg.turnRcid,

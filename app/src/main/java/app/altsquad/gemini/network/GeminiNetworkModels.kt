@@ -1,6 +1,7 @@
 package app.altsquad.gemini.network
 
 import app.altsquad.gemini.data.CanvasArtifact
+import app.altsquad.gemini.data.ElicitationGroup
 import app.altsquad.gemini.data.GeneratedImage
 import app.altsquad.gemini.data.GeneratedVideo
 import app.altsquad.gemini.data.TaskStep
@@ -46,6 +47,7 @@ data class StreamChunk(
     val browserUrl: String? = null,
     val browserScreenshotUrl: String? = null,
     val approvalCommand: String? = null,
+    val elicitationGroup: ElicitationGroup? = null,
     val isComplete: Boolean = false
 )
 
@@ -61,6 +63,7 @@ internal data class ParsedCandidate(
     val browserUrl: String? = null,
     val browserScreenshotUrl: String? = null,
     val approvalCommand: String? = null,
+    val elicitationGroup: ElicitationGroup? = null,
     val isComplete: Boolean,
     val controlToken: String? = null,
     val isAsyncTaskRunning: Boolean = false
