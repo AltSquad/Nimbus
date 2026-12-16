@@ -1631,11 +1631,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L
         private const val SECONDS_IN_DAY = 86_400L
 
-        private val PLAN_ULTRA_REGEX = Regex("\bultra\b", RegexOption.IGNORE_CASE)
-        private val PLAN_PRO_REGEX = Regex("\bpro\b", RegexOption.IGNORE_CASE)
-        private val PLAN_ADVANCED_REGEX = Regex("\badvanced\b", RegexOption.IGNORE_CASE)
-        private val PLAN_AI_PLUS_REGEX = Regex("\bai\s+plus\b", RegexOption.IGNORE_CASE)
-        private val PLAN_PLUS_REGEX = Regex("\bplus\b", RegexOption.IGNORE_CASE)
+        private val PLAN_ULTRA_REGEX = Regex("\\bultra\\b", RegexOption.IGNORE_CASE)
+        private val PLAN_PRO_REGEX = Regex("\\bpro\\b", RegexOption.IGNORE_CASE)
+        private val PLAN_ADVANCED_REGEX = Regex("\\badvanced\\b", RegexOption.IGNORE_CASE)
+        private val PLAN_AI_PLUS_REGEX = Regex("\\bai\\s+plus\\b", RegexOption.IGNORE_CASE)
+        private val PLAN_PLUS_REGEX = Regex("\\bplus\\b", RegexOption.IGNORE_CASE)
 
         private val REGEX_SNLM0E = Regex("\"SNlM0e\":\\s*\"(.*?)\"")
         private val REGEX_CFB2H = Regex("\"cfb2h\":\\s*\"(.*?)\"")
