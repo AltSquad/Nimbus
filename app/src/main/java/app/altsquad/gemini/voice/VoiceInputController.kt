@@ -21,6 +21,8 @@ class VoiceInputController(context: Context) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var isDestroyed: Boolean = false
     private var sessionHandled: Boolean = false
+    private var activeOnFinalResult: ((String) -> Unit)? = null
+    private var activeOnError: ((String) -> Unit)? = null
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -31,23 +33,30 @@ class VoiceInputController(context: Context) {
     private val _rmsLevel = MutableStateFlow(0f)
     val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
 
+    fun isRecognitionAvailable(): Boolean {
+        return runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+    }
+
     fun startListening(
         onFinalResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        languageTag: String = Locale.getDefault().toLanguageTag()
     ) {
         runOnMain {
             if (isDestroyed) return@runOnMain
 
-            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            if (!isRecognitionAvailable()) {
                 _isListening.value = false
                 _rmsLevel.value = 0f
                 _partialText.value = ""
-                onError("Распознавание речи недоступно на этом устройстве")
+                onError("Распознавание речи недоступно на этом устройстве. Используйте ввод с клавиатуры.")
                 return@runOnMain
             }
 
             releaseRecognizerInternal()
             sessionHandled = false
+            activeOnFinalResult = onFinalResult
+            activeOnError = onError
             _partialText.value = ""
             _rmsLevel.value = 0f
 
@@ -56,8 +65,9 @@ class VoiceInputController(context: Context) {
             }.getOrNull()
 
             if (recognizer == null) {
+                sessionHandled = true
                 _isListening.value = false
-                onError("Не удалось запустить распознавание речи")
+                onError("Не удалось запустить сервис распознавания речи. Используйте ввод с клавиатуры.")
                 return@runOnMain
             }
 
@@ -82,12 +92,26 @@ class VoiceInputController(context: Context) {
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                 override fun onEndOfSpeech() {
-                    if (isDestroyed) return
+                    if (isDestroyed || sessionHandled) return
                     _rmsLevel.value = 0f
                 }
 
                 override fun onError(error: Int) {
                     if (isDestroyed || sessionHandled) return
+
+                    val partialFallback = _partialText.value.trim()
+                    if ((error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
+                        partialFallback.isNotBlank()
+                    ) {
+                        sessionHandled = true
+                        _isListening.value = false
+                        _rmsLevel.value = 0f
+                        _partialText.value = ""
+                        onFinalResult(partialFallback)
+                        return
+                    }
+
                     sessionHandled = true
                     _isListening.value = false
                     _rmsLevel.value = 0f
@@ -131,13 +155,15 @@ class VoiceInputController(context: Context) {
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
             })
 
+            val effectiveLang = languageTag.ifBlank { Locale.getDefault().toLanguageTag() }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                 )
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, effectiveLang)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, effectiveLang)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
 
@@ -151,7 +177,27 @@ class VoiceInputController(context: Context) {
                 _isListening.value = false
                 _rmsLevel.value = 0f
                 releaseRecognizerInternal()
-                onError("Не удалось начать запись голоса")
+                onError("Не удалось начать запись голоса. Используйте ввод с клавиатуры.")
+            }
+        }
+    }
+
+    /**
+     * Signals the recognizer to finish capturing and deliver final results
+     * without cancelling the session or suppressing onResults.
+     */
+    fun forceFinishAndDeliver() {
+        runOnMain {
+            if (isDestroyed || sessionHandled) return@runOnMain
+            _rmsLevel.value = 0f
+            val recognizer = speechRecognizer
+            if (recognizer != null) {
+                val stopped = runCatching { recognizer.stopListening() }.isSuccess
+                if (!stopped) {
+                    deliverPartialFallbackIfAny()
+                }
+            } else {
+                deliverPartialFallbackIfAny()
             }
         }
     }
@@ -162,6 +208,8 @@ class VoiceInputController(context: Context) {
             _isListening.value = false
             _rmsLevel.value = 0f
             _partialText.value = ""
+            activeOnFinalResult = null
+            activeOnError = null
             runCatching {
                 speechRecognizer?.stopListening()
                 speechRecognizer?.cancel()
@@ -176,7 +224,23 @@ class VoiceInputController(context: Context) {
             _isListening.value = false
             _rmsLevel.value = 0f
             _partialText.value = ""
+            activeOnFinalResult = null
+            activeOnError = null
             releaseRecognizerInternal()
+        }
+    }
+
+    private fun deliverPartialFallbackIfAny() {
+        val fallback = _partialText.value.trim()
+        if (fallback.isNotBlank()) {
+            sessionHandled = true
+            _isListening.value = false
+            _rmsLevel.value = 0f
+            _partialText.value = ""
+            val cb = activeOnFinalResult
+            activeOnFinalResult = null
+            activeOnError = null
+            cb?.invoke(fallback)
         }
     }
 
@@ -207,8 +271,18 @@ class VoiceInputController(context: Context) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Нет доступа к микрофону"
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Распознавание речи занято"
             SpeechRecognizer.ERROR_SERVER -> "Ошибка сервера распознавания речи"
-            SpeechRecognizer.ERROR_CLIENT -> "Ошибка клиента распознавания речи"
+            SpeechRecognizer.ERROR_CLIENT ->
+                "Сервис распознавания речи недоступен. Используйте ввод с клавиатуры."
+            ERROR_LANGUAGE_NOT_SUPPORTED ->
+                "Выбранный язык распознавания не поддерживается. Переключите язык или используйте клавиатуру."
+            ERROR_LANGUAGE_UNAVAILABLE ->
+                "Языковой пакет распознавания не загружен. Переключите язык или используйте клавиатуру."
             else -> "Не удалось распознать речь (код $errorCode)"
         }
+    }
+
+    companion object {
+        private const val ERROR_LANGUAGE_NOT_SUPPORTED = 12
+        private const val ERROR_LANGUAGE_UNAVAILABLE = 13
     }
 }

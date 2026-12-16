@@ -21,7 +21,10 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.FormBody
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -55,14 +58,81 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         .followSslRedirects(true)
         .build()
 
+    private val imageCookieJar = object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            cookieJar.saveFromResponse(url, cookies)
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val baseCookies = cookieJar.loadForRequest(url)
+            val host = url.host.lowercase(Locale.US)
+            if (host != "googleusercontent.com" && !host.endsWith(".googleusercontent.com")) {
+                return baseCookies
+            }
+            val merged = LinkedHashMap<String, Cookie>()
+            for (cookie in baseCookies) {
+                merged[cookie.name] = cookie
+            }
+            val googleCookies = cookieJar.loadForRequest(GEMINI_APP_URL.toHttpUrl())
+            for (cookie in googleCookies) {
+                if (!merged.containsKey(cookie.name)) {
+                    runCatching {
+                        Cookie.Builder()
+                            .name(cookie.name)
+                            .value(cookie.value)
+                            .domain(host)
+                            .path("/")
+                            .secure()
+                            .build()
+                    }.getOrNull()?.let { merged[cookie.name] = it }
+                }
+            }
+            return merged.values.toList()
+        }
+    }
+
     fun createAuthenticatedImageClient(): OkHttpClient {
         return httpClient.newBuilder()
+            .cookieJar(imageCookieJar)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
+                val original = chain.request()
+                val request = original.newBuilder()
+                    .removeHeader("Origin")
+                    .removeHeader("X-Same-Domain")
+                    .removeHeader("X-Requested-With")
+                    .removeHeader("Authorization")
                     .header("User-Agent", CHROME_ANDROID_UA)
+                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                    .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
                     .header("Referer", GEMINI_REFERER)
                     .build()
-                chain.proceed(request)
+                try {
+                    val response = chain.proceed(request)
+                    if (!response.isSuccessful) {
+                        NetworkDebugLog.log(
+                            tag = "ImageLoad",
+                            method = request.method,
+                            url = response.request.url.toString(),
+                            statusCode = response.code,
+                            requestSummary = "orig=${original.url}",
+                            responseSnippet = "contentType=${response.header("Content-Type") ?: "none"}",
+                            error = "HTTP ${response.code}"
+                        )
+                    }
+                    response
+                } catch (e: IOException) {
+                    NetworkDebugLog.log(
+                        tag = "ImageLoad",
+                        method = request.method,
+                        url = request.url.toString(),
+                        statusCode = null,
+                        requestSummary = "orig=${original.url}",
+                        error = e.message ?: e::class.java.simpleName
+                    )
+                    throw e
+                }
             }
             .build()
     }

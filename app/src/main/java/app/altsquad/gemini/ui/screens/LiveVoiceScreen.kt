@@ -10,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -18,8 +19,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,9 +45,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
@@ -69,11 +78,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -100,6 +111,15 @@ private enum class LiveVoicePhase(val label: String) {
     PAUSED("Пауза")
 }
 
+private enum class LiveLanguage(
+    val code: String,
+    val locale: Locale,
+    val tag: String
+) {
+    RU("RU", Locale("ru", "RU"), "ru-RU"),
+    EN("EN", Locale.US, "en-US")
+}
+
 @Composable
 fun LiveVoiceScreen(
     webClient: GeminiWebClient,
@@ -124,9 +144,21 @@ fun LiveVoiceScreen(
         )
     }
 
+    var selectedLanguage by remember {
+        mutableStateOf(
+            if (Locale.getDefault().language.equals("en", ignoreCase = true)) {
+                LiveLanguage.EN
+            } else {
+                LiveLanguage.RU
+            }
+        )
+    }
+
     var phase by remember { mutableStateOf(LiveVoicePhase.PAUSED) }
     var isMuted by remember { mutableStateOf(false) }
     var isPaused by remember { mutableStateOf(false) }
+    var isKeyboardOpen by remember { mutableStateOf(false) }
+    var typedPrompt by remember { mutableStateOf("") }
     var isTtsReady by remember { mutableStateOf(false) }
 
     var lastUserText by remember { mutableStateOf("") }
@@ -145,19 +177,36 @@ fun LiveVoiceScreen(
 
     val startListeningLoopRef = remember { mutableStateOf<() -> Unit>({}) }
 
+    fun applyTtsLanguage(engine: TextToSpeech?, language: LiveLanguage) {
+        val tts = engine ?: return
+        val primaryResult = runCatching { tts.setLanguage(language.locale) }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        if (primaryResult == TextToSpeech.LANG_MISSING_DATA ||
+            primaryResult == TextToSpeech.LANG_NOT_SUPPORTED
+        ) {
+            val fallbackLocale = if (language == LiveLanguage.RU) Locale.US else Locale("ru", "RU")
+            runCatching { tts.setLanguage(fallbackLocale) }
+        }
+    }
+
     fun stopSpeakingInternal() {
         activeFinalUtteranceId = null
         runCatching { ttsInstance?.stop() }
     }
 
+    fun resumeListeningAfterTurn() {
+        if (isDisposed) return
+        if (!isPaused && !isMuted && !isKeyboardOpen && hasAudioPermission) {
+            startListeningLoopRef.value()
+        } else {
+            phase = LiveVoicePhase.PAUSED
+        }
+    }
+
     fun speakResponse(rawText: String) {
         val cleanText = stripMarkdownForSpeech(rawText)
         if (cleanText.isBlank()) {
-            if (!isDisposed && !isPaused && !isMuted) {
-                startListeningLoopRef.value()
-            } else if (!isDisposed) {
-                phase = LiveVoicePhase.PAUSED
-            }
+            resumeListeningAfterTurn()
             return
         }
 
@@ -167,11 +216,7 @@ fun LiveVoiceScreen(
             restartListeningJob?.cancel()
             restartListeningJob = coroutineScope.launch {
                 delay(1800L)
-                if (!isDisposed && !isPaused && !isMuted) {
-                    startListeningLoopRef.value()
-                } else if (!isDisposed) {
-                    phase = LiveVoicePhase.PAUSED
-                }
+                resumeListeningAfterTurn()
             }
             return
         }
@@ -179,9 +224,7 @@ fun LiveVoiceScreen(
         phase = LiveVoicePhase.SPEAKING
         val chunks = splitSpeechChunks(cleanText)
         if (chunks.isEmpty()) {
-            if (!isDisposed && !isPaused && !isMuted) {
-                startListeningLoopRef.value()
-            }
+            resumeListeningAfterTurn()
             return
         }
 
@@ -197,23 +240,26 @@ fun LiveVoiceScreen(
 
             if (result == TextToSpeech.ERROR && index == chunks.lastIndex) {
                 activeFinalUtteranceId = null
-                if (!isDisposed && !isPaused && !isMuted) {
-                    startListeningLoopRef.value()
-                } else if (!isDisposed) {
-                    phase = LiveVoicePhase.PAUSED
-                }
+                resumeListeningAfterTurn()
             }
         }
     }
 
-    fun submitVoicePrompt(prompt: String) {
-        if (isDisposed || isPaused) return
+    fun submitVoicePrompt(prompt: String, fromKeyboard: Boolean = false) {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty() || isDisposed) return
+        if (!fromKeyboard && isPaused) return
+
+        if (fromKeyboard) {
+            isPaused = false
+            voiceController.stopListening()
+        }
 
         generationJob?.cancel()
         restartListeningJob?.cancel()
         stopSpeakingInternal()
 
-        lastUserText = prompt
+        lastUserText = trimmed
         assistantText = ""
         statusNotice = null
         phase = LiveVoicePhase.THINKING
@@ -222,7 +268,7 @@ fun LiveVoiceScreen(
             var latestText = ""
             try {
                 webClient.streamGenerate(
-                    prompt = prompt,
+                    prompt = trimmed,
                     cid = conversationCid,
                     rid = conversationRid,
                     rcid = conversationRcid,
@@ -241,13 +287,11 @@ fun LiveVoiceScreen(
 
                 if (latestText.isBlank()) {
                     statusNotice = "Ответ не получен"
-                    if (!isMuted) {
+                    if (!isMuted && !isKeyboardOpen && hasAudioPermission) {
                         restartListeningJob?.cancel()
                         restartListeningJob = coroutineScope.launch {
                             delay(900L)
-                            if (!isDisposed && !isPaused && !isMuted) {
-                                startListeningLoopRef.value()
-                            }
+                            resumeListeningAfterTurn()
                         }
                     } else {
                         phase = LiveVoicePhase.PAUSED
@@ -267,7 +311,7 @@ fun LiveVoiceScreen(
     }
 
     fun beginListening() {
-        if (isDisposed || !hasAudioPermission || isPaused || isMuted) {
+        if (isDisposed || !hasAudioPermission || isPaused || isMuted || isKeyboardOpen) {
             if (!isDisposed && phase != LiveVoicePhase.SPEAKING && phase != LiveVoicePhase.THINKING) {
                 phase = LiveVoicePhase.PAUSED
             }
@@ -280,21 +324,24 @@ fun LiveVoiceScreen(
         phase = LiveVoicePhase.LISTENING
 
         voiceController.startListening(
+            languageTag = selectedLanguage.tag,
             onFinalResult = { spoken ->
                 if (!isDisposed && !isPaused) {
-                    submitVoicePrompt(spoken)
+                    submitVoicePrompt(spoken, fromKeyboard = false)
                 }
             },
             onError = { errorMessage ->
-                if (isDisposed || isPaused || isMuted) return@startListening
-                val isTransientSilence = errorMessage == "Речь не распознана" ||
+                if (isDisposed || isPaused || isMuted || isKeyboardOpen) return@startListening
+                val isTransient = errorMessage == "Речь не распознана" ||
                     errorMessage == "Время ожидания речи истекло" ||
                     errorMessage == "Распознавание речи занято"
-                if (isTransientSilence) {
+                if (isTransient) {
                     restartListeningJob?.cancel()
                     restartListeningJob = coroutineScope.launch {
                         delay(450L)
-                        if (!isDisposed && !isPaused && !isMuted && phase == LiveVoicePhase.LISTENING) {
+                        if (!isDisposed && !isPaused && !isMuted && !isKeyboardOpen &&
+                            phase == LiveVoicePhase.LISTENING
+                        ) {
                             beginListening()
                         }
                     }
@@ -317,9 +364,11 @@ fun LiveVoiceScreen(
             statusNotice = null
             isPaused = false
             isMuted = false
-            beginListening()
+            if (!isKeyboardOpen) {
+                beginListening()
+            }
         } else {
-            statusNotice = "Для режима Gemini Live нужен доступ к микрофону"
+            statusNotice = "Нет доступа к микрофону. Можно общаться через клавиатуру ниже."
             phase = LiveVoicePhase.PAUSED
         }
     }
@@ -333,18 +382,7 @@ fun LiveVoiceScreen(
             }
             if (status == TextToSpeech.SUCCESS) {
                 val tts = engine ?: return@TextToSpeech
-                val preferredLocale = Locale.getDefault()
-                val primaryResult = tts.setLanguage(preferredLocale)
-                if (primaryResult == TextToSpeech.LANG_MISSING_DATA ||
-                    primaryResult == TextToSpeech.LANG_NOT_SUPPORTED
-                ) {
-                    val ruResult = tts.setLanguage(Locale("ru", "RU"))
-                    if (ruResult == TextToSpeech.LANG_MISSING_DATA ||
-                        ruResult == TextToSpeech.LANG_NOT_SUPPORTED
-                    ) {
-                        tts.setLanguage(Locale.US)
-                    }
-                }
+                applyTtsLanguage(tts, selectedLanguage)
                 tts.setSpeechRate(1.04f)
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) = Unit
@@ -353,11 +391,7 @@ fun LiveVoiceScreen(
                         if (utteranceId != null && utteranceId == activeFinalUtteranceId) {
                             activeFinalUtteranceId = null
                             mainHandler.post {
-                                if (!isDisposed && !isPaused && !isMuted) {
-                                    startListeningLoopRef.value()
-                                } else if (!isDisposed) {
-                                    phase = LiveVoicePhase.PAUSED
-                                }
+                                resumeListeningAfterTurn()
                             }
                         }
                     }
@@ -367,11 +401,7 @@ fun LiveVoiceScreen(
                         if (utteranceId != null && utteranceId == activeFinalUtteranceId) {
                             activeFinalUtteranceId = null
                             mainHandler.post {
-                                if (!isDisposed && !isPaused && !isMuted) {
-                                    startListeningLoopRef.value()
-                                } else if (!isDisposed) {
-                                    phase = LiveVoicePhase.PAUSED
-                                }
+                                resumeListeningAfterTurn()
                             }
                         }
                     }
@@ -380,11 +410,7 @@ fun LiveVoiceScreen(
                         if (utteranceId != null && utteranceId == activeFinalUtteranceId) {
                             activeFinalUtteranceId = null
                             mainHandler.post {
-                                if (!isDisposed && !isPaused && !isMuted) {
-                                    startListeningLoopRef.value()
-                                } else if (!isDisposed) {
-                                    phase = LiveVoicePhase.PAUSED
-                                }
+                                resumeListeningAfterTurn()
                             }
                         }
                     }
@@ -421,7 +447,14 @@ fun LiveVoiceScreen(
     }
 
     BackHandler {
-        onClose()
+        if (isKeyboardOpen) {
+            isKeyboardOpen = false
+            if (!isPaused && !isMuted && hasAudioPermission && phase == LiveVoicePhase.PAUSED) {
+                beginListening()
+            }
+        } else {
+            onClose()
+        }
     }
 
     val colorScheme = MaterialTheme.colorScheme
@@ -461,6 +494,7 @@ fun LiveVoiceScreen(
             )
             .statusBarsPadding()
             .navigationBarsPadding()
+            .imePadding()
     ) {
         Column(
             modifier = Modifier
@@ -468,7 +502,7 @@ fun LiveVoiceScreen(
                 .padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Top bar: Gemini Live + model shortName + status pill
+            // Top bar: Gemini Live + model shortName + language chip + status pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -492,36 +526,69 @@ fun LiveVoiceScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = darkSurfacePill
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    // Language toggle chip (RU / EN)
+                    Surface(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val nextLang = if (selectedLanguage == LiveLanguage.RU) {
+                                LiveLanguage.EN
+                            } else {
+                                LiveLanguage.RU
+                            }
+                            selectedLanguage = nextLang
+                            applyTtsLanguage(ttsInstance, nextLang)
+                            if (phase == LiveVoicePhase.LISTENING && !isPaused && !isMuted && !isKeyboardOpen) {
+                                beginListening()
+                            }
+                        },
+                        shape = RoundedCornerShape(50),
+                        color = darkSurfacePill
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(activeAccent)
+                        Text(
+                            text = selectedLanguage.code,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = primaryAccent,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                         )
-                        AnimatedContent(
-                            targetState = phase.label,
-                            transitionSpec = {
-                                fadeIn(expressiveEffectsSpring())
-                                    .togetherWith(fadeOut(expressiveEffectsSpring()))
-                            },
-                            label = "live_status_pill"
-                        ) { label ->
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFFE6E8F0)
+                    }
+
+                    // Status pill
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = darkSurfacePill
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(activeAccent)
                             )
+                            AnimatedContent(
+                                targetState = phase.label,
+                                transitionSpec = {
+                                    fadeIn(expressiveEffectsSpring())
+                                        .togetherWith(fadeOut(expressiveEffectsSpring()))
+                                },
+                                label = "live_status_pill"
+                            ) { label ->
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color(0xFFE6E8F0)
+                                )
+                            }
                         }
                     }
                 }
@@ -536,7 +603,7 @@ fun LiveVoiceScreen(
                     .fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
-                if (!hasAudioPermission) {
+                if (!hasAudioPermission && !isKeyboardOpen) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -549,7 +616,7 @@ fun LiveVoiceScreen(
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            text = "Разрешите запись аудио, чтобы общаться с Gemini голосом в реальном времени.",
+                            text = "Разрешите запись аудио для голосового общения или нажмите кнопку клавиатуры внизу.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Color(0xFF9EA2B3),
                             textAlign = TextAlign.Center
@@ -588,14 +655,27 @@ fun LiveVoiceScreen(
                                         stopSpeakingInternal()
                                         isPaused = false
                                         isMuted = false
-                                        beginListening()
+                                        if (!isKeyboardOpen && hasAudioPermission) {
+                                            beginListening()
+                                        } else {
+                                            phase = LiveVoicePhase.PAUSED
+                                        }
                                     }
                                     LiveVoicePhase.PAUSED -> {
+                                        isKeyboardOpen = false
                                         isPaused = false
                                         isMuted = false
-                                        beginListening()
+                                        statusNotice = null
+                                        if (hasAudioPermission) {
+                                            beginListening()
+                                        } else {
+                                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
                                     }
-                                    LiveVoicePhase.LISTENING -> Unit
+                                    LiveVoicePhase.LISTENING -> {
+                                        // Force finish speech capture and deliver results early
+                                        voiceController.forceFinishAndDeliver()
+                                    }
                                 }
                             }
                         )
@@ -605,9 +685,10 @@ fun LiveVoiceScreen(
                         val orbHint = when {
                             phase == LiveVoicePhase.SPEAKING -> "Нажмите на сферу, чтобы перебить"
                             phase == LiveVoicePhase.THINKING -> "Нажмите на сферу, чтобы отменить"
+                            isKeyboardOpen -> "Введите текст ниже — Gemini ответит голосом"
                             isMuted -> "Микрофон выключен"
                             phase == LiveVoicePhase.PAUSED -> "Нажмите на сферу, чтобы продолжить"
-                            else -> "Говорите, я слушаю"
+                            else -> "Говорите, я слушаю • Нажмите, чтобы отправить"
                         }
 
                         Text(
@@ -668,16 +749,129 @@ fun LiveVoiceScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            // Inline keyboard fallback input bar
+            AnimatedVisibility(
+                visible = isKeyboardOpen,
+                enter = fadeIn(expressiveEffectsSpring()) + expandVertically(expressiveSpatialSpring()),
+                exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically(expressiveSpatialSpring())
+            ) {
+                val canSendTyped = typedPrompt.isNotBlank() && phase != LiveVoicePhase.THINKING
+                val sendTyped = {
+                    val textToSend = typedPrompt.trim()
+                    if (textToSend.isNotEmpty() && phase != LiveVoicePhase.THINKING) {
+                        typedPrompt = ""
+                        submitVoicePrompt(textToSend, fromKeyboard = true)
+                    }
+                }
 
-            // Bottom controls: Mute/Unmute, Pause/Resume, End Call
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = darkSurfacePill,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp, bottom = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (typedPrompt.isEmpty()) {
+                                Text(
+                                    text = "Написать Gemini...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color(0xFF7D8296)
+                                )
+                            }
+                            BasicTextField(
+                                value = typedPrompt,
+                                onValueChange = { typedPrompt = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = Color(0xFFF2F3F8)
+                                ),
+                                cursorBrush = SolidColor(primaryAccent),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { sendTyped() }),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        Surface(
+                            onClick = {
+                                if (canSendTyped) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    sendTyped()
+                                }
+                            },
+                            shape = CircleShape,
+                            color = if (canSendTyped) primaryAccent else Color(0xFF282B38),
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    contentDescription = "Отправить",
+                                    tint = if (canSendTyped) colorScheme.onPrimary else Color(0xFF7D8296),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Bottom controls: Keyboard, Mute/Unmute, Pause/Resume, End Call
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+                horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Keyboard text fallback toggle
+                val keyboardContainerColor by animateColorAsState(
+                    targetValue = if (isKeyboardOpen) primaryAccent else darkSurfacePill,
+                    animationSpec = expressiveEffectsSpring(),
+                    label = "keyboard_bg"
+                )
+                val keyboardIconColor by animateColorAsState(
+                    targetValue = if (isKeyboardOpen) colorScheme.onPrimary else Color(0xFFE6E8F0),
+                    animationSpec = expressiveEffectsSpring(),
+                    label = "keyboard_fg"
+                )
+
+                LiveControlButton(
+                    containerColor = keyboardContainerColor,
+                    contentColor = keyboardIconColor,
+                    icon = Icons.Rounded.Keyboard,
+                    contentDescription = if (isKeyboardOpen) "Скрыть клавиатуру" else "Ввести текст",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val nextOpen = !isKeyboardOpen
+                        isKeyboardOpen = nextOpen
+                        if (nextOpen) {
+                            restartListeningJob?.cancel()
+                            voiceController.stopListening()
+                            if (phase == LiveVoicePhase.LISTENING) {
+                                phase = LiveVoicePhase.PAUSED
+                            }
+                        } else if (!isPaused && !isMuted && hasAudioPermission && phase == LiveVoicePhase.PAUSED) {
+                            beginListening()
+                        }
+                    }
+                )
+
                 // Mute / Unmute Mic
                 val muteContainerColor by animateColorAsState(
                     targetValue = if (isMuted) Color(0xFF3A2429) else darkSurfacePill,
@@ -710,6 +904,7 @@ fun LiveVoiceScreen(
                                 phase = LiveVoicePhase.PAUSED
                             }
                         } else {
+                            isKeyboardOpen = false
                             if (!isPaused && phase == LiveVoicePhase.PAUSED) {
                                 beginListening()
                             }
@@ -750,6 +945,7 @@ fun LiveVoiceScreen(
                             phase = LiveVoicePhase.PAUSED
                         } else {
                             isMuted = false
+                            isKeyboardOpen = false
                             statusNotice = null
                             beginListening()
                         }
@@ -788,14 +984,14 @@ private fun LiveControlButton(
         onClick = onClick,
         shape = CircleShape,
         color = containerColor,
-        modifier = Modifier.size(64.dp)
+        modifier = Modifier.size(58.dp)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = contentColor,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(26.dp)
             )
         }
     }

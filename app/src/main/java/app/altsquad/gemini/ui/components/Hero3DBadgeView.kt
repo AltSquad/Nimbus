@@ -3,16 +3,16 @@ package app.altsquad.gemini.ui.components
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.BitmapFactory
-import android.graphics.PixelFormat
+import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.opengl.GLES20
-import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.view.MotionEvent
+import android.view.TextureView
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -27,8 +27,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.BufferedInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.locks.ReentrantLock
+import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.opengles.GL10
+import javax.microedition.khronos.egl.EGLContext
+import javax.microedition.khronos.egl.EGLDisplay
+import javax.microedition.khronos.egl.EGLSurface
+import kotlin.concurrent.withLock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -45,7 +50,7 @@ fun Hero3DBadge(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val badgeView = remember(context) {
-        NimbusGLBadgeView(context).apply {
+        Hero3DTextureView(context).apply {
             setColors(primaryColor, secondaryColor, surfaceColor)
         }
     }
@@ -79,7 +84,10 @@ fun Hero3DBadge(
 }
 
 @SuppressLint("ViewConstructor")
-private class NimbusGLBadgeView(context: Context) : GLSurfaceView(context), SensorEventListener {
+private class Hero3DTextureView(context: Context) :
+    TextureView(context),
+    TextureView.SurfaceTextureListener,
+    SensorEventListener {
 
     private val renderer = Nimbus3DRenderer(context.applicationContext)
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -87,6 +95,7 @@ private class NimbusGLBadgeView(context: Context) : GLSurfaceView(context), Sens
         sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
             ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
+    private var renderThread: GLRenderThread? = null
     private var isSensorRegistered = false
     private var isSessionActive = false
     private var lastTouchX = 0f
@@ -97,12 +106,8 @@ private class NimbusGLBadgeView(context: Context) : GLSurfaceView(context), Sens
     private var isDragging = false
 
     init {
-        setEGLContextClientVersion(2)
-        setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-        holder.setFormat(PixelFormat.TRANSLUCENT)
-        setZOrderOnTop(true)
-        setRenderer(renderer)
-        renderMode = RENDERMODE_CONTINUOUSLY
+        isOpaque = false
+        surfaceTextureListener = this
     }
 
     fun setColors(primary: Color, secondary: Color, surface: Color) {
@@ -110,24 +115,62 @@ private class NimbusGLBadgeView(context: Context) : GLSurfaceView(context), Sens
     }
 
     fun startInteractiveSession() {
-        if (!isSessionActive) {
-            isSessionActive = true
-            onResume()
+        isSessionActive = true
+        val activeThread = renderThread
+        if (activeThread != null) {
+            activeThread.setPaused(false)
+        } else {
+            val st = surfaceTexture
+            if (isAvailable && st != null && width > 0 && height > 0) {
+                startRenderThread(st, width, height)
+            }
         }
         registerTiltSensor()
     }
 
     fun pauseInteractiveSession() {
         unregisterTiltSensor()
-        if (isSessionActive) {
-            isSessionActive = false
-            onPause()
-        }
+        isSessionActive = false
+        renderThread?.setPaused(true)
     }
 
     fun releaseResources() {
         unregisterTiltSensor()
-        queueEvent { renderer.destroy() }
+        stopRenderThread()
+    }
+
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        startRenderThread(surface, width, height)
+    }
+
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        renderThread?.onSurfaceResized(width, height)
+    }
+
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        stopRenderThread()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+
+    private fun startRenderThread(surface: SurfaceTexture, width: Int, height: Int) {
+        stopRenderThread()
+        val thread = GLRenderThread(
+            surfaceTexture = surface,
+            initialWidth = width,
+            initialHeight = height,
+            renderer = renderer,
+            initiallyPaused = !isSessionActive
+        )
+        renderThread = thread
+        thread.start()
+    }
+
+    private fun stopRenderThread() {
+        val thread = renderThread ?: return
+        renderThread = null
+        thread.requestExitAndWait()
     }
 
     private fun registerTiltSensor() {
@@ -209,9 +252,228 @@ private class NimbusGLBadgeView(context: Context) : GLSurfaceView(context), Sens
         }
         return super.onTouchEvent(event)
     }
+
+    private class GLRenderThread(
+        private val surfaceTexture: SurfaceTexture,
+        initialWidth: Int,
+        initialHeight: Int,
+        private val renderer: Nimbus3DRenderer,
+        initiallyPaused: Boolean
+    ) : Thread("Hero3DBadgeGL") {
+
+        private val lock = ReentrantLock()
+        private val condition = lock.newCondition()
+
+        @Volatile
+        private var running = true
+        private var paused = initiallyPaused
+        private var surfaceWidth = initialWidth
+        private var surfaceHeight = initialHeight
+        private var sizeChanged = true
+
+        private var egl: EGL10? = null
+        private var eglDisplay: EGLDisplay = EGL10.EGL_NO_DISPLAY
+        private var eglContext: EGLContext = EGL10.EGL_NO_CONTEXT
+        private var eglSurface: EGLSurface = EGL10.EGL_NO_SURFACE
+
+        fun setPaused(pause: Boolean) {
+            lock.withLock {
+                if (paused != pause) {
+                    paused = pause
+                    if (!pause) {
+                        renderer.resetFrameTimer()
+                    }
+                    condition.signalAll()
+                }
+            }
+        }
+
+        fun onSurfaceResized(width: Int, height: Int) {
+            lock.withLock {
+                surfaceWidth = width
+                surfaceHeight = height
+                sizeChanged = true
+                condition.signalAll()
+            }
+        }
+
+        fun requestExitAndWait() {
+            lock.withLock {
+                running = false
+                paused = false
+                condition.signalAll()
+            }
+            try {
+                join(1000L)
+            } catch (_: InterruptedException) {
+                currentThread().interrupt()
+            }
+        }
+
+        override fun run() {
+            if (!initEgl()) {
+                destroyEgl()
+                return
+            }
+
+            try {
+                renderer.onSurfaceCreated()
+
+                while (running) {
+                    var pendingResize = false
+                    var w = 0
+                    var h = 0
+
+                    lock.withLock {
+                        while (running && paused) {
+                            try {
+                                condition.await()
+                            } catch (_: InterruptedException) {
+                                running = false
+                            }
+                        }
+                        if (!running) return@withLock
+                        if (sizeChanged) {
+                            pendingResize = true
+                            w = surfaceWidth
+                            h = surfaceHeight
+                            sizeChanged = false
+                        }
+                    }
+
+                    if (!running) break
+
+                    if (pendingResize && w > 0 && h > 0) {
+                        renderer.onSurfaceChanged(w, h)
+                    }
+
+                    val frameStartNs = System.nanoTime()
+                    renderer.onDrawFrame()
+
+                    val eglInstance = egl ?: break
+                    if (!eglInstance.eglSwapBuffers(eglDisplay, eglSurface)) {
+                        val err = eglInstance.eglGetError()
+                        if (err == EGL10.EGL_BAD_SURFACE || err == EGL10.EGL_BAD_NATIVE_WINDOW) {
+                            break
+                        }
+                    }
+
+                    val elapsedNs = System.nanoTime() - frameStartNs
+                    val remainingNs = TARGET_FRAME_NS - elapsedNs
+                    if (remainingNs > 0L) {
+                        lock.withLock {
+                            if (running && !paused && !sizeChanged) {
+                                try {
+                                    condition.awaitNanos(remainingNs)
+                                } catch (_: InterruptedException) {
+                                    running = false
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Exit cleanly if GL context or surface is invalidated during teardown
+            } finally {
+                try {
+                    renderer.destroy()
+                } catch (_: Throwable) {
+                    // Ignore teardown errors
+                }
+                destroyEgl()
+            }
+        }
+
+        private fun initEgl(): Boolean {
+            val eglInstance = EGLContext.getEGL() as? EGL10 ?: return false
+            egl = eglInstance
+
+            val display = eglInstance.eglGetDisplay(EGL10.EGL_DEFAULT_DISPLAY)
+            if (display == null || display == EGL10.EGL_NO_DISPLAY) {
+                return false
+            }
+            eglDisplay = display
+
+            val version = IntArray(2)
+            if (!eglInstance.eglInitialize(display, version)) {
+                return false
+            }
+
+            val configAttribs = intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_DEPTH_SIZE, 16,
+                EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                EGL10.EGL_NONE
+            )
+
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            if (!eglInstance.eglChooseConfig(display, configAttribs, configs, 1, numConfigs) ||
+                numConfigs[0] <= 0
+            ) {
+                return false
+            }
+            val config = configs[0] ?: return false
+
+            val contextAttribs = intArrayOf(
+                EGL_CONTEXT_CLIENT_VERSION, 2,
+                EGL10.EGL_NONE
+            )
+            val context = eglInstance.eglCreateContext(
+                display,
+                config,
+                EGL10.EGL_NO_CONTEXT,
+                contextAttribs
+            )
+            if (context == null || context == EGL10.EGL_NO_CONTEXT) {
+                return false
+            }
+            eglContext = context
+
+            val surface = eglInstance.eglCreateWindowSurface(display, config, surfaceTexture, null)
+            if (surface == null || surface == EGL10.EGL_NO_SURFACE) {
+                return false
+            }
+            eglSurface = surface
+
+            return eglInstance.eglMakeCurrent(display, surface, surface, context)
+        }
+
+        private fun destroyEgl() {
+            val eglInstance = egl ?: return
+            if (eglDisplay != EGL10.EGL_NO_DISPLAY) {
+                eglInstance.eglMakeCurrent(
+                    eglDisplay,
+                    EGL10.EGL_NO_SURFACE,
+                    EGL10.EGL_NO_SURFACE,
+                    EGL10.EGL_NO_CONTEXT
+                )
+                if (eglSurface != EGL10.EGL_NO_SURFACE) {
+                    eglInstance.eglDestroySurface(eglDisplay, eglSurface)
+                    eglSurface = EGL10.EGL_NO_SURFACE
+                }
+                if (eglContext != EGL10.EGL_NO_CONTEXT) {
+                    eglInstance.eglDestroyContext(eglDisplay, eglContext)
+                    eglContext = EGL10.EGL_NO_CONTEXT
+                }
+                eglInstance.eglTerminate(eglDisplay)
+                eglDisplay = EGL10.EGL_NO_DISPLAY
+            }
+            egl = null
+        }
+
+        companion object {
+            private const val EGL_CONTEXT_CLIENT_VERSION = 0x3098
+            private const val EGL_OPENGL_ES2_BIT = 4
+            private const val TARGET_FRAME_NS = 16_666_667L
+        }
+    }
 }
 
-private class Nimbus3DRenderer(private val context: Context) : GLSurfaceView.Renderer {
+private class Nimbus3DRenderer(private val context: Context) {
 
     private val projectionMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
@@ -270,7 +532,7 @@ private class Nimbus3DRenderer(private val context: Context) : GLSurfaceView.Ren
     private var touchPitchVel = 0f
 
     // Animation timing
-    private var lastFrameNs = 0L
+    @Volatile private var lastFrameNs = 0L
     private var elapsedSec = 0f
     private var enterAlpha = 0f
     private var xOffset = 0f
@@ -320,7 +582,11 @@ private class Nimbus3DRenderer(private val context: Context) : GLSurfaceView.Ren
         }
     }
 
-    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+    fun resetFrameTimer() {
+        lastFrameNs = System.nanoTime()
+    }
+
+    fun onSurfaceCreated() {
         GLES20.glClearColor(0f, 0f, 0f, 0f)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthFunc(GLES20.GL_LEQUAL)
@@ -336,7 +602,7 @@ private class Nimbus3DRenderer(private val context: Context) : GLSurfaceView.Ren
         enterAlpha = 0f
     }
 
-    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+    fun onSurfaceChanged(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         GLES20.glViewport(0, 0, width, height)
         val aspect = width.toFloat() / height.toFloat()
@@ -344,7 +610,7 @@ private class Nimbus3DRenderer(private val context: Context) : GLSurfaceView.Ren
         Matrix.perspectiveM(projectionMatrix, 0, 38f, aspect, 0.5f, 20f)
     }
 
-    override fun onDrawFrame(gl: GL10?) {
+    fun onDrawFrame() {
         val now = System.nanoTime()
         val dt = if (lastFrameNs == 0L) {
             0.016f
