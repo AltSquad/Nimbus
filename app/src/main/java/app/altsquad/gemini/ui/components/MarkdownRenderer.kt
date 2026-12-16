@@ -674,7 +674,7 @@ fun unwrapGoogleRedirectUrl(rawUrl: String): String {
             if (!inner.isNullOrBlank()) {
                 when {
                     inner.startsWith("https://", true) || inner.startsWith("http://", true) -> return inner
-                    inner.matches(Regex("^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(/.*)?$")) -> return "https://$inner"
+                    inner.matches(Regex("""^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(/.*)?$""")) -> return "https://$inner"
                 }
             }
         }
