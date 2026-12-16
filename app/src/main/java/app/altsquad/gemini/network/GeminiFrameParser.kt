@@ -204,15 +204,26 @@ internal object GeminiFrameParser {
             ?: return null
 
         val meta = payload.arrAt(1)
-        val cid = meta?.strAt(0)?.takeIf { it.isNotBlank() }
+        val asyncStatusNode = payload.arrAt(6)?.arrAt(12)?.arrAt(4)
+        val isAsyncTaskRunning = asyncStatusNode?.intAt(0) == 4
+        val asyncCid = asyncStatusNode?.strAt(1)?.takeIf { it.isNotBlank() }
+
+        val cid = meta?.strAt(0)?.takeIf { it.isNotBlank() } ?: asyncCid
         val rid = meta?.strAt(1)?.takeIf { it.isNotBlank() }
         val contextToken = payload.strAt(25)?.takeIf { it.isNotBlank() }
+        val controlToken = payload.arrAt(20)?.strAt(0)?.takeIf { it.isNotBlank() }
 
         val candidates = payload.arrAt(4)
         val firstCandidate = candidates?.arrAt(0)
         val parsedCandidate = firstCandidate?.let { parseCandidate(it) }
 
-        if (parsedCandidate == null && cid == null && rid == null && contextToken == null) {
+        if (parsedCandidate == null &&
+            cid == null &&
+            rid == null &&
+            contextToken == null &&
+            controlToken == null &&
+            !isAsyncTaskRunning
+        ) {
             return null
         }
 
@@ -223,6 +234,8 @@ internal object GeminiFrameParser {
             rid = rid,
             rcid = parsedCandidate?.rcid,
             contextToken = contextToken,
+            controlToken = controlToken,
+            isAsyncTaskRunning = isAsyncTaskRunning,
             generatedImages = parsedCandidate?.generatedImages.orEmpty(),
             canvasArtifact = parsedCandidate?.canvasArtifact,
             isComplete = parsedCandidate?.isComplete == true

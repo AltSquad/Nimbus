@@ -3,6 +3,8 @@ package app.altsquad.gemini.ui.components
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.Matrix as AndroidMatrix
+import android.graphics.Path as AndroidPath
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -13,15 +15,31 @@ import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.view.MotionEvent
 import android.view.TextureView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asComposePath
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.graphics.PathParser
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -40,6 +58,12 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
+private const val SVG_CENTER_X = 53.9882f
+private const val SVG_CENTER_Y = 53.9504f
+private const val NORM_PER_SVG_SQUARE = 0.014295f
+private const val LOGO_SILHOUETTE_PATH_DATA =
+    "M60.21,28.33 C58.46,28.69 57.45,29.59 56.57,31.58 C55.99,32.90 55.73,33.77 55.07,36.63 C54.86,37.53 54.64,38.46 54.58,38.69 C54.27,40.02 53.00,45.51 52.83,46.29 C52.14,49.55 52.24,51.67 53.17,53.55 C54.58,56.39 57.50,57.39 61.84,56.50 C62.31,56.41 63.32,56.17 67.66,55.12 C76.95,52.89 76.64,52.97 77.71,52.45 C79.51,51.58 80.49,50.13 80.70,48.03 C80.90,45.92 80.23,44.24 78.48,42.53 C77.57,41.63 76.97,41.19 74.42,39.56 C71.64,37.79 70.91,37.04 68.78,33.81 C67.07,31.21 66.18,30.18 64.91,29.33 C63.76,28.57 62.74,28.26 61.37,28.27 C60.89,28.28 60.37,28.31 60.21,28.33 Z M31.02,49.26 C30.16,49.49 29.90,49.59 29.38,49.92 C29.01,50.15 28.52,50.60 28.26,50.94 C28.11,51.12 27.97,51.31 27.94,51.35 C27.87,51.43 27.72,51.75 27.52,52.22 C27.23,52.89 27.23,53.22 27.25,64.73 C27.28,76.62 27.27,76.14 27.61,76.89 C27.67,77.01 27.72,77.14 27.72,77.18 C27.72,77.22 27.75,77.26 27.78,77.26 C27.83,77.26 27.85,77.28 27.85,77.32 C27.85,77.67 29.01,78.79 29.75,79.16 C30.76,79.67 29.86,79.63 42.58,79.63 C54.03,79.63 54.03,79.63 54.52,79.47 C55.20,79.25 55.82,78.85 56.38,78.28 C57.06,77.58 57.41,76.97 57.62,76.09 C57.72,75.65 57.74,72.47 57.64,71.61 C57.49,70.33 57.32,69.28 57.10,68.31 C56.99,67.84 56.97,67.76 56.82,67.23 C56.28,65.25 55.29,62.97 54.23,61.22 C53.61,60.22 53.63,60.24 53.57,60.17 C53.54,60.12 53.37,59.88 53.19,59.64 C51.85,57.76 50.06,55.85 48.47,54.62 C48.25,54.45 48.03,54.28 47.99,54.24 C47.68,53.96 46.40,53.11 45.43,52.53 C43.51,51.40 40.42,50.18 38.48,49.80 C38.26,49.75 37.95,49.69 37.80,49.66 C36.16,49.29 31.86,49.04 31.02,49.26 Z"
+
 @Composable
 fun Hero3DBadge(
     modifier: Modifier = Modifier,
@@ -48,11 +72,12 @@ fun Hero3DBadge(
     surfaceColor: Color = MaterialTheme.colorScheme.surface,
     isMonochrome: Boolean = false,
     badgeAlpha: Float = 1f,
-    showDashedOutline: Boolean = false
+    showDashedOutline: Boolean = false,
+    outlineColor: Color = MaterialTheme.colorScheme.onSurfaceVariant
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val clampedAlpha = badgeAlpha.coerceIn(0f, 1f)
+    val effectiveAlpha = if (showDashedOutline) 0.86f else badgeAlpha.coerceIn(0f, 1f)
     val effectivePrimary = if (isMonochrome) Color(0xFF9A9A9A) else primaryColor
     val effectiveSecondary = if (isMonochrome) Color(0xFF686868) else secondaryColor
     val effectiveSurface = if (isMonochrome) Color(0xFF4A4A4A) else surfaceColor
@@ -63,8 +88,7 @@ fun Hero3DBadge(
                 effectivePrimary,
                 effectiveSecondary,
                 effectiveSurface,
-                clampedAlpha,
-                showDashedOutline
+                effectiveAlpha
             )
         }
     }
@@ -88,19 +112,61 @@ fun Hero3DBadge(
         }
     }
 
-    AndroidView(
-        factory = { badgeView },
-        modifier = modifier.graphicsLayer { alpha = if (showDashedOutline) 1f else clampedAlpha },
-        update = { view ->
-            view.setColors(
-                effectivePrimary,
-                effectiveSecondary,
-                effectiveSurface,
-                clampedAlpha,
-                showDashedOutline
+    Box(modifier = modifier) {
+        AndroidView(
+            factory = { badgeView },
+            modifier = Modifier.fillMaxSize(),
+            update = { view ->
+                view.setColors(
+                    effectivePrimary,
+                    effectiveSecondary,
+                    effectiveSurface,
+                    effectiveAlpha
+                )
+            }
+        )
+
+        if (showDashedOutline) {
+            val baseSilhouettePath = remember {
+                PathParser.createPathFromPathData(LOGO_SILHOUETTE_PATH_DATA)
+            }
+            val transformMatrix = remember { AndroidMatrix() }
+            val transformedPath = remember { AndroidPath() }
+            val infiniteTransition = rememberInfiniteTransition(label = "hero_dashed_outline")
+            val dashPhase by infiniteTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 21f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "hero_dash_phase"
             )
+            val strokeTint = outlineColor.copy(alpha = 0.72f)
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (baseSilhouettePath != null && size.width > 0f && size.height > 0f) {
+                    val svgScale = minOf(size.width, size.height) * NORM_PER_SVG_SQUARE * 1.055f
+                    transformMatrix.reset()
+                    transformMatrix.postTranslate(-SVG_CENTER_X, -SVG_CENTER_Y)
+                    transformMatrix.postScale(svgScale, svgScale)
+                    transformMatrix.postTranslate(size.width * 0.5f, size.height * 0.5f)
+                    baseSilhouettePath.transform(transformMatrix, transformedPath)
+
+                    drawPath(
+                        path = transformedPath.asComposePath(),
+                        color = strokeTint,
+                        style = Stroke(
+                            width = 2.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 9f), dashPhase)
+                        )
+                    )
+                }
+            }
         }
-    )
+    }
 }
 
 @SuppressLint("ViewConstructor")
@@ -134,10 +200,9 @@ private class Hero3DTextureView(context: Context) :
         primary: Color,
         secondary: Color,
         surface: Color,
-        alpha: Float = 1f,
-        showDashedOutline: Boolean = false
+        alpha: Float = 1f
     ) {
-        renderer.updateColors(primary, secondary, surface, alpha, showDashedOutline)
+        renderer.updateColors(primary, secondary, surface, alpha)
     }
 
     fun startInteractiveSession() {
@@ -507,7 +572,6 @@ private class Nimbus3DRenderer(private val context: Context) {
     private val mvpMatrix = FloatArray(16)
 
     private var program = 0
-    private var outlineProgram = 0
     private var vboId = 0
     private var flecksTexId = 0
     private var vertexCount = 0
@@ -529,13 +593,6 @@ private class Nimbus3DRenderer(private val context: Context) {
     private var uSpec2Loc = -1
     private var uNormalSpecLoc = -1
 
-    // Outline shader attribute & uniform locations
-    private var outlinePositionLoc = -1
-    private var outlineNormalLoc = -1
-    private var outlineMvpMatrixLoc = -1
-    private var outlineTimeLoc = -1
-    private var outlineAlphaLoc = -1
-
     // Volatile theme colors updated from Compose thread
     @Volatile private var primaryR = 0.56f
     @Volatile private var primaryG = 0.72f
@@ -549,7 +606,6 @@ private class Nimbus3DRenderer(private val context: Context) {
     @Volatile private var surfaceG = 0.08f
     @Volatile private var surfaceB = 0.10f
     @Volatile private var badgeAlpha = 1f
-    @Volatile private var showDashedOutline = false
 
     // Physical tilt spring state
     @Volatile private var sensorTargetYaw = 0f
@@ -578,8 +634,7 @@ private class Nimbus3DRenderer(private val context: Context) {
         primary: Color,
         secondary: Color,
         surface: Color,
-        alpha: Float = 1f,
-        showDashedOutline: Boolean = false
+        alpha: Float = 1f
     ) {
         primaryR = primary.red
         primaryG = primary.green
@@ -594,7 +649,6 @@ private class Nimbus3DRenderer(private val context: Context) {
         surfaceB = surface.blue
 
         badgeAlpha = alpha.coerceIn(0f, 1f)
-        this.showDashedOutline = showDashedOutline
     }
 
     fun setSensorTarget(yawDeg: Float, pitchDeg: Float) {
@@ -635,6 +689,8 @@ private class Nimbus3DRenderer(private val context: Context) {
         GLES20.glClearColor(0f, 0f, 0f, 0f)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthFunc(GLES20.GL_LEQUAL)
+        GLES20.glEnable(GLES20.GL_CULL_FACE)
+        GLES20.glCullFace(GLES20.GL_BACK)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
@@ -733,29 +789,8 @@ private class Nimbus3DRenderer(private val context: Context) {
         val stride = 8 * 4 // 3 pos + 3 normal + 2 uv floats
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboId)
 
-        if (showDashedOutline && outlineProgram != 0) {
-            GLES20.glEnable(GLES20.GL_CULL_FACE)
-            GLES20.glCullFace(GLES20.GL_FRONT)
-            GLES20.glDepthMask(true)
-
-            GLES20.glUseProgram(outlineProgram)
-            GLES20.glUniformMatrix4fv(outlineMvpMatrixLoc, 1, false, mvpMatrix, 0)
-            GLES20.glUniform1f(outlineTimeLoc, elapsedSec)
-            GLES20.glUniform1f(outlineAlphaLoc, enterAlpha)
-
-            GLES20.glEnableVertexAttribArray(outlinePositionLoc)
-            GLES20.glVertexAttribPointer(outlinePositionLoc, 3, GLES20.GL_FLOAT, false, stride, 0)
-
-            GLES20.glEnableVertexAttribArray(outlineNormalLoc)
-            GLES20.glVertexAttribPointer(outlineNormalLoc, 3, GLES20.GL_FLOAT, false, stride, 3 * 4)
-
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertexCount)
-
-            GLES20.glDisableVertexAttribArray(outlinePositionLoc)
-            GLES20.glDisableVertexAttribArray(outlineNormalLoc)
-            GLES20.glDisable(GLES20.GL_CULL_FACE)
-        }
-
+        GLES20.glEnable(GLES20.GL_CULL_FACE)
+        GLES20.glCullFace(GLES20.GL_BACK)
         GLES20.glUseProgram(program)
 
         GLES20.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, mvpMatrix, 0)
@@ -808,10 +843,6 @@ private class Nimbus3DRenderer(private val context: Context) {
             GLES20.glDeleteProgram(program)
             program = 0
         }
-        if (outlineProgram != 0) {
-            GLES20.glDeleteProgram(outlineProgram)
-            outlineProgram = 0
-        }
         vertexCount = 0
     }
 
@@ -850,29 +881,6 @@ private class Nimbus3DRenderer(private val context: Context) {
         uSpec2Loc = GLES20.glGetUniformLocation(prog, "u_Spec2")
         uNormalSpecLoc = GLES20.glGetUniformLocation(prog, "u_NormalSpec")
 
-        val outlineVs = compileShader(GLES20.GL_VERTEX_SHADER, OUTLINE_VERTEX_SHADER)
-        val outlineFs = compileShader(GLES20.GL_FRAGMENT_SHADER, OUTLINE_FRAGMENT_SHADER)
-        val outProg = GLES20.glCreateProgram()
-        GLES20.glAttachShader(outProg, outlineVs)
-        GLES20.glAttachShader(outProg, outlineFs)
-        GLES20.glLinkProgram(outProg)
-        GLES20.glDeleteShader(outlineVs)
-        GLES20.glDeleteShader(outlineFs)
-
-        val outlineLinkStatus = IntArray(1)
-        GLES20.glGetProgramiv(outProg, GLES20.GL_LINK_STATUS, outlineLinkStatus, 0)
-        if (outlineLinkStatus[0] == 0) {
-            val log = GLES20.glGetProgramInfoLog(outProg)
-            GLES20.glDeleteProgram(outProg)
-            throw RuntimeException("Hero3DBadge outline shader link failed: $log")
-        }
-
-        outlineProgram = outProg
-        outlinePositionLoc = GLES20.glGetAttribLocation(outProg, "a_Position")
-        outlineNormalLoc = GLES20.glGetAttribLocation(outProg, "a_Normal")
-        outlineMvpMatrixLoc = GLES20.glGetUniformLocation(outProg, "u_MVPMatrix")
-        outlineTimeLoc = GLES20.glGetUniformLocation(outProg, "u_Time")
-        outlineAlphaLoc = GLES20.glGetUniformLocation(outProg, "u_Alpha")
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -1022,48 +1030,13 @@ private class Nimbus3DRenderer(private val context: Context) {
                 vec3 specColor = mix(baseGradient, vec3(1.0), 0.78);
                 vec3 fleckColor = mix(u_GradientColor2, vec3(1.0), 0.85);
 
+                float frontMask = smoothstep(0.05, 0.35, dot(vNormalW, viewDir));
                 vec3 finalRgb = shadedBase
                     + specColor * (specKey + specFill)
-                    + fleckColor * (fleckSpec1 + fleckSpec2)
+                    + fleckColor * (fleckSpec1 + fleckSpec2) * frontMask
                     + rimGlow;
 
-                gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0) * u_Alpha, u_Alpha);
-            }
-        """
-
-        private const val OUTLINE_VERTEX_SHADER = """
-            uniform mat4 u_MVPMatrix;
-            attribute vec3 a_Position;
-            attribute vec3 a_Normal;
-
-            varying vec3 v_LocalPos;
-
-            void main() {
-                vec3 normalDir = length(a_Normal) > 0.0001 ? normalize(a_Normal) : vec3(0.0, 0.0, 1.0);
-                vec3 extruded = a_Position + normalDir * 0.055;
-                v_LocalPos = a_Position;
-                gl_Position = u_MVPMatrix * vec4(extruded, 1.0);
-            }
-        """
-
-        private const val OUTLINE_FRAGMENT_SHADER = """
-            precision highp float;
-
-            uniform float u_Time;
-            uniform float u_Alpha;
-
-            varying vec3 v_LocalPos;
-
-            void main() {
-                float angle = length(v_LocalPos.xy) > 0.0001 ? atan(v_LocalPos.y, v_LocalPos.x) : 0.0;
-                float linearCoord = (v_LocalPos.x * 1.15 - v_LocalPos.y * 0.95) * 14.0;
-                float phase = angle * 16.0 + linearCoord * 0.55 - u_Time * 1.6;
-                float dash = smoothstep(-0.15, 0.15, sin(phase));
-                if (dash < 0.5) {
-                    discard;
-                }
-                float alpha = 0.78 * u_Alpha;
-                gl_FragColor = vec4(vec3(0.72, 0.76, 0.82) * alpha, alpha);
+                gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0), u_Alpha);
             }
         """
     }

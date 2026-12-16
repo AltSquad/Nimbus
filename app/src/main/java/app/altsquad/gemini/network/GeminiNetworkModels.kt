@@ -32,6 +32,8 @@ data class StreamChunk(
     val rid: String? = null,
     val rcid: String? = null,
     val contextToken: String? = null,
+    val controlToken: String? = null,
+    val isAsyncTaskRunning: Boolean = false,
     val generatedImages: List<GeneratedImage> = emptyList(),
     val canvasArtifact: CanvasArtifact? = null,
     val isComplete: Boolean = false
@@ -43,5 +45,7 @@ internal data class ParsedCandidate(
     val thoughts: String?,
     val generatedImages: List<GeneratedImage>,
     val canvasArtifact: CanvasArtifact? = null,
-    val isComplete: Boolean
+    val isComplete: Boolean,
+    val controlToken: String? = null,
+    val isAsyncTaskRunning: Boolean = false
 )

@@ -10,7 +10,6 @@ import app.altsquad.gemini.data.ChatAttachment
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.CookieVault
-import app.altsquad.gemini.data.GemBot
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.MemoryExportBundle
 import app.altsquad.gemini.data.RealUsageLimits
@@ -39,7 +38,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import okhttp3.OkHttpClient
 import java.util.UUID
@@ -73,7 +71,7 @@ data class GeminiUiState(
     val usageStats: UsageStats = UsageStats(),
     val realUsageLimits: RealUsageLimits? = null,
     val isLoadingUsageLimits: Boolean = false,
-    val builtInGems: List<GemBot> = LocalChatStore.defaultBuiltInGems(),
+    val supportsPersonalIntelligence: Boolean = true,
     val snackbarMessage: String? = null,
     val canNavigateBackFromAuth: Boolean = false
 ) {
@@ -103,6 +101,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<GeminiUiState> = _uiState.asStateFlow()
 
     private var streamingJob: Job? = null
+    private var activeControlToken: String? = null
+    private var activeStreamCid: String? = null
+    private var activeStreamRid: String? = null
     private var cookieRotationJob: Job? = null
     private var pendingAssistantNewChat: Boolean = false
     private var isBootstrapped: Boolean = false
@@ -137,6 +138,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         isTaskMode = if (hasPro) state.isTaskMode else false
                     )
                 }
+            }
+        }
+        viewModelScope.launch {
+            webClient.supportsPersonalIntelligence.collect { supported ->
+                _uiState.update { it.copy(supportsPersonalIntelligence = supported) }
             }
         }
         viewModelScope.launch {
@@ -379,7 +385,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setTaskMode(enabled: Boolean) {
         _uiState.update { state ->
-            state.copy(isTaskMode = enabled && state.hasProSubscription)
+            val activeTask = enabled && state.hasProSubscription
+            state.copy(
+                isTaskMode = activeTask,
+                isTemporaryChat = if (activeTask) false else state.isTemporaryChat
+            )
         }
     }
 
@@ -648,43 +658,6 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun buildApiPrompt(
-        prompt: String,
-        stateSnapshot: GeminiUiState,
-        isFirstConversationTurn: Boolean
-    ): String {
-        val basePrompt = if (stateSnapshot.isTaskMode) {
-            "Выполни запрос в режиме задачи: структурируй ответ как чёткий пошаговый план с конкретными действиями и итоговым результатом.\n\nЗадача:\n$prompt"
-        } else {
-            prompt
-        }
-
-        if (!isFirstConversationTurn) return basePrompt
-
-        val settings = stateSnapshot.settings
-        val activeGem = settings.activeGemId?.let { gemId ->
-            stateSnapshot.builtInGems.firstOrNull { it.id == gemId }
-                ?: settings.customGems.firstOrNull { it.id == gemId }
-        }
-        val customInstructions = if (settings.personalizationEnabled) {
-            settings.customInstructions.trim()
-        } else {
-            ""
-        }
-
-        val contextParts = mutableListOf<String>()
-        if (activeGem != null && activeGem.instructions.isNotBlank()) {
-            contextParts.add("Роль (${activeGem.name}): ${activeGem.instructions.trim()}")
-        }
-        if (customInstructions.isNotBlank()) {
-            contextParts.add("Персональные инструкции пользователя: $customInstructions")
-        }
-
-        if (contextParts.isEmpty()) return basePrompt
-
-        return "[Системный контекст]\n${contextParts.joinToString("\n")}\n\n[Запрос пользователя]\n$basePrompt"
-    }
-
     private fun launchGeneration(
         sessionId: String,
         prompt: String,
@@ -692,11 +665,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         appendUserMessage: Boolean
     ) {
         streamingJob?.cancel()
+        activeControlToken = null
+        activeStreamCid = null
+        activeStreamRid = null
 
         val userMessageId = UUID.randomUUID().toString()
         val assistantMessageId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        val isTemp = _uiState.value.isTemporaryChat
+        val isTemp = if (_uiState.value.isTaskMode) false else _uiState.value.isTemporaryChat
 
         val userMessage = ChatMessage(
             id = userMessageId,
@@ -773,39 +749,45 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val stateSnapshot = _uiState.value
-                val currentSession = if (isTemp) {
+                val effectiveTemp = if (stateSnapshot.isTaskMode) false else stateSnapshot.isTemporaryChat
+                val currentSession = if (effectiveTemp) {
                     stateSnapshot.temporarySession
                 } else {
                     stateSnapshot.sessions.firstOrNull { it.id == sessionId }
                 }
                 val selectedModel = stateSnapshot.selectedModel
-                val featureMode = stateSnapshot.selectedToolMode
+                val featureMode = stateSnapshot.selectedToolMode ?: if (stateSnapshot.isTaskMode) 40 else null
                 val thinkingLevelOverride = stateSnapshot.thinkingLevelOverride
+                val personalIntelligenceEnabled = stateSnapshot.settings.personalIntelligenceEnabled
 
-                val isFirstTurn = currentSession == null ||
-                    (currentSession.cid.isNullOrBlank() && currentSession.messages.count { it.isUser } <= 1)
-
-                val apiPrompt = buildApiPrompt(
-                    prompt = prompt,
-                    stateSnapshot = stateSnapshot,
-                    isFirstConversationTurn = isFirstTurn
-                )
+                activeStreamCid = currentSession?.cid
+                activeStreamRid = currentSession?.rid
 
                 recordUsageIncrement(model = selectedModel, featureMode = featureMode)
 
                 webClient.streamGenerate(
-                    prompt = apiPrompt,
+                    prompt = prompt,
                     cid = currentSession?.cid,
                     rid = currentSession?.rid,
                     rcid = currentSession?.rcid,
                     model = selectedModel,
                     uploadedAttachments = uploadedPairs,
-                    isTemporaryChat = isTemp,
+                    isTemporaryChat = effectiveTemp,
                     featureMode = featureMode,
-                    thinkingLevelOverride = thinkingLevelOverride
+                    thinkingLevelOverride = thinkingLevelOverride,
+                    personalIntelligenceEnabled = personalIntelligenceEnabled
                 ).catch { throwable ->
                     throw throwable
                 }.collect { chunk ->
+                    if (!chunk.controlToken.isNullOrBlank()) {
+                        activeControlToken = chunk.controlToken
+                    }
+                    if (!chunk.cid.isNullOrBlank()) {
+                        activeStreamCid = chunk.cid
+                    }
+                    if (!chunk.rid.isNullOrBlank()) {
+                        activeStreamRid = chunk.rid
+                    }
                     updateSession(sessionId) { session ->
                         val nextMessages = session.messages.map { msg ->
                             if (msg.id == assistantMessageId) {
@@ -849,19 +831,42 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     errorText = "Сессия Google истекла. Обновите куки в настройках или войдите снова."
                 )
             } catch (e: GeminiApiException) {
-                val codePart = e.code?.let { " (HTTP $it)" } ?: ""
-                markMessageError(
-                    sessionId = sessionId,
-                    messageId = assistantMessageId,
-                    errorText = (e.message ?: "Ошибка API Gemini") + codePart
-                )
+                val rawMessage = e.message.orEmpty()
+                if (rawMessage.contains("1061") && _uiState.value.isTaskMode) {
+                    _uiState.update { it.copy(isTaskMode = false) }
+                    markMessageError(
+                        sessionId = sessionId,
+                        messageId = assistantMessageId,
+                        errorText = "Режим задач недоступен для этого аккаунта или модели (код 1061). Режим задач отключён."
+                    )
+                } else {
+                    val codePart = e.code?.let { " (HTTP $it)" } ?: ""
+                    markMessageError(
+                        sessionId = sessionId,
+                        messageId = assistantMessageId,
+                        errorText = (e.message ?: "Ошибка API Gemini") + codePart
+                    )
+                }
             } catch (e: Throwable) {
-                markMessageError(
-                    sessionId = sessionId,
-                    messageId = assistantMessageId,
-                    errorText = e.message ?: "Произошла ошибка при получении ответа."
-                )
+                val rawMessage = e.message.orEmpty()
+                if (rawMessage.contains("1061") && _uiState.value.isTaskMode) {
+                    _uiState.update { it.copy(isTaskMode = false) }
+                    markMessageError(
+                        sessionId = sessionId,
+                        messageId = assistantMessageId,
+                        errorText = "Режим задач недоступен для этого аккаунта или модели (код 1061). Режим задач отключён."
+                    )
+                } else {
+                    markMessageError(
+                        sessionId = sessionId,
+                        messageId = assistantMessageId,
+                        errorText = e.message ?: "Произошла ошибка при получении ответа."
+                    )
+                }
             } finally {
+                activeControlToken = null
+                activeStreamCid = null
+                activeStreamRid = null
                 _uiState.update { it.copy(isStreaming = false) }
                 if (!isTemp && _uiState.value.settings.saveHistory) {
                     persistSessions()
@@ -871,9 +876,25 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopGeneration() {
+        val token = activeControlToken
+        val active = _uiState.value.activeSession
+        val cid = activeStreamCid ?: active?.cid
+        val rid = activeStreamRid ?: active?.rid
+        activeControlToken = null
+        activeStreamCid = null
+        activeStreamRid = null
+
         streamingJob?.cancel()
         streamingJob = null
-        val active = _uiState.value.activeSession
+
+        if (!token.isNullOrBlank() && !cid.isNullOrBlank() && !rid.isNullOrBlank()) {
+            viewModelScope.launch {
+                runCatching {
+                    webClient.stopGeneration(cid = cid, rid = rid, controlToken = token)
+                }
+            }
+        }
+
         val isTemp = _uiState.value.isTemporaryChat
         if (active != null) {
             updateSession(active.id) { session ->
@@ -1072,58 +1093,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun selectActiveGem(gemId: String?) {
-        val validGemId = gemId?.takeIf { id ->
-            _uiState.value.builtInGems.any { it.id == id } ||
-                _uiState.value.settings.customGems.any { it.id == id }
-        }
-        updateSettings { it.copy(activeGemId = validGemId) }
-    }
-
-    fun addCustomGem(name: String, description: String, instructions: String) {
-        val cleanName = name.trim()
-        val cleanInstructions = instructions.trim()
-        if (cleanName.isBlank() || cleanInstructions.isBlank()) return
-        val newGem = GemBot(
-            id = "custom_${UUID.randomUUID()}",
-            name = cleanName,
-            description = description.trim(),
-            instructions = cleanInstructions,
-            isBuiltIn = false
-        )
-        updateSettings { it.copy(customGems = it.customGems + newGem) }
-        showSnackbar("Gem-бот «$cleanName» создан")
-    }
-
-    fun updateCustomGem(gem: GemBot) {
-        val cleanName = gem.name.trim()
-        val cleanInstructions = gem.instructions.trim()
-        if (cleanName.isBlank() || cleanInstructions.isBlank()) return
-        val sanitized = gem.copy(
-            name = cleanName,
-            description = gem.description.trim(),
-            instructions = cleanInstructions,
-            isBuiltIn = false
-        )
-        updateSettings { settings ->
-            settings.copy(
-                customGems = settings.customGems.map { existing ->
-                    if (existing.id == sanitized.id) sanitized else existing
-                }
-            )
-        }
-        showSnackbar("Gem-бот «$cleanName» обновлён")
-    }
-
-    fun deleteCustomGem(gemId: String) {
-        updateSettings { settings ->
-            val nextActive = if (settings.activeGemId == gemId) null else settings.activeGemId
-            settings.copy(
-                activeGemId = nextActive,
-                customGems = settings.customGems.filterNot { it.id == gemId }
-            )
-        }
-        showSnackbar("Gem-бот удалён")
+    fun setPersonalIntelligenceEnabled(enabled: Boolean) {
+        updateSettings { it.copy(personalIntelligenceEnabled = enabled) }
     }
 
     fun clearAllChats() {
@@ -1167,10 +1138,6 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     fun exportMemoryAndChatsJson(): String {
         val state = _uiState.value
         val bundle = MemoryExportBundle(
-            customInstructions = state.settings.customInstructions,
-            personalizationEnabled = state.settings.personalizationEnabled,
-            activeGemId = state.settings.activeGemId,
-            customGems = state.settings.customGems,
             usageStats = state.usageStats,
             sessions = state.sessions
         )
@@ -1183,124 +1150,56 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
         return runCatching {
             val root = exportJson.parseToJsonElement(trimmed)
-            when (root) {
-                is JsonObject -> {
-                    val recognizedKeys = setOf(
-                        "customInstructions",
-                        "instructions",
-                        "memory",
-                        "personalizationEnabled",
-                        "activeGemId",
-                        "customGems",
-                        "gems",
-                        "sessions"
-                    )
-                    if (root.keys.none { it in recognizedKeys }) {
-                        return false
-                    }
+            if (root !is JsonObject) return false
 
-                    val currentSettings = _uiState.value.settings
-                    var nextInstructions = currentSettings.customInstructions
-                    var nextPersonalization = currentSettings.personalizationEnabled
-                    var nextActiveGemId = currentSettings.activeGemId
-                    var nextCustomGems = currentSettings.customGems
-
-                    val rawInstructionsElement = root["customInstructions"]
-                        ?: root["instructions"]
-                        ?: root["memory"]
-                    if (rawInstructionsElement != null) {
-                        nextInstructions = when (rawInstructionsElement) {
-                            is JsonPrimitive -> rawInstructionsElement.contentOrNull.orEmpty()
-                            is JsonArray -> rawInstructionsElement.mapNotNull {
-                                (it as? JsonPrimitive)?.contentOrNull?.trim()
-                            }.filter { it.isNotBlank() }.joinToString("\n")
-                            else -> nextInstructions
-                        }
-                    }
-
-                    (root["personalizationEnabled"] as? JsonPrimitive)?.booleanOrNull?.let {
-                        nextPersonalization = it
-                    }
-
-                    if (root.containsKey("activeGemId")) {
-                        nextActiveGemId = (root["activeGemId"] as? JsonPrimitive)?.contentOrNull
-                    }
-
-                    val rawGemsElement = root["customGems"] ?: root["gems"]
-                    if (rawGemsElement is JsonArray) {
-                        val importedGems = exportJson.decodeFromJsonElement<List<GemBot>>(rawGemsElement)
-                            .map { it.copy(isBuiltIn = false) }
-                        val merged = (nextCustomGems + importedGems).associateBy { it.id }.values.toList()
-                        nextCustomGems = merged
-                    }
-
-                    val resolvedActiveGem = nextActiveGemId?.takeIf { id ->
-                        _uiState.value.builtInGems.any { it.id == id } ||
-                            nextCustomGems.any { it.id == id }
-                    }
-
-                    val updatedSettings = currentSettings.copy(
-                        customInstructions = nextInstructions,
-                        personalizationEnabled = nextPersonalization,
-                        activeGemId = resolvedActiveGem,
-                        customGems = nextCustomGems
-                    )
-
-                    val rawSessionsElement = root["sessions"]
-                    val importedSessions = if (rawSessionsElement is JsonArray) {
-                        runCatching {
-                            exportJson.decodeFromJsonElement<List<ChatSession>>(rawSessionsElement)
-                        }.getOrNull()
-                    } else {
-                        null
-                    }
-
-                    _uiState.update { state ->
-                        val mergedSessions = if (importedSessions != null) {
-                            (state.sessions + importedSessions)
-                                .distinctBy { it.id }
-                                .sortedWith(
-                                    compareByDescending<ChatSession> { it.isPinned }
-                                        .thenByDescending { it.updatedAt }
-                                )
-                        } else {
-                            state.sessions
-                        }
-                        state.copy(
-                            settings = updatedSettings,
-                            sessions = mergedSessions,
-                            snackbarMessage = "Память успешно импортирована"
-                        )
-                    }
-
-                    viewModelScope.launch {
-                        localChatStore.saveSettings(updatedSettings)
-                        if (importedSessions != null && updatedSettings.saveHistory) {
-                            localChatStore.saveSessions(_uiState.value.sessions)
-                        }
-                    }
-                    true
-                }
-
-                is JsonArray -> {
-                    val lines = root.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
-                        .filter { it.isNotBlank() }
-                    if (lines.isEmpty()) return false
-                    val mergedText = buildString {
-                        val existing = _uiState.value.settings.customInstructions.trim()
-                        if (existing.isNotBlank()) {
-                            append(existing)
-                            append("\n")
-                        }
-                        append(lines.joinToString("\n"))
-                    }
-                    updateSettings { it.copy(customInstructions = mergedText) }
-                    showSnackbar("Память успешно импортирована")
-                    true
-                }
-
-                else -> false
+            val recognizedKeys = setOf("personalIntelligenceEnabled", "sessions")
+            if (root.keys.none { it in recognizedKeys }) {
+                return false
             }
+
+            val currentSettings = _uiState.value.settings
+            var nextPersonalIntelligence = currentSettings.personalIntelligenceEnabled
+            (root["personalIntelligenceEnabled"] as? JsonPrimitive)?.booleanOrNull?.let {
+                nextPersonalIntelligence = it
+            }
+            val updatedSettings = currentSettings.copy(
+                personalIntelligenceEnabled = nextPersonalIntelligence
+            )
+
+            val rawSessionsElement = root["sessions"]
+            val importedSessions = if (rawSessionsElement is JsonArray) {
+                runCatching {
+                    exportJson.decodeFromJsonElement<List<ChatSession>>(rawSessionsElement)
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            _uiState.update { state ->
+                val mergedSessions = if (importedSessions != null) {
+                    (state.sessions + importedSessions)
+                        .distinctBy { it.id }
+                        .sortedWith(
+                            compareByDescending<ChatSession> { it.isPinned }
+                                .thenByDescending { it.updatedAt }
+                        )
+                } else {
+                    state.sessions
+                }
+                state.copy(
+                    settings = updatedSettings,
+                    sessions = mergedSessions,
+                    snackbarMessage = "Данные успешно импортированы"
+                )
+            }
+
+            viewModelScope.launch {
+                localChatStore.saveSettings(updatedSettings)
+                if (importedSessions != null && updatedSettings.saveHistory) {
+                    localChatStore.saveSessions(_uiState.value.sessions)
+                }
+            }
+            true
         }.getOrDefault(false)
     }
 

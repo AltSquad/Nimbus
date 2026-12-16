@@ -135,9 +135,7 @@ import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.ThinkingCard
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
-import androidx.lifecycle.viewmodel.compose.viewModel
 import app.altsquad.gemini.viewmodel.GeminiUiState
-import app.altsquad.gemini.viewmodel.GeminiViewModel
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
@@ -170,12 +168,10 @@ fun ChatScreen(
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
     onRegenerateLast: () -> Unit,
-    onClearActiveGem: (() -> Unit)? = null,
     onOpenSettings: () -> Unit,
     onOpenDebugLog: () -> Unit,
     onSnackbarShown: () -> Unit
 ) {
-    val sharedViewModel: GeminiViewModel = viewModel()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -448,17 +444,6 @@ fun ChatScreen(
                             onSendMessage(toSend)
                         },
                         onStop = onStopGeneration,
-                        activeGemName = remember(
-                            uiState.settings.activeGemId,
-                            uiState.builtInGems,
-                            uiState.settings.customGems
-                        ) {
-                            val activeId = uiState.settings.activeGemId
-                            if (activeId == null) null
-                            else (uiState.builtInGems + uiState.settings.customGems)
-                                .firstOrNull { it.id == activeId }?.name
-                        },
-                        onClearActiveGem = { onClearActiveGem?.invoke() ?: sharedViewModel.selectActiveGem(null) },
                         voiceLanguage = uiState.settings.voiceLanguage,
                         voiceAutoSend = uiState.settings.voiceAutoSend
                     )
@@ -848,7 +833,7 @@ private fun EmptyChatGreeting(
     modifier: Modifier = Modifier
 ) {
     val badgeAlpha by animateFloatAsState(
-        targetValue = if (isTemporaryChat) 0.45f else 1f,
+        targetValue = if (isTemporaryChat) 0.86f else 1f,
         animationSpec = expressiveEffectsSpring(),
         label = "empty_greeting_badge_alpha"
     )

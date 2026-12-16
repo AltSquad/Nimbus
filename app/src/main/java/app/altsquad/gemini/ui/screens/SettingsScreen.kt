@@ -1,6 +1,7 @@
 package app.altsquad.gemini.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
@@ -40,11 +41,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Assistant
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
@@ -53,16 +52,15 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SwitchAccount
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -106,7 +104,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.altsquad.gemini.BuildConfig
 import app.altsquad.gemini.data.AppSettings
-import app.altsquad.gemini.data.GemBot
 import app.altsquad.gemini.data.NetworkDebugLog
 import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.UsageWindow
@@ -127,7 +124,7 @@ private enum class SettingsPage(val title: String) {
     USAGE_LIMITS("Лимиты на использование"),
     APPEARANCE("Внешний вид"),
     MODELS_REASONING("Модели и рассуждения"),
-    INSTRUCTIONS_GEMS("Инструкции и Gem-боты"),
+    PERSONALIZATION("Персонализация и инструкции"),
     VOICE_ASSISTANT("Голосовой ввод и ассистент"),
     HISTORY_BACKUP("История и резервные копии"),
     NETWORK_DIAGNOSTICS("Сеть и диагностика")
@@ -339,20 +336,11 @@ fun SettingsScreen(
                     }
                 )
 
-                SettingsPage.INSTRUCTIONS_GEMS -> InstructionsAndGemsSubPage(
+                SettingsPage.PERSONALIZATION -> PersonalizationSubPage(
                     settings = uiState.settings,
-                    builtInGems = uiState.builtInGems,
-                    onTogglePersonalization = { enabled ->
-                        viewModel.updateSettings { it.copy(personalizationEnabled = enabled) }
-                    },
-                    onSaveInstructions = { text ->
-                        viewModel.updateSettings { it.copy(customInstructions = text) }
-                    },
-                    onSelectGem = { viewModel.selectActiveGem(it) },
-                    onAddGem = { name, desc, instructions ->
-                        viewModel.addCustomGem(name, desc, instructions)
-                    },
-                    onDeleteGem = { viewModel.deleteCustomGem(it) }
+                    onTogglePersonalIntelligence = { enabled ->
+                        viewModel.setPersonalIntelligenceEnabled(enabled)
+                    }
                 )
 
                 SettingsPage.VOICE_ASSISTANT -> VoiceAssistantSubPage(
@@ -413,10 +401,6 @@ private fun MainSettingsList(
             append(" · AMOLED")
         }
     }
-    val activeGemName = remember(settings.activeGemId, uiState.builtInGems, settings.customGems) {
-        val activeId = settings.activeGemId ?: return@remember null
-        (uiState.builtInGems + settings.customGems).firstOrNull { it.id == activeId }?.name
-    }
     val usageSubtitle = remember(uiState.realUsageLimits) {
         val limits = uiState.realUsageLimits
         when {
@@ -472,9 +456,13 @@ private fun MainSettingsList(
                 icon = Icons.Rounded.AutoAwesome,
                 badgeBg = PastelBadges.InstructionsGemsBg,
                 badgeFg = PastelBadges.InstructionsGemsFg,
-                title = "Инструкции и Gem-боты",
-                subtitle = activeGemName ?: "Персонализация и свои боты",
-                onClick = { onNavigate(SettingsPage.INSTRUCTIONS_GEMS) }
+                title = "Персонализация и инструкции",
+                subtitle = if (settings.personalIntelligenceEnabled) {
+                    "Персонализированный интеллект включён"
+                } else {
+                    "Персонализированный интеллект выключен"
+                },
+                onClick = { onNavigate(SettingsPage.PERSONALIZATION) }
             )
             PastelSettingsRow(
                 position = SegmentedPosition.LAST,
@@ -812,7 +800,7 @@ private fun UsageLimitsSubPage(
                             window = currentWindow,
                             resetText = currentWindow.resetEpochSeconds?.let { epoch ->
                                 "Сбрасывается в ${formatEpochSecondsTime(epoch)}"
-                            }
+                            } ?: "Сброс после начала использования"
                         )
                     }
                     if (weeklyWindow != null) {
@@ -823,7 +811,7 @@ private fun UsageLimitsSubPage(
                             window = weeklyWindow,
                             resetText = weeklyWindow.resetEpochSeconds?.let { epoch ->
                                 "Сбрасывается ${formatEpochSecondsDateTime(epoch)}"
-                            }
+                            } ?: "Сброс после начала использования"
                         )
                     }
                 }
@@ -1109,285 +1097,68 @@ private fun ModelsReasoningSubPage(
 }
 
 @Composable
-private fun InstructionsAndGemsSubPage(
+private fun PersonalizationSubPage(
     settings: AppSettings,
-    builtInGems: List<GemBot>,
-    onTogglePersonalization: (Boolean) -> Unit,
-    onSaveInstructions: (String) -> Unit,
-    onSelectGem: (String?) -> Unit,
-    onAddGem: (String, String, String) -> Unit,
-    onDeleteGem: (String) -> Unit
+    onTogglePersonalIntelligence: (Boolean) -> Unit
 ) {
-    var draftInstructions by remember(settings.customInstructions) {
-        mutableStateOf(settings.customInstructions)
-    }
-    var savedBannerVisible by remember { mutableStateOf(false) }
-    var showCreateDialog by remember { mutableStateOf(false) }
-
-    if (showCreateDialog) {
-        CreateGemDialog(
-            onDismiss = { showCreateDialog = false },
-            onCreate = { name, desc, instructions ->
-                onAddGem(name, desc, instructions)
-                showCreateDialog = false
-            }
-        )
-    }
+    val context = LocalContext.current
 
     SettingsScrollColumn {
-        SettingsGroup(title = "Пользовательские инструкции") {
+        SettingsGroup(title = "Персонализация") {
             SettingsToggleCard(
-                position = SegmentedPosition.FIRST,
-                title = "Персонализировать ответы",
-                subtitle = "Учитывать ваши постоянные инструкции и стиль в новых чатах",
-                checked = settings.personalizationEnabled,
-                onCheckedChange = onTogglePersonalization
+                position = SegmentedPosition.SINGLE,
+                title = "Персонализированный интеллект",
+                subtitle = "Учитывать контекст и сохранённые предпочтения аккаунта Google",
+                checked = settings.personalIntelligenceEnabled,
+                onCheckedChange = onTogglePersonalIntelligence
             )
-            SegmentedCard(position = SegmentedPosition.LAST) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "Расскажите Gemini о себе, предпочитаемом формате ответов или ограничениях.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+
+        SettingsGroup(title = "Инструкции и данные Google") {
+            SettingsActionCard(
+                position = SegmentedPosition.FIRST,
+                icon = Icons.Rounded.AutoAwesome,
+                title = "Информация о вас (Saved Info)",
+                subtitle = "Инструкции хранятся на серверах Google",
+                trailing = {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInNew,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
                     )
-                    OutlinedTextField(
-                        value = draftInstructions,
-                        onValueChange = {
-                            draftInstructions = it
-                            savedBannerVisible = false
-                        },
-                        placeholder = { Text("Например: отвечай кратко, на русском языке, с примерами кода...") },
-                        shape = RoundedCornerShape(18.dp),
-                        minLines = 3,
-                        maxLines = 7,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        AnimatedVisibility(
-                            visible = savedBannerVisible,
-                            enter = fadeIn(expressiveEffectsSpring()),
-                            exit = fadeOut(expressiveEffectsSpring())
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Сохранено",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
-                        Button(
-                            onClick = {
-                                onSaveInstructions(draftInstructions.trim())
-                                savedBannerVisible = true
-                            },
-                            shape = RoundedCornerShape(16.dp)
-                        ) {
-                            Text("Сохранить")
-                        }
+                },
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("https://gemini.google.com/saved-info"))
+                        )
                     }
                 }
-            }
-        }
-
-        SettingsGroup(title = "Активный Gem-бот") {
-            GemSelectionCard(
-                position = SegmentedPosition.SINGLE,
-                title = "Без Gem-бота (обычный Gemini)",
-                subtitle = "Стандартный ассистент без системной роли",
-                selected = settings.activeGemId == null,
-                onClick = { onSelectGem(null) }
             )
-        }
-
-        if (builtInGems.isNotEmpty()) {
-            SettingsGroup(title = "Встроенные Gem-боты") {
-                builtInGems.forEachIndexed { index, gem ->
-                    GemSelectionCard(
-                        position = positionForIndex(index, builtInGems.size),
-                        title = gem.name,
-                        subtitle = gem.description.ifBlank { gem.instructions },
-                        selected = settings.activeGemId == gem.id,
-                        onClick = { onSelectGem(gem.id) }
-                    )
-                }
-            }
-        }
-
-        SettingsGroup(title = "Пользовательские Gem-боты") {
-            if (settings.customGems.isEmpty()) {
-                SegmentedCard(position = SegmentedPosition.FIRST) {
-                    Text(
-                        text = "У вас пока нет собственных Gem-ботов. Создайте бота со своими правилами и ролью.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
-                    )
-                }
-            } else {
-                settings.customGems.forEachIndexed { index, gem ->
-                    val pos = if (index == 0) SegmentedPosition.FIRST else SegmentedPosition.MIDDLE
-                    GemSelectionCard(
-                        position = pos,
-                        title = gem.name,
-                        subtitle = gem.description.ifBlank { gem.instructions },
-                        selected = settings.activeGemId == gem.id,
-                        onClick = { onSelectGem(gem.id) },
-                        onDelete = { onDeleteGem(gem.id) }
-                    )
-                }
-            }
             SettingsActionCard(
                 position = SegmentedPosition.LAST,
-                icon = Icons.Rounded.Add,
-                title = "Создать Gem-бота",
-                subtitle = "Задать название, описание и системные инструкции",
-                onClick = { showCreateDialog = true }
-            )
-        }
-    }
-}
-
-@Composable
-private fun GemSelectionCard(
-    position: SegmentedPosition,
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    onDelete: (() -> Unit)? = null
-) {
-    SegmentedCard(
-        position = position,
-        onClick = onClick
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 13.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Icon(
-                imageVector = if (selected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                contentDescription = null,
-                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp)
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-            if (onDelete != null) {
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier.size(34.dp)
-                ) {
+                icon = Icons.Rounded.History,
+                title = "История действий Gemini",
+                subtitle = "Управление историей и конфиденциальностью",
+                trailing = {
                     Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Удалить Gem-бота",
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(20.dp)
+                        imageVector = Icons.Rounded.OpenInNew,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
                     )
+                },
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("https://myactivity.google.com/product/gemini"))
+                        )
+                    }
                 }
-            }
+            )
         }
     }
-}
-
-@Composable
-private fun CreateGemDialog(
-    onDismiss: () -> Unit,
-    onCreate: (String, String, String) -> Unit
-) {
-    var name by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var instructions by remember { mutableStateOf("") }
-    val canSubmit = name.trim().isNotEmpty() && instructions.trim().isNotEmpty()
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Новый Gem-бот") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Название") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("Краткое описание") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = instructions,
-                    onValueChange = { instructions = it },
-                    label = { Text("Инструкции для бота") },
-                    minLines = 3,
-                    maxLines = 6,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = canSubmit,
-                onClick = {
-                    onCreate(name.trim(), description.trim(), instructions.trim())
-                }
-            ) {
-                Text("Создать")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Отмена")
-            }
-        }
-    )
 }
 
 @Composable
@@ -1522,14 +1293,14 @@ private fun HistoryAndBackupSubPage(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Вставьте ранее скопированный JSON резервной копии памяти и чатов.",
+                        text = "Вставьте ранее скопированный JSON резервной копии настроек и чатов.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = importInput,
                         onValueChange = { importInput = it },
-                        placeholder = { Text("{\"customInstructions\": ...}") },
+                        placeholder = { Text("{\"sessions\": [...]}") },
                         minLines = 5,
                         maxLines = 8,
                         shape = RoundedCornerShape(14.dp),
@@ -1589,7 +1360,7 @@ private fun HistoryAndBackupSubPage(
                 position = SegmentedPosition.FIRST,
                 icon = Icons.Rounded.ContentCopy,
                 title = "Экспорт в JSON",
-                subtitle = "Скопировать инструкции, Gem-ботов и чаты в буфер обмена",
+                subtitle = "Скопировать настройки и локальные чаты в буфер обмена",
                 onClick = {
                     val json = onExportJson()
                     clipboardManager.setText(AnnotatedString(json))
@@ -1601,7 +1372,7 @@ private fun HistoryAndBackupSubPage(
                 position = SegmentedPosition.LAST,
                 icon = Icons.Rounded.Upload,
                 title = "Импорт из JSON",
-                subtitle = "Восстановить инструкции, Gem-ботов и историю из JSON",
+                subtitle = "Восстановить настройки и историю чатов из JSON",
                 onClick = { showImportDialog = true }
             )
         }
@@ -1979,9 +1750,3 @@ private fun SettingsToggleCard(
     }
 }
 
-private fun positionForIndex(index: Int, count: Int): SegmentedPosition = when {
-    count <= 1 -> SegmentedPosition.SINGLE
-    index == 0 -> SegmentedPosition.FIRST
-    index == count - 1 -> SegmentedPosition.LAST
-    else -> SegmentedPosition.MIDDLE
-}
