@@ -3,7 +3,14 @@ package app.altsquad.gemini.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.annotation.SuppressLint
 import android.provider.Settings
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -344,6 +351,9 @@ fun SettingsScreen(
                     },
                     onEnhancedAnimationsChange = { enabled ->
                         viewModel.updateSettings { it.copy(enhancedAnimations = enabled) }
+                    },
+                    onMapsEnabledChange = { enabled ->
+                        viewModel.updateSettings { it.copy(mapsEnabled = enabled) }
                     }
                 )
 
@@ -363,31 +373,19 @@ fun SettingsScreen(
                         viewModel.setPersonalIntelligenceEnabled(enabled)
                     },
                     onOpenSavedInfo = {
-                        viewModel.loadSavedInfo()
                         currentPage = SettingsPage.SAVED_INFO
                     },
                     onOpenGeminiActivity = {
-                        viewModel.loadGeminiActivity()
                         currentPage = SettingsPage.GEMINI_ACTIVITY
                     }
                 )
 
-                SettingsPage.SAVED_INFO -> SavedInfoSubPage(
-                    items = uiState.savedInfoItems,
-                    isLoading = uiState.isLoadingSavedInfo,
-                    error = uiState.savedInfoError,
-                    onRefresh = { viewModel.loadSavedInfo() },
-                    onAdd = { text -> viewModel.addSavedInfo(text) },
-                    onDelete = { id -> viewModel.deleteSavedInfo(id) }
+                SettingsPage.SAVED_INFO -> InAppGoogleWebSubPage(
+                    url = "https://gemini.google.com/saved-info"
                 )
 
-                SettingsPage.GEMINI_ACTIVITY -> GeminiActivitySubPage(
-                    summary = uiState.geminiActivitySummary,
-                    isLoading = uiState.isLoadingGeminiActivity,
-                    error = uiState.geminiActivityError,
-                    onRefresh = { viewModel.loadGeminiActivity() },
-                    onToggleTracking = { enabled -> viewModel.setGeminiActivityEnabled(enabled) },
-                    onReauth = { viewModel.navigateTo(AppScreen.AUTH) }
+                SettingsPage.GEMINI_ACTIVITY -> InAppGoogleWebSubPage(
+                    url = "https://myactivity.google.com/product/gemini"
                 )
 
                 SettingsPage.VOICE_ASSISTANT -> VoiceAssistantSubPage(
@@ -1194,7 +1192,8 @@ private fun AppearanceSubPage(
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
     onAmoledBlackChange: (Boolean) -> Unit,
-    onEnhancedAnimationsChange: (Boolean) -> Unit
+    onEnhancedAnimationsChange: (Boolean) -> Unit,
+    onMapsEnabledChange: (Boolean) -> Unit
 ) {
     val currentTheme = ThemeMode.fromString(settings.themeMode)
     val supportsDynamicColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -1265,6 +1264,16 @@ private fun AppearanceSubPage(
                 subtitle = "Пружинная физика Material 3 Expressive",
                 checked = settings.enhancedAnimations,
                 onCheckedChange = onEnhancedAnimationsChange
+            )
+        }
+
+        SettingsGroup(title = "Инструменты чата") {
+            SettingsToggleCard(
+                position = SegmentedPosition.SINGLE,
+                title = "Карты (CoMaps / MapLibre)",
+                subtitle = "Показывать выбор места на карте в меню вложений",
+                checked = settings.mapsEnabled,
+                onCheckedChange = onMapsEnabledChange
             )
         }
     }
@@ -1363,6 +1372,60 @@ private fun PersonalizationSubPage(
                 onClick = onOpenGeminiActivity
             )
         }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun InAppGoogleWebSubPage(
+    url: String
+) {
+    var progress by remember { mutableStateOf(0) }
+    var isLoading by remember { mutableStateOf(true) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (isLoading) {
+            LinearProgressIndicator(
+                progress = { (progress / 100f).coerceIn(0.08f, 1f) },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        AndroidView(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            return false
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            isLoading = false
+                            progress = 100
+                        }
+                    }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            progress = newProgress
+                            isLoading = newProgress < 100
+                        }
+                    }
+                    loadUrl(url)
+                }
+            }
+        )
     }
 }
 

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -106,6 +107,9 @@ object AssistantOverlayHolder {
     var pendingScreenshot: Bitmap? = null
 
     @Volatile
+    var pendingScreenshotPath: String? = null
+
+    @Volatile
     var pendingPrompt: String? = null
 
     @Volatile
@@ -178,6 +182,7 @@ internal fun launchMainFromAssistant(
 ) {
     if (!attachScreenshot) {
         AssistantOverlayHolder.pendingScreenshot = null
+        AssistantOverlayHolder.pendingScreenshotPath = null
     }
     AssistantOverlayHolder.pendingPrompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
     AssistantOverlayHolder.pendingToolMode = toolMode
@@ -504,8 +509,18 @@ fun AssistantOverlayContent(
                 Surface(
                     onClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        val prompt = inputText.trim().ifBlank { "Что на этом экране?" }
-                        onLaunchMain(prompt, selectedToolMode, null, true)
+                        val hasShot = AssistantOverlayHolder.pendingScreenshotPath != null ||
+                            AssistantOverlayHolder.pendingScreenshot != null
+                        if (!hasShot) {
+                            Toast.makeText(
+                                context,
+                                "Снимок экрана недоступен — включите «Снимки экрана» в настройках цифрового помощника Android",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            val prompt = inputText.trim().takeIf { it.isNotEmpty() }
+                            onLaunchMain(prompt, selectedToolMode, null, true)
+                        }
                     },
                     shape = chipShape,
                     color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.94f),

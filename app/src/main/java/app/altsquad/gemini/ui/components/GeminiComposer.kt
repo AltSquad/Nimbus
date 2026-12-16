@@ -192,7 +192,9 @@ fun GeminiComposer(
     onTakePhoto: () -> Unit = {},
     onAttachCode: () -> Unit = {},
     onOpenNotebooks: () -> Unit = {},
+    mapsEnabled: Boolean = false,
     onOpenMaps: () -> Unit = {},
+    mapsEnabled: Boolean = false,
     personalIntelligenceEnabled: Boolean = true,
     onTogglePersonalIntelligence: (Boolean) -> Unit = {},
     hasProSubscription: Boolean = false,
@@ -402,6 +404,7 @@ fun GeminiComposer(
                     showAttachSheet = false
                     onOpenNotebooks()
                 },
+                mapsEnabled = mapsEnabled,
                 onOpenMaps = {
                     showAttachSheet = false
                     onOpenMaps()
@@ -944,13 +947,15 @@ fun NimbusAttachSheetContent(
                     modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
-            item {
-                AttachSquircleTile(
-                    icon = Icons.Outlined.Map,
-                    label = "Карта",
-                    onClick = onOpenMaps,
-                    modifier = Modifier.width(108.dp).height(104.dp)
-                )
+            if (mapsEnabled) {
+                item {
+                    AttachSquircleTile(
+                        icon = Icons.Outlined.Map,
+                        label = "Карта",
+                        onClick = onOpenMaps,
+                        modifier = Modifier.width(108.dp).height(104.dp)
+                    )
+                }
             }
             item {
                 AttachSquircleTile(

@@ -246,5 +246,6 @@ data class AppSettings(
     val notebookAutoSync: Boolean = false,
     val deviceControlEnabled: Boolean = false,
     val contactsAccessEnabled: Boolean = false,
+    val mapsEnabled: Boolean = false,
     val avatarLimitRingMode: AvatarLimitRingMode = AvatarLimitRingMode.CURRENT
 )

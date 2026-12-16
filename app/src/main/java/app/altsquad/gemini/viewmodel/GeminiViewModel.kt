@@ -1717,7 +1717,13 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun readUriBytes(uri: Uri): ByteArray? = withContext(Dispatchers.IO) {
         runCatching {
-            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            if (uri.scheme == "file") {
+                val path = uri.path ?: return@runCatching null
+                val f = File(path)
+                if (f.exists()) f.readBytes() else null
+            } else {
+                appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }
         }.getOrNull()
     }
 
@@ -1743,9 +1749,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             pendingAssistantNewChat = true
             return
         }
+        val overlayShotPath = AssistantOverlayHolder.pendingScreenshotPath
         val overlayShot = AssistantOverlayHolder.pendingScreenshot
         val overlayPrompt = AssistantOverlayHolder.pendingPrompt
         val overlayTool = AssistantOverlayHolder.pendingToolMode
+        AssistantOverlayHolder.pendingScreenshotPath = null
         AssistantOverlayHolder.pendingScreenshot = null
         AssistantOverlayHolder.clearPendingLaunch()
 
@@ -1756,22 +1764,42 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 selectedToolMode = overlayTool ?: it.selectedToolMode
             )
         }
-        if (overlayShot != null) {
+        if (overlayShotPath != null || overlayShot != null) {
             viewModelScope.launch(Dispatchers.IO) {
-                runCatching {
+                val savedFile = runCatching {
                     val outDir = File(getApplication<Application>().cacheDir, "assistant_shots").apply { mkdirs() }
-                    val file = File(outDir, "screen_${System.currentTimeMillis()}.jpg")
-                    FileOutputStream(file).use { out ->
-                        overlayShot.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    val targetFile = File(outDir, "screen_${System.currentTimeMillis()}.jpg")
+                    val srcFile = overlayShotPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                    if (srcFile != null) {
+                        srcFile.copyTo(targetFile, overwrite = true)
+                        targetFile
+                    } else if (overlayShot != null) {
+                        val safeBitmap = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                            overlayShot.config == Bitmap.Config.HARDWARE
+                        ) {
+                            overlayShot.copy(Bitmap.Config.ARGB_8888, false)
+                        } else {
+                            overlayShot
+                        }
+                        FileOutputStream(targetFile).use { out ->
+                            safeBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                        }
+                        targetFile
+                    } else {
+                        null
                     }
+                }.getOrNull()
+                if (savedFile != null && savedFile.exists() && savedFile.length() > 0L) {
                     val att = ChatAttachment(
                         id = UUID.randomUUID().toString(),
-                        localUri = Uri.fromFile(file).toString(),
-                        fileName = file.name,
+                        localUri = Uri.fromFile(savedFile).toString(),
+                        fileName = savedFile.name,
                         mimeType = "image/jpeg"
                     )
                     _uiState.update { s -> s.copy(pendingAttachments = s.pendingAttachments + att) }
-                    if (!overlayPrompt.isNullOrBlank()) {
+                }
+                if (!overlayPrompt.isNullOrBlank()) {
+                    withContext(Dispatchers.Main) {
                         sendMessage(overlayPrompt)
                     }
                 }

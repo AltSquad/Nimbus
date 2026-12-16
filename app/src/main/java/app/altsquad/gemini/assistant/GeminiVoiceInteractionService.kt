@@ -5,7 +5,10 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
+import java.io.File
+import java.io.FileOutputStream
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
@@ -153,7 +156,24 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         super.onHandleScreenshot(screenshot)
         if (screenshot != null) {
-            AssistantOverlayHolder.pendingScreenshot = screenshot
+            val safeBitmap = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    screenshot.config == Bitmap.Config.HARDWARE
+                ) {
+                    screenshot.copy(Bitmap.Config.ARGB_8888, false)
+                } else {
+                    screenshot
+                }
+            }.getOrNull() ?: return
+            AssistantOverlayHolder.pendingScreenshot = safeBitmap
+            runCatching {
+                val outDir = File(context.applicationContext.cacheDir, "assistant_shots").apply { mkdirs() }
+                val outFile = File(outDir, "latest_screen.jpg")
+                FileOutputStream(outFile).use { out ->
+                    safeBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                }
+                AssistantOverlayHolder.pendingScreenshotPath = outFile.absolutePath
+            }
         }
     }
 

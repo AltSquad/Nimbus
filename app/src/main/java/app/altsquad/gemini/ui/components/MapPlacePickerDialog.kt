@@ -81,6 +81,7 @@ import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.maps.MapLibreMapOptions
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.module.http.HttpRequestUtil
@@ -105,7 +106,7 @@ private data class MapSearchSuggestion(
 private const val DEFAULT_LAT = 55.7558
 private const val DEFAULT_LON = 37.6173
 private const val DEFAULT_ZOOM = 11.0
-private const val MAP_USER_AGENT = "NimbusAndroid/1.5.2"
+private const val MAP_USER_AGENT = "NimbusAndroid/1.5.4"
 private const val MAP_CACHE_SIZE_BYTES = 64L * 1024L * 1024L
 
 private val mapLibreInitLock = Any()
@@ -130,8 +131,10 @@ private fun ensureMapLibreInitialized(context: Context): OkHttpClient {
                     chain.proceed(request)
                 }
                 .build()
-            HttpRequestUtil.setOkHttpClient(client)
-            MapLibre.getInstance(appContext)
+            runCatching {
+                MapLibre.getInstance(appContext)
+                HttpRequestUtil.setOkHttpClient(client)
+            }
             sharedMapHttpClient = client
             client
         }
@@ -168,24 +171,31 @@ fun MapPlacePickerDialog(
         "https://tiles.openfreemap.org/styles/liberty"
     }
 
+    var mapInitError by remember { mutableStateOf<String?>(null) }
     val mapView = remember {
-        MapView(context).apply {
-            onCreate(null)
-        }
+        runCatching {
+            val options = MapLibreMapOptions.createFromAttributes(context).textureMode(true)
+            MapView(context, options).apply {
+                onCreate(null)
+            }
+        }.onFailure { err ->
+            mapInitError = err.message ?: err.javaClass.simpleName
+        }.getOrNull()
     }
 
     DisposableEffect(lifecycleOwner, mapView) {
+        val mv = mapView ?: return@DisposableEffect onDispose {}
         var isDestroyed = false
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
-                Lifecycle.Event.ON_STOP -> mapView.onStop()
+                Lifecycle.Event.ON_START -> runCatching { mv.onStart() }
+                Lifecycle.Event.ON_RESUME -> runCatching { mv.onResume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { mv.onPause() }
+                Lifecycle.Event.ON_STOP -> runCatching { mv.onStop() }
                 Lifecycle.Event.ON_DESTROY -> {
                     if (!isDestroyed) {
                         isDestroyed = true
-                        mapView.onDestroy()
+                        runCatching { mv.onDestroy() }
                     }
                 }
                 else -> Unit
@@ -196,9 +206,9 @@ fun MapPlacePickerDialog(
             lifecycleOwner.lifecycle.removeObserver(observer)
             if (!isDestroyed) {
                 isDestroyed = true
-                mapView.onPause()
-                mapView.onStop()
-                mapView.onDestroy()
+                runCatching { mv.onPause() }
+                runCatching { mv.onStop() }
+                runCatching { mv.onDestroy() }
             }
         }
     }
@@ -270,10 +280,24 @@ fun MapPlacePickerDialog(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.surface)
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = {
-                    mapView.apply {
+            if (mapView == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Не удалось запустить карту MapLibre на этом устройстве: ${mapInitError ?: "неизвестная ошибка"}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            } else {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = {
+                        mapView.apply {
                         addOnDidFailLoadingMapListener {
                             if (!triedFallbackStyle) {
                                 triedFallbackStyle = true
@@ -316,7 +340,8 @@ fun MapPlacePickerDialog(
                         }
                     }
                 }
-            )
+                )
+            }
 
             // Center crosshair pin overlay
             Column(

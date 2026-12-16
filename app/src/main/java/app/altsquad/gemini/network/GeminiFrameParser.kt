@@ -47,7 +47,7 @@ internal object GeminiFrameParser {
     private val CARD_CONTENT_REGEX = Regex("^https?://googleusercontent\\.com/card_content/\\d+")
     private val PLACEHOLDER_URL_REGEX = Regex("https?://googleusercontent\\.com/(?:\\w+/)+\\d+\\n*")
     private val IMMERSIVE_CHIP_REGEX = Regex(
-        "https?://googleusercontent\\.com/action_card_content|immersive_entry_chip/\\d+\\n*",
+        "https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/\\d*\\n*",
         RegexOption.IGNORE_CASE
     )
     private val IMAGE_TAG_REGEX = Regex(

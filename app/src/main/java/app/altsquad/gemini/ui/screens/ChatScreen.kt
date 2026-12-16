@@ -675,7 +675,7 @@ fun ChatScreen(
         )
     }
 
-    if (showMapPickerDialog) {
+    if (showMapPickerDialog && uiState.settings.mapsEnabled) {
         MapPlacePickerDialog(
             onDismiss = { showMapPickerDialog = false },
             onConfirmPlace = { place ->
@@ -1017,6 +1017,7 @@ fun ChatScreen(
                             showNotebooksSheet = true
                             onRefreshNotebooks()
                         },
+                        mapsEnabled = uiState.settings.mapsEnabled,
                         onOpenMaps = {
                             showMapPickerDialog = true
                         },
