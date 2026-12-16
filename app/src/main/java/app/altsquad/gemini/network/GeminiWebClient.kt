@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -206,6 +207,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val _hasProSubscription = MutableStateFlow(false)
     val hasProSubscription: StateFlow<Boolean> = _hasProSubscription.asStateFlow()
 
+    private val _supportsPersonalIntelligence = MutableStateFlow(false)
+    val supportsPersonalIntelligence: StateFlow<Boolean> = _supportsPersonalIntelligence.asStateFlow()
+
     @Volatile
     private var snlm0e: String? = null
 
@@ -220,6 +224,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     @Volatile
     private var pushId: String = DEFAULT_PUSH_ID
+
+    @Volatile
+    private var thykhd: String = ""
+
+    @Volatile
+    private var taskModeOnboarded: Boolean = false
 
     @Volatile
     private var clientUuid: String = generateClientUuid()
@@ -309,6 +319,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     ?: DEFAULT_HL
                 val extractedPushId = extractRegexGroup(REGEX_QKIAYE, body)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_PUSH_ID
+                val extractedThykhd = extractRegexGroup(REGEX_THYKHD, body).orEmpty()
                 val extractedEmail = extractRegexGroup(REGEX_OPEP7C, body)?.takeIf { it.isNotBlank() }
 
                 snlm0e = extractedAt
@@ -316,6 +327,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 fSid = extractedFSid
                 hl = extractedHl
                 pushId = extractedPushId
+                thykhd = extractedThykhd
+                taskModeOnboarded = false
                 _accountEmail.value = extractedEmail
                 _isSessionReady.value = true
 
@@ -449,6 +462,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val root = payload as? JsonArray
             val rows = root?.arrAt(15)
             val rootProFlag = (root?.flagAt(2) == true) || (root?.arrAt(1)?.flagAt(0) == true)
+            val personalIntelSlot = root?.getOrNull(21)
+            _supportsPersonalIntelligence.value = personalIntelSlot != null && personalIntelSlot !is JsonNull
 
             if (rows != null && rows.isNotEmpty()) {
                 val parsed = mutableListOf<DiscoveredModel>()
@@ -521,52 +536,73 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 hlOverride = "ru"
             )
 
-            val tuples = mutableListOf<ExtractedUsageTuple>()
-            val detectedPlans = mutableListOf<String>()
-            collectUsageData(payload, tuples, detectedPlans)
+            val root = payload as? JsonArray
+            val tierCode = (root?.getOrNull(0) as? JsonPrimitive)
+                ?.takeIf { !it.isString }
+                ?.intOrNull
 
-            val planFromPayload = resolvePlanLabel(detectedPlans)
-            if (planFromPayload == "PRO" ||
-                planFromPayload == "ULTRA" ||
-                planFromPayload == "AI Plus" ||
-                planFromPayload == "Advanced"
-            ) {
+            val planFromTier = when (tierCode) {
+                1 -> "Free"
+                2 -> "PRO"
+                3, 6 -> "ULTRA"
+                4 -> "AI Plus"
+                else -> null
+            }
+            if (tierCode in setOf(2, 3, 4, 6)) {
                 _hasProSubscription.value = true
             }
-            val resolvedPlan = planFromPayload ?: if (_hasProSubscription.value) "PRO" else "Free"
+            val resolvedPlan = planFromTier ?: if (_hasProSubscription.value) "PRO" else "Free"
 
-            val deduplicated = deduplicateUsageTuples(tuples)
-            val nowSec = System.currentTimeMillis() / 1000L
-
-            val withTimestamps = deduplicated.filter { it.resetEpochSec != null }
-            val withoutTimestamps = deduplicated.filter { it.resetEpochSec == null }
-
+            val rows = root?.arrAt(1)
             var currentWindow: UsageWindow? = null
             var weeklyWindow: UsageWindow? = null
 
-            if (withTimestamps.isNotEmpty()) {
-                val sortedByReset = withTimestamps.sortedBy { it.resetEpochSec!! }
-                val shortCandidates = sortedByReset.filter { (it.resetEpochSec!! - nowSec) <= SECONDS_IN_DAY }
-                val longCandidates = sortedByReset.filter { (it.resetEpochSec!! - nowSec) > SECONDS_IN_DAY }
+            if (rows != null) {
+                for (rowEl in rows) {
+                    val row = rowEl as? JsonArray ?: continue
+                    if (row.size < 3) continue
 
-                currentWindow = shortCandidates.firstOrNull()?.toUsageWindow()
-                weeklyWindow = longCandidates.lastOrNull()?.toUsageWindow()
+                    val periodEnum = (row[2] as? JsonPrimitive)
+                        ?.takeIf { !it.isString }
+                        ?.intOrNull ?: continue
+                    if (periodEnum != 1 && periodEnum != 2) continue
 
-                if (currentWindow == null && weeklyWindow != null && sortedByReset.size >= 2) {
-                    currentWindow = sortedByReset.first().toUsageWindow()
-                    weeklyWindow = sortedByReset.last().toUsageWindow()
-                } else if (weeklyWindow == null && currentWindow != null && sortedByReset.size >= 2) {
-                    currentWindow = sortedByReset.first().toUsageWindow()
-                    weeklyWindow = sortedByReset.last().toUsageWindow()
+                    val percentUsed = when (val ratioEl = row[1]) {
+                        is JsonNull -> 0
+                        is JsonPrimitive -> {
+                            if (ratioEl.isString) continue
+                            val raw = ratioEl.doubleOrNull ?: continue
+                            if (!raw.isFinite() || raw < 0.0) continue
+                            if (raw <= 1.0) {
+                                (raw * 100.0).roundToInt().coerceIn(0, 100)
+                            } else {
+                                raw.roundToInt().coerceIn(0, 100)
+                            }
+                        }
+                        else -> continue
+                    }
+
+                    val resetEpochSec = extractResetEpochSeconds(row.getOrNull(3))
+                    val window = UsageWindow(
+                        percentUsed = percentUsed,
+                        resetEpochSeconds = resetEpochSec
+                    )
+
+                    when (periodEnum) {
+                        1 -> if (currentWindow == null) currentWindow = window
+                        2 -> if (weeklyWindow == null) weeklyWindow = window
+                    }
                 }
             }
 
-            if (currentWindow == null && withoutTimestamps.isNotEmpty()) {
-                currentWindow = withoutTimestamps.first().toUsageWindow()
-            }
-            if (weeklyWindow == null && withoutTimestamps.size >= 2) {
-                weeklyWindow = withoutTimestamps[1].toUsageWindow()
-            }
+            NetworkDebugLog.log(
+                tag = "UsageLimits:jSf9Qc",
+                method = "PARSE",
+                url = BATCH_EXECUTE_URL,
+                statusCode = 200,
+                requestSummary = "tierCode=$tierCode -> $resolvedPlan, rows=${rows?.size ?: 0}",
+                responseSnippet = "current=${currentWindow?.percentUsed}%@${currentWindow?.resetEpochSeconds}, weekly=${weeklyWindow?.percentUsed}%@${weeklyWindow?.resetEpochSeconds} | raw=${payload.toString().take(360)}"
+            )
 
             RealUsageLimits(
                 planLabel = resolvedPlan,
@@ -577,141 +613,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         }
     }
 
-    private data class ExtractedUsageTuple(
-        val percentUsed: Int,
-        val resetEpochSec: Long?,
-        val periodHint: Int?
-    ) {
-        fun toUsageWindow(): UsageWindow = UsageWindow(
-            percentUsed = percentUsed.coerceIn(0, 100),
-            resetEpochSeconds = resetEpochSec
-        )
-    }
-
-    private fun collectUsageData(
-        element: JsonElement,
-        tuples: MutableList<ExtractedUsageTuple>,
-        detectedPlans: MutableList<String>
-    ) {
-        when (element) {
-            is JsonPrimitive -> {
-                if (element.isString) {
-                    extractPlanToken(element.contentOrNull)?.let { detectedPlans.add(it) }
-                }
-            }
-
-            is JsonObject -> {
-                val pctPrimitive = (element["percentageUsed"]
-                    ?: element["percentUsed"]
-                    ?: element["fractionUsed"]) as? JsonPrimitive
-                val rawPct = pctPrimitive?.doubleOrNull
-                val isFractionKey = element.containsKey("fractionUsed") &&
-                    !element.containsKey("percentageUsed") &&
-                    !element.containsKey("percentUsed")
-
-                val resetEl = element["windowRefreshesAt"]
-                    ?: element["resetAt"]
-                    ?: element["resetEpochSeconds"]
-                    ?: element["resetsAt"]
-                val resetEpochSec = resetEl?.let { extractResetEpochSeconds(it) }
-
-                if (rawPct != null) {
-                    val percentUsed = normalizeUsagePercent(rawPct, preferFraction = isFractionKey)
-                    if (percentUsed != null) {
-                        val periodHint = (element["period"] as? JsonPrimitive)?.intOrNull
-                            ?: (element["windowType"] as? JsonPrimitive)?.intOrNull
-                        tuples.add(
-                            ExtractedUsageTuple(
-                                percentUsed = percentUsed,
-                                resetEpochSec = resetEpochSec,
-                                periodHint = periodHint
-                            )
-                        )
-                    }
-                }
-
-                for ((_, value) in element) {
-                    collectUsageData(value, tuples, detectedPlans)
-                }
-            }
-
-            is JsonArray -> {
-                val directTuple = tryExtractArrayUsageTuple(element)
-                if (directTuple != null) {
-                    tuples.add(directTuple)
-                }
-                for (child in element) {
-                    collectUsageData(child, tuples, detectedPlans)
-                }
-            }
-        }
-    }
-
-    private fun tryExtractArrayUsageTuple(array: JsonArray): ExtractedUsageTuple? {
-        if (array.size < 2) return null
-
-        var timestampIdx = -1
-        var resetEpochSec: Long? = null
-        for (i in array.indices) {
-            val child = array[i]
-            if (child is JsonArray) {
-                val ts = extractResetEpochSeconds(child)
-                if (ts != null) {
-                    timestampIdx = i
-                    resetEpochSec = ts
-                    break
-                }
-            }
-        }
-        if (timestampIdx < 0 || resetEpochSec == null) return null
-
-        // Canonical shape: [limit, fractionUsed, periodEnum, [[resetEpochSec, nanos]]]
-        if (timestampIdx >= 3) {
-            val fractionPrim = array[1] as? JsonPrimitive
-            val rawFraction = fractionPrim?.takeIf { !it.isString }?.doubleOrNull
-            val percent = rawFraction?.let { normalizeUsagePercent(it, preferFraction = true) }
-            if (percent != null) {
-                val periodHint = (array[2] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
-                return ExtractedUsageTuple(
-                    percentUsed = percent,
-                    resetEpochSec = resetEpochSec,
-                    periodHint = periodHint
-                )
-            }
-        }
-
-        // General fallback: find numeric fraction in 0.0..1.0 or >1.0..100.0 in the same array
-        val numericCandidates = mutableListOf<Pair<Int, Double>>()
-        for (i in array.indices) {
-            if (i == timestampIdx) continue
-            val prim = array[i] as? JsonPrimitive ?: continue
-            if (prim.isString) continue
-            val d = prim.doubleOrNull ?: continue
-            if (d.isFinite() && d in 0.0..100.0) {
-                numericCandidates.add(i to d)
-            }
-        }
-        if (numericCandidates.isEmpty()) return null
-
-        val chosen = numericCandidates.firstOrNull { (_, v) -> v > 0.0 && v < 1.0 }
-            ?: numericCandidates.firstOrNull { (idx, v) -> idx == 1 && v in 0.0..1.0 }
-            ?: numericCandidates.firstOrNull { (_, v) -> v in 0.0..1.0 }
-            ?: numericCandidates.firstOrNull { (_, v) -> v > 1.0 && v <= 100.0 }
-            ?: return null
-
-        val percent = normalizeUsagePercent(chosen.second, preferFraction = true) ?: return null
-        val periodHint = numericCandidates
-            .firstOrNull { (idx, v) -> idx != chosen.first && idx < timestampIdx && v == v.roundToInt().toDouble() }
-            ?.second?.roundToInt()
-
-        return ExtractedUsageTuple(
-            percentUsed = percent,
-            resetEpochSec = resetEpochSec,
-            periodHint = periodHint
-        )
-    }
-
-    private fun extractResetEpochSeconds(element: JsonElement): Long? {
+    private fun extractResetEpochSeconds(element: JsonElement?): Long? {
+        if (element == null || element is JsonNull) return null
         return when (element) {
             is JsonPrimitive -> {
                 val rawLong = element.longOrNull
@@ -741,7 +644,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         }
                     }
                 }
-                if (element.size == 1 && first is JsonArray) {
+                if (first is JsonArray) {
                     return extractResetEpochSeconds(first)
                 }
                 null
@@ -758,56 +661,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private fun normalizeEpochSeconds(raw: Long): Long? {
         val normalized = if (raw in 1_700_000_000_000L..2_500_000_000_000L) raw / 1000L else raw
         return normalized.takeIf { it in MIN_VALID_USAGE_EPOCH_SEC..MAX_VALID_USAGE_EPOCH_SEC }
-    }
-
-    private fun normalizeUsagePercent(value: Double, preferFraction: Boolean): Int? {
-        if (!value.isFinite() || value < 0.0 || value > 100.0) return null
-        return when {
-            preferFraction && value in 0.0..1.0 -> (value * 100.0).roundToInt().coerceIn(0, 100)
-            !preferFraction && value > 0.0 && value < 1.0 -> (value * 100.0).roundToInt().coerceIn(0, 100)
-            else -> value.roundToInt().coerceIn(0, 100)
-        }
-    }
-
-    private fun extractPlanToken(raw: String?): String? {
-        val text = raw?.trim() ?: return null
-        if (text.isEmpty() || text.length > 48) return null
-        if (text.startsWith("http://", ignoreCase = true) || text.startsWith("https://", ignoreCase = true)) {
-            return null
-        }
-        return when {
-            PLAN_ULTRA_REGEX.containsMatchIn(text) -> "ULTRA"
-            PLAN_PRO_REGEX.containsMatchIn(text) -> "PRO"
-            PLAN_ADVANCED_REGEX.containsMatchIn(text) -> "Advanced"
-            PLAN_AI_PLUS_REGEX.containsMatchIn(text) -> "AI Plus"
-            PLAN_PLUS_REGEX.containsMatchIn(text) -> "AI Plus"
-            else -> null
-        }
-    }
-
-    private fun resolvePlanLabel(candidates: List<String>): String? {
-        if (candidates.isEmpty()) return null
-        val priority = listOf("ULTRA", "PRO", "Advanced", "AI Plus")
-        return priority.firstOrNull { it in candidates } ?: candidates.firstOrNull()
-    }
-
-    private fun deduplicateUsageTuples(tuples: List<ExtractedUsageTuple>): List<ExtractedUsageTuple> {
-        val byReset = LinkedHashMap<Long, ExtractedUsageTuple>()
-        val withoutReset = mutableListOf<ExtractedUsageTuple>()
-        for (tuple in tuples) {
-            val ts = tuple.resetEpochSec
-            if (ts != null) {
-                val existing = byReset[ts]
-                if (existing == null || (existing.percentUsed == 0 && tuple.percentUsed > 0)) {
-                    byReset[ts] = tuple
-                }
-            } else {
-                if (withoutReset.none { it.percentUsed == tuple.percentUsed && it.periodHint == tuple.periodHint }) {
-                    withoutReset.add(tuple)
-                }
-            }
-        }
-        return byReset.values.toList() + withoutReset
     }
 
     suspend fun listChats(limit: Int = 25): Result<List<RemoteChatSummary>> = withContext(Dispatchers.IO) {
@@ -923,6 +776,32 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         }
     }
 
+    suspend fun stopGeneration(
+        cid: String,
+        rid: String,
+        controlToken: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payloadJson = json.encodeToString(
+                buildJsonArray {
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(cid))
+                            add(JsonPrimitive(rid))
+                        }
+                    )
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(controlToken))
+                        }
+                    )
+                }
+            )
+            executeBatchRpc(RPC_STOP_GENERATION, payloadJson)
+            Unit
+        }
+    }
+
     suspend fun uploadFile(
         bytes: ByteArray,
         fileName: String,
@@ -999,9 +878,16 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         uploadedAttachments: List<Pair<String, String>> = emptyList(),
         isTemporaryChat: Boolean = false,
         featureMode: Int? = null,
-        thinkingLevelOverride: Int? = null
+        thinkingLevelOverride: Int? = null,
+        personalIntelligenceEnabled: Boolean? = null
     ): Flow<StreamChunk> = flow {
         ensureSessionReady()
+
+        val isTaskMode = featureMode == 40
+        if (isTaskMode) {
+            ensureTaskModeOnboarding()
+        }
+        val effectiveTempChat = if (isTaskMode) false else isTemporaryChat
 
         val activeAt = snlm0e
             ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
@@ -1021,9 +907,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             reqUuidUpper = reqUuidUpper,
             model = activeModel,
             uploadedAttachments = uploadedAttachments,
-            isTemporaryChat = isTemporaryChat,
+            isTemporaryChat = effectiveTempChat,
             featureMode = featureMode,
-            effectiveThinkingLevel = effectiveThinkingLevel
+            effectiveThinkingLevel = effectiveThinkingLevel,
+            personalIntelligenceEnabled = personalIntelligenceEnabled
         )
 
         val fReq = json.encodeToString(
@@ -1041,7 +928,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
         val modelHeader = buildModelExtHeader(
             model = activeModel,
-            isTemporaryChat = isTemporaryChat,
+            isTemporaryChat = effectiveTempChat,
             effectiveThinkingLevel = effectiveThinkingLevel
         )
         val request = Request.Builder()
@@ -1066,6 +953,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         var lastEmittedChunk: StreamChunk? = null
         var emittedComplete = false
         var emittedAnyContent = false
+        var lastAsyncRunning = false
+        var lastCid: String? = cid
+        var lastRid: String? = rid
+        var lastRcid: String? = rcid
+        var lastControlToken: String? = null
+        var lastText = ""
         var frameCount = 0
         var wrbCount = 0
         var chunkCount = 0
@@ -1141,6 +1034,24 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                         if (!tokenCid.isNullOrBlank() && !tokenVal.isNullOrBlank()) {
                                             contextTokens[tokenCid] = tokenVal
                                         }
+                                        if (chunk.isAsyncTaskRunning) {
+                                            lastAsyncRunning = true
+                                        }
+                                        if (!chunk.cid.isNullOrBlank()) {
+                                            lastCid = chunk.cid
+                                        }
+                                        if (!chunk.rid.isNullOrBlank()) {
+                                            lastRid = chunk.rid
+                                        }
+                                        if (!chunk.rcid.isNullOrBlank()) {
+                                            lastRcid = chunk.rcid
+                                        }
+                                        if (!chunk.controlToken.isNullOrBlank()) {
+                                            lastControlToken = chunk.controlToken
+                                        }
+                                        if (chunk.text.isNotBlank()) {
+                                            lastText = chunk.text
+                                        }
                                         if (chunk.text.isNotBlank() || chunk.generatedImages.isNotEmpty() || chunk.canvasArtifact != null) {
                                             emittedAnyContent = true
                                         }
@@ -1165,6 +1076,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                         _isSessionReady.value = false
                                         throw GeminiAuthException(env.message)
                                     }
+                                    if (env.code == 1061 && featureMode == 40) {
+                                        throw GeminiApiException(
+                                            "Режим задач недоступен для этого аккаунта Google (код 1061)",
+                                            1061
+                                        )
+                                    }
                                     throw GeminiApiException(env.message, env.code)
                                 }
                                 ParsedEnvelope.EndOfStream -> {
@@ -1184,6 +1101,36 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     requestSummary = "frames=$frameCount, wrb=$wrbCount, chunks=$chunkCount, textLen=${lastEmittedChunk?.text?.length ?: 0}",
                     responseSnippet = rawPreview.toString().take(800)
                 )
+
+                val pollCid = lastCid
+                if (lastAsyncRunning && lastText.isBlank() && !pollCid.isNullOrBlank()) {
+                    for (attempt in 1..15) {
+                        currentCoroutineContext().ensureActive()
+                        delay(2000L)
+                        val history = loadChatMessages(pollCid).getOrNull().orEmpty()
+                        val latestAssistant = history.lastOrNull()?.takeIf { !it.isUser && it.text.isNotBlank() }
+                        if (latestAssistant != null) {
+                            val polledChunk = StreamChunk(
+                                text = latestAssistant.text,
+                                thoughts = latestAssistant.thoughts,
+                                cid = pollCid,
+                                rid = lastRid,
+                                rcid = latestAssistant.rcid ?: lastRcid,
+                                controlToken = lastControlToken,
+                                isAsyncTaskRunning = false,
+                                generatedImages = latestAssistant.generatedImages,
+                                canvasArtifact = latestAssistant.canvasArtifact,
+                                isComplete = true
+                            )
+                            lastText = latestAssistant.text
+                            lastEmittedChunk = polledChunk
+                            emittedAnyContent = true
+                            emittedComplete = true
+                            emit(polledChunk)
+                            break
+                        }
+                    }
+                }
 
                 if (!emittedAnyContent) {
                     throw GeminiApiException(
@@ -1213,6 +1160,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         fSid = null
         hl = DEFAULT_HL
         pushId = DEFAULT_PUSH_ID
+        thykhd = ""
+        taskModeOnboarded = false
         clientUuid = generateClientUuid()
         lastCookieRotationMs.set(0L)
         contextTokens.clear()
@@ -1220,6 +1169,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         _accountEmail.value = null
         _isSessionReady.value = false
         _hasProSubscription.value = false
+        _supportsPersonalIntelligence.value = false
         _availableModels.value = DEFAULT_FALLBACK_MODELS
     }
 
@@ -1227,6 +1177,82 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         if (!_isSessionReady.value || snlm0e.isNullOrBlank()) {
             initSession().getOrThrow()
         }
+    }
+
+    private suspend fun ensureTaskModeOnboarding() {
+        if (taskModeOnboarded) return
+        runCatching {
+            val prefPayload = executeBatchRpc(RPC_READ_PREFS, "[null,[222]]")
+            if (isTaskModePrefEnabled(prefPayload)) {
+                taskModeOnboarded = true
+                return
+            }
+
+            val effectiveHl = hl.ifBlank { "ru" }
+            val onboardingPayload = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(0))
+                    add(JsonPrimitive(effectiveHl))
+                    add(JsonPrimitive(thykhd))
+                    repeat(10) { add(JsonNull) }
+                    add(JsonPrimitive(12))
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(JsonPrimitive(2))
+                }
+            )
+            executeBatchRpc(RPC_TASK_ONBOARDING, onboardingPayload)
+
+            val writePrefPayload = json.encodeToString(
+                buildJsonArray {
+                    add(
+                        buildJsonArray {
+                            repeat(221) { add(JsonNull) }
+                            add(JsonPrimitive(1))
+                        }
+                    )
+                    add(JsonNull)
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(222))
+                        }
+                    )
+                }
+            )
+            executeBatchRpc(RPC_WRITE_PREFS, writePrefPayload)
+            taskModeOnboarded = true
+        }.onFailure { err ->
+            NetworkDebugLog.log(
+                tag = "TaskModeOnboarding",
+                method = "POST",
+                url = BATCH_EXECUTE_URL,
+                statusCode = null,
+                requestSummary = "ESY5D/UVb0T/L5adhe",
+                error = err.message ?: err::class.java.simpleName
+            )
+        }
+    }
+
+    private fun isTaskModePrefEnabled(element: JsonElement): Boolean {
+        val root = element as? JsonArray ?: return false
+        val prefsArray = root.arrAt(0)
+        if (prefsArray != null) {
+            val slot222 = prefsArray.getOrNull(221) as? JsonPrimitive
+            if (slot222 != null && !slot222.isString) {
+                if (slot222.intOrNull == 1 || slot222.contentOrNull == "true") return true
+            }
+            if (prefsArray.size >= 2 && prefsArray.intAt(0) == 222 && prefsArray.flagAt(1) == true) {
+                return true
+            }
+            if (prefsArray.size == 1 && prefsArray.flagAt(0) == true) {
+                return true
+            }
+        }
+        val direct222 = root.getOrNull(221) as? JsonPrimitive
+        if (direct222 != null && !direct222.isString) {
+            if (direct222.intOrNull == 1 || direct222.contentOrNull == "true") return true
+        }
+        return false
     }
 
     private suspend fun executeBatchRpc(
@@ -1384,7 +1410,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         uploadedAttachments: List<Pair<String, String>>,
         isTemporaryChat: Boolean,
         featureMode: Int?,
-        effectiveThinkingLevel: Int?
+        effectiveThinkingLevel: Int?,
+        personalIntelligenceEnabled: Boolean?
     ): JsonArray {
         val slots = MutableList<JsonElement>(81) { JsonNull }
 
@@ -1440,9 +1467,16 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         slots[45] = if (isTemporaryChat) JsonPrimitive(1) else JsonNull
         slots[49] = if (featureMode != null) JsonPrimitive(featureMode) else JsonNull
         slots[53] = JsonPrimitive(0)
+        slots[54] = JsonNull
+        slots[55] = JsonNull
         slots[59] = JsonPrimitive(reqUuidUpper)
         slots[61] = buildJsonArray {}
-        slots[68] = JsonPrimitive(1)
+        slots[67] = if (!isTemporaryChat && personalIntelligenceEnabled != null) {
+            JsonPrimitive(if (personalIntelligenceEnabled) 0 else 1)
+        } else {
+            JsonNull
+        }
+        slots[68] = if (isTemporaryChat) JsonPrimitive(2) else JsonPrimitive(1)
         slots[79] = JsonPrimitive(model.modelNumber)
         slots[80] = effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
 
@@ -1626,16 +1660,13 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_LIST_CHATS = "MaZiqc"
         private const val RPC_LOAD_CHAT = "hNvQHb"
         private const val RPC_DELETE_CHAT = "GzXR5e"
+        private const val RPC_READ_PREFS = "ESY5D"
+        private const val RPC_TASK_ONBOARDING = "UVb0T"
+        private const val RPC_WRITE_PREFS = "L5adhe"
+        private const val RPC_STOP_GENERATION = "NkpXw"
 
         private const val MIN_VALID_USAGE_EPOCH_SEC = 1_700_000_000L
         private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L
-        private const val SECONDS_IN_DAY = 86_400L
-
-        private val PLAN_ULTRA_REGEX = Regex("\\bultra\\b", RegexOption.IGNORE_CASE)
-        private val PLAN_PRO_REGEX = Regex("\\bpro\\b", RegexOption.IGNORE_CASE)
-        private val PLAN_ADVANCED_REGEX = Regex("\\badvanced\\b", RegexOption.IGNORE_CASE)
-        private val PLAN_AI_PLUS_REGEX = Regex("\\bai\\s+plus\\b", RegexOption.IGNORE_CASE)
-        private val PLAN_PLUS_REGEX = Regex("\\bplus\\b", RegexOption.IGNORE_CASE)
 
         private val REGEX_SNLM0E = Regex("\"SNlM0e\":\\s*\"(.*?)\"")
         private val REGEX_CFB2H = Regex("\"cfb2h\":\\s*\"(.*?)\"")
@@ -1643,6 +1674,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private val REGEX_FSID_FALLBACK = Regex("\"f\\.sid\":\\s*\"(.*?)\"")
         private val REGEX_TUX5CC = Regex("\"TuX5cc\":\\s*\"(.*?)\"")
         private val REGEX_QKIAYE = Regex("\"qKIAYe\":\\s*\"(.*?)\"")
+        private val REGEX_THYKHD = Regex("\"thykhd\":\\s*\"(.*?)\"", RegexOption.IGNORE_CASE)
         private val REGEX_OPEP7C = Regex("\"oPEP7c\":\\s*\"(.*?)\"")
 
         val DEFAULT_FALLBACK_MODELS: List<DiscoveredModel> = listOf(

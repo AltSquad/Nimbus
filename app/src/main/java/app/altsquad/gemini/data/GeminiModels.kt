@@ -92,15 +92,6 @@ data class ChatSession(
 )
 
 @Serializable
-data class GemBot(
-    val id: String,
-    val name: String,
-    val description: String,
-    val instructions: String,
-    val isBuiltIn: Boolean = false
-)
-
-@Serializable
 data class UsageStats(
     val dateKey: String = "",
     val totalMessagesToday: Int = 0,
@@ -128,10 +119,7 @@ data class RealUsageLimits(
 
 @Serializable
 data class MemoryExportBundle(
-    val customInstructions: String = "",
-    val personalizationEnabled: Boolean = true,
-    val activeGemId: String? = null,
-    val customGems: List<GemBot> = emptyList(),
+    val personalIntelligenceEnabled: Boolean = true,
     val usageStats: UsageStats = UsageStats(),
     val sessions: List<ChatSession> = emptyList()
 )
@@ -144,10 +132,7 @@ data class AppSettings(
     val selectedModelId: String = "default",
     val showThoughtsByDefault: Boolean = false,
     val autoRotateCookies: Boolean = true,
-    val customInstructions: String = "",
-    val personalizationEnabled: Boolean = true,
-    val activeGemId: String? = null,
-    val customGems: List<GemBot> = emptyList(),
+    val personalIntelligenceEnabled: Boolean = true,
     val voiceLanguage: String = "auto",
     val voiceAutoSend: Boolean = false,
     val notificationsEnabled: Boolean = true,
