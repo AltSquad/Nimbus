@@ -18,6 +18,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import app.altsquad.gemini.data.NetworkDebugLog
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -142,6 +143,7 @@ object GeminiWebMediaBridge {
             }
             is FetchOutcome.Error -> {
                 Log.w(TAG, "fetchBytes failed for $url: ${outcome.message}")
+                NetworkDebugLog.log(tag = "MediaBridge", method = "GET", url = url, statusCode = null, error = outcome.message)
                 null
             }
         }
@@ -171,6 +173,7 @@ object GeminiWebMediaBridge {
             }
             is FetchOutcome.Error -> {
                 Log.w(TAG, "downloadToFile failed for $url: ${outcome.message}")
+                NetworkDebugLog.log(tag = "MediaBridge", method = "GET", url = url, statusCode = null, error = outcome.message)
                 runCatching { targetFile.delete() }
                 false
             }
@@ -189,8 +192,8 @@ object GeminiWebMediaBridge {
                 val parsedUri = runCatching { Uri.parse(url) }.getOrNull()
                 val targetHost = parsedUri?.host?.lowercase(Locale.US).orEmpty()
                 val targetScheme = parsedUri?.scheme?.lowercase(Locale.US) ?: "https"
-                val sameOriginBase = if (targetHost.isNotEmpty() && !isGeminiHost(targetHost)) {
-                    "$targetScheme://$targetHost/robots.txt"
+                val sameOriginBase = if (targetHost.isNotEmpty()) {
+                    "file:///android_asset/"
                 } else {
                     null
                 }
@@ -358,6 +361,11 @@ object GeminiWebMediaBridge {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
+                allowFileAccess = true
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = true
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
 
@@ -377,10 +385,13 @@ object GeminiWebMediaBridge {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     lastUrl = url
-                    if (isGeminiUrl(url)) {
+                    runCatching { cookieManager.flush() }
+                    if (!url.isNullOrBlank() && url != "about:blank") {
                         pageReady = true
                         isLoadingGeminiPage = false
-                        notifyPageWaiters(true)
+                        if (isGeminiUrl(url)) {
+                            notifyPageWaiters(true)
+                        }
                     } else {
                         isLoadingGeminiPage = false
                     }
@@ -429,7 +440,6 @@ object GeminiWebMediaBridge {
                 try {
                     fetch(targetUrl, {
                         credentials: 'include',
-                        mode: 'cors',
                         redirect: 'follow'
                     }).then(function(response) {
                         var ct = (response.headers.get('content-type') || '').trim();
