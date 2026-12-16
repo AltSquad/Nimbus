@@ -192,7 +192,6 @@ fun GeminiComposer(
     onTakePhoto: () -> Unit = {},
     onAttachCode: () -> Unit = {},
     onOpenNotebooks: () -> Unit = {},
-    mapsEnabled: Boolean = false,
     onOpenMaps: () -> Unit = {},
     mapsEnabled: Boolean = false,
     personalIntelligenceEnabled: Boolean = true,
@@ -891,6 +890,7 @@ fun NimbusAttachSheetContent(
     onPickFiles: () -> Unit,
     onPickDrive: () -> Unit,
     onOpenNotebooks: () -> Unit = {},
+    mapsEnabled: Boolean = false,
     onOpenMaps: () -> Unit = {},
     onAttachCode: () -> Unit = {},
     onSelectTool: (Int) -> Unit
