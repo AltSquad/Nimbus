@@ -8,6 +8,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.altsquad.gemini.assistant.AssistantOverlayHolder
 import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.ChatAttachment
@@ -92,6 +93,7 @@ data class GeminiUiState(
     val libraryDocuments: List<LibraryDocument> = emptyList(),
     val libraryMedia: List<LibraryMediaItem> = emptyList(),
     val isLoadingLibrary: Boolean = false,
+    val isLibraryWebViewSyncNeeded: Boolean = false,
     val editingMessage: ChatMessage? = null,
     val snackbarMessage: String? = null,
     val canNavigateBackFromAuth: Boolean = false
@@ -553,7 +555,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 val origins = listOf(
                     "https://gemini.google.com",
                     "https://www.google.com",
-                    "https://lh3.googleusercontent.com"
+                    "https://lh3.googleusercontent.com",
+                    "https://drive.google.com",
+                    "https://docs.google.com",
+                    "https://notebooklm.google.com"
                 )
                 for (origin in origins) {
                     for ((name, value) in cookies) {
@@ -856,18 +861,87 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                             sess
                         }
                     }
+                    val needWebSync = data.documents.isEmpty() && data.media.isEmpty()
                     state.copy(
                         sessions = taggedSessions,
                         libraryDocuments = data.documents,
                         libraryMedia = data.media,
-                        isLoadingLibrary = false
+                        isLoadingLibrary = false,
+                        isLibraryWebViewSyncNeeded = needWebSync
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(isLoadingLibrary = false) }
+                _uiState.update {
+                    it.copy(
+                        isLoadingLibrary = false,
+                        isLibraryWebViewSyncNeeded = true
+                    )
+                }
                 if (!silent) {
                     showSnackbar(err.message ?: "Не удалось загрузить библиотеку")
                 }
+            }
+        }
+    }
+
+    fun onWebViewLibraryCaptured(rawResponse: String, innerPayload: String?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val data = webClient.parseRawLibraryResponse(rawResponse, innerPayload)
+            if (data.documents.isEmpty() && data.media.isEmpty()) {
+                _uiState.update { it.copy(isLibraryWebViewSyncNeeded = false) }
+                return@launch
+            }
+            val mediaCids = data.media.mapNotNull { it.conversationId }.toSet()
+            val docCids = data.documents.mapNotNull { it.conversationId }.toSet()
+            _uiState.update { state ->
+                val taggedSessions = state.sessions.map { sess ->
+                    val cid = sess.cid
+                    if (cid != null) {
+                        sess.copy(
+                            hasServerMedia = sess.hasServerMedia || cid in mediaCids,
+                            hasServerCanvas = sess.hasServerCanvas || cid in docCids
+                        )
+                    } else {
+                        sess
+                    }
+                }
+                state.copy(
+                    sessions = taggedSessions,
+                    libraryDocuments = data.documents,
+                    libraryMedia = data.media,
+                    isLoadingLibrary = false,
+                    isLibraryWebViewSyncNeeded = false
+                )
+            }
+        }
+    }
+
+    fun attachGoogleDriveFile(fileId: String, driveKind: String, title: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            showSnackbar("Загрузка файла с Google Диска...")
+            val result = webClient.downloadGoogleDriveFile(
+                fileId = fileId,
+                driveKind = driveKind,
+                suggestedName = title
+            )
+            result.onSuccess { (bytes, fileName, mimeType) ->
+                val outDir = File(getApplication<Application>().cacheDir, "drive_uploads").apply { mkdirs() }
+                val outFile = File(outDir, "${System.currentTimeMillis()}_$fileName")
+                outFile.writeBytes(bytes)
+                val attachment = ChatAttachment(
+                    id = UUID.randomUUID().toString(),
+                    localUri = Uri.fromFile(outFile).toString(),
+                    fileName = fileName,
+                    mimeType = mimeType
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        pendingAttachments = state.pendingAttachments + attachment,
+                        snackbarMessage = "Прикреплён с Google Диска: $fileName"
+                    )
+                }
+            }.onFailure { err ->
+                showSnackbar(err.message ?: "Не удалось загрузить файл с Google Диска")
             }
         }
     }
@@ -1636,13 +1710,47 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     // Navigation & Settings
 
     fun handleAssistantLaunch() {
-        if (!cookieVault.hasSession()) return
+        if (!cookieVault.hasSession() && !cookieVault.isGuestMode()) return
         if (!isBootstrapped) {
             pendingAssistantNewChat = true
             return
         }
+        val overlayShot = AssistantOverlayHolder.pendingScreenshot
+        val overlayPrompt = AssistantOverlayHolder.pendingPrompt
+        val overlayTool = AssistantOverlayHolder.pendingToolMode
+        AssistantOverlayHolder.pendingScreenshot = null
+        AssistantOverlayHolder.clearPendingLaunch()
+
         createNewChat()
-        _uiState.update { it.copy(screen = AppScreen.CHAT) }
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.CHAT,
+                selectedToolMode = overlayTool ?: it.selectedToolMode
+            )
+        }
+        if (overlayShot != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val outDir = File(getApplication<Application>().cacheDir, "assistant_shots").apply { mkdirs() }
+                    val file = File(outDir, "screen_${System.currentTimeMillis()}.jpg")
+                    FileOutputStream(file).use { out ->
+                        overlayShot.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    }
+                    val att = ChatAttachment(
+                        id = UUID.randomUUID().toString(),
+                        localUri = Uri.fromFile(file).toString(),
+                        fileName = file.name,
+                        mimeType = "image/jpeg"
+                    )
+                    _uiState.update { s -> s.copy(pendingAttachments = s.pendingAttachments + att) }
+                    if (!overlayPrompt.isNullOrBlank()) {
+                        sendMessage(overlayPrompt)
+                    }
+                }
+            }
+        } else if (!overlayPrompt.isNullOrBlank()) {
+            sendMessage(overlayPrompt)
+        }
     }
 
     fun navigateTo(screen: AppScreen) {

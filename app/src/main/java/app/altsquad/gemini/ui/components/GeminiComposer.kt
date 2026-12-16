@@ -62,6 +62,14 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.AddToDrive
+import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.Switch
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -124,24 +132,24 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
     ),
     ComposerToolOption(
         code = 11,
-        title = "Создавайте видео (Veo)",
+        title = "Создание видео",
         shortTitle = "Видео",
-        subtitle = "Генерируйте видеоклипы через Veo",
+        subtitle = "Воплощайте идеи в жизнь",
         icon = Icons.Rounded.Movie
+    ),
+    ComposerToolOption(
+        code = 21,
+        title = "Создание музыки",
+        shortTitle = "Музыка",
+        subtitle = "Создавайте музыку",
+        icon = Icons.Rounded.MusicNote
     ),
     ComposerToolOption(
         code = 2,
         title = "Canvas",
         shortTitle = "Canvas",
-        subtitle = "Пишите код или текст и создавайте документы",
+        subtitle = "Пишите код или текст и создавайте презентации",
         icon = Icons.Rounded.EditNote
-    ),
-    ComposerToolOption(
-        code = 1,
-        title = "Deep Research",
-        shortTitle = "Deep Research",
-        subtitle = "Получайте подробные отчёты",
-        icon = Icons.Rounded.TravelExplore
     ),
     ComposerToolOption(
         code = 24,
@@ -149,6 +157,13 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
         shortTitle = "Обучение",
         subtitle = "Получайте пошаговые инструкции",
         icon = Icons.Rounded.School
+    ),
+    ComposerToolOption(
+        code = 1,
+        title = "Deep Research",
+        shortTitle = "Deep Research",
+        subtitle = "Получайте подробные отчёты",
+        icon = Icons.Rounded.TravelExplore
     )
 )
 
@@ -164,6 +179,10 @@ fun GeminiComposer(
     onPickDrive: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
     onAttachCode: () -> Unit = {},
+    onOpenNotebooks: () -> Unit = {},
+    onOpenMaps: () -> Unit = {},
+    personalIntelligenceEnabled: Boolean = true,
+    onTogglePersonalIntelligence: (Boolean) -> Unit = {},
     hasProSubscription: Boolean = false,
     isTaskMode: Boolean,
     onSetTaskMode: (Boolean) -> Unit,
@@ -347,8 +366,10 @@ fun GeminiComposer(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ) {
-            ComposerAttachSheetContent(
+            NimbusAttachSheetContent(
                 selectedToolMode = selectedToolMode,
+                personalIntelligenceEnabled = personalIntelligenceEnabled,
+                onTogglePersonalIntelligence = onTogglePersonalIntelligence,
                 onPickPhotos = {
                     showAttachSheet = false
                     onPickPhotos()
@@ -364,6 +385,14 @@ fun GeminiComposer(
                 onPickDrive = {
                     showAttachSheet = false
                     onPickDrive()
+                },
+                onOpenNotebooks = {
+                    showAttachSheet = false
+                    onOpenNotebooks()
+                },
+                onOpenMaps = {
+                    showAttachSheet = false
+                    onOpenMaps()
                 },
                 onAttachCode = {
                     showAttachSheet = false
@@ -838,68 +867,94 @@ private fun ModePillItem(
 }
 
 @Composable
-private fun ComposerAttachSheetContent(
+fun NimbusAttachSheetContent(
     selectedToolMode: Int?,
+    personalIntelligenceEnabled: Boolean = true,
+    onTogglePersonalIntelligence: (Boolean) -> Unit = {},
     onPickPhotos: () -> Unit,
     onTakePhoto: () -> Unit,
     onPickFiles: () -> Unit,
     onPickDrive: () -> Unit,
-    onAttachCode: () -> Unit,
+    onOpenNotebooks: () -> Unit = {},
+    onOpenMaps: () -> Unit = {},
+    onAttachCode: () -> Unit = {},
     onSelectTool: (Int) -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
                 AttachSquircleTile(
-                    icon = Icons.Rounded.PhotoLibrary,
-                    label = "Галерея",
+                    icon = Icons.Rounded.AddPhotoAlternate,
+                    label = "Фото",
                     onClick = onPickPhotos,
-                    modifier = Modifier.weight(1f)
-                )
-                AttachSquircleTile(
-                    icon = Icons.Rounded.PhotoCamera,
-                    label = "Камера",
-                    onClick = onTakePhoto,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.width(106.dp).height(96.dp)
                 )
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            item {
+                AttachSquircleTile(
+                    icon = Icons.Rounded.PhotoCamera,
+                    label = "Открыть\nкамеру",
+                    onClick = onTakePhoto,
+                    modifier = Modifier.width(106.dp).height(96.dp)
+                )
+            }
+            item {
                 AttachSquircleTile(
                     icon = Icons.Rounded.AttachFile,
                     label = "Файлы",
                     onClick = onPickFiles,
-                    modifier = Modifier.weight(1f)
-                )
-                AttachSquircleTile(
-                    icon = Icons.Rounded.Code,
-                    label = "Код / Текст",
-                    onClick = onAttachCode,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.width(106.dp).height(96.dp)
                 )
             }
-            AttachSquircleTile(
-                icon = Icons.Rounded.CloudUpload,
-                label = "Google Диск",
-                onClick = onPickDrive,
-                modifier = Modifier.fillMaxWidth()
-            )
+            item {
+                AttachSquircleTile(
+                    icon = Icons.Rounded.AddToDrive,
+                    label = "Диск",
+                    onClick = onPickDrive,
+                    modifier = Modifier.width(106.dp).height(96.dp)
+                )
+            }
+            item {
+                AttachSquircleTile(
+                    icon = Icons.Rounded.AutoStories,
+                    label = "Блокноты",
+                    onClick = onOpenNotebooks,
+                    modifier = Modifier.width(106.dp).height(96.dp)
+                )
+            }
+            item {
+                AttachSquircleTile(
+                    icon = Icons.Rounded.Map,
+                    label = "Карта",
+                    onClick = onOpenMaps,
+                    modifier = Modifier.width(106.dp).height(96.dp)
+                )
+            }
+            item {
+                AttachSquircleTile(
+                    icon = Icons.Rounded.Code,
+                    label = "Код",
+                    onClick = onAttachCode,
+                    modifier = Modifier.width(106.dp).height(96.dp)
+                )
+            }
         }
 
         Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             COMPOSER_TOOL_OPTIONS.forEach { tool ->
                 val isSelected = selectedToolMode == tool.code
@@ -919,9 +974,9 @@ private fun ComposerAttachSheetContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         Icon(
                             imageVector = tool.icon,
@@ -949,7 +1004,7 @@ private fun ComposerAttachSheetContent(
                                 text = tool.subtitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isSelected) {
-                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.82f)
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
@@ -958,17 +1013,66 @@ private fun ComposerAttachSheetContent(
                         if (isSelected) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
-                                contentDescription = "Выбрано",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
                 }
             }
-        }
 
-        Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { onTogglePersonalIntelligence(!personalIntelligenceEnabled) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Person,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Персональный ИИ",
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest
+                        ) {
+                            Text(
+                                text = "Labs",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Персонализировать чат, если это полезно",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = personalIntelligenceEnabled,
+                    onCheckedChange = onTogglePersonalIntelligence
+                )
+            }
+        }
     }
 }
 
@@ -1049,7 +1153,8 @@ private fun AttachmentThumbnail(
                     text = attachment.fileName,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
+                textAlign = TextAlign.Center,
                     overflow = TextOverflow.Ellipsis
                 )
             }

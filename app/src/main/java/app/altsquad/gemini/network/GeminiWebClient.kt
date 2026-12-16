@@ -286,6 +286,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val reqIdCounter = AtomicInteger(Random.nextInt(1000, 9999))
     private val lastCookieRotationMs = AtomicLong(0L)
     private val contextTokens = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var cachedLibraryInnerPayload: String? = null
 
     suspend fun initSession(allowGuest: Boolean = true): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
@@ -393,6 +395,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 if (guestRequested) {
                     _hasProSubscription.value = false
                     _supportsPersonalIntelligence.value = false
+                    _availableModels.value = listOf(GUEST_MODEL)
                 }
                 _isSessionReady.value = true
 
@@ -522,6 +525,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun discoverModels(): Result<List<DiscoveredModel>> = withContext(Dispatchers.IO) {
         runCatching {
+            if (_isGuestSession.value || snlm0e.isNullOrBlank()) {
+                _hasProSubscription.value = false
+                _supportsPersonalIntelligence.value = false
+                _availableModels.value = listOf(GUEST_MODEL)
+                return@runCatching listOf(GUEST_MODEL)
+            }
             val payload = executeBatchRpc(RPC_DISCOVER_MODELS, "[1]")
             val root = payload as? JsonArray
             val rows = root?.arrAt(15)
@@ -930,6 +939,130 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         }
     }
 
+    fun parseRawLibraryResponse(
+        rawBody: String,
+        capturedInnerPayload: String? = null
+    ): ServerLibraryData {
+        if (!capturedInnerPayload.isNullOrBlank() && capturedInnerPayload.trim().startsWith("[")) {
+            cachedLibraryInnerPayload = capturedInnerPayload.trim()
+        }
+        val docs = mutableListOf<LibraryDocument>()
+        val media = mutableListOf<LibraryMediaItem>()
+        val seenDocIds = linkedSetOf<String>()
+        val seenMediaUrls = linkedSetOf<String>()
+        val envelopes = GeminiFrameParser.parseAllEnvelopes(rawBody)
+        for (env in envelopes) {
+            if (env is ParsedEnvelope.WrbFrame &&
+                (env.rpcId == RPC_LIBRARY_LIST || env.rpcId == null)
+            ) {
+                val root = runCatching { json.parseToJsonElement(env.payloadJson) }.getOrNull()
+                if (root != null) {
+                    extractLibraryCardsFromJson(root, docs, media, seenDocIds, seenMediaUrls)
+                }
+            }
+        }
+        return ServerLibraryData(documents = docs, media = media)
+    }
+
+    private fun extractLibraryCardsFromJson(
+        root: JsonElement,
+        docs: MutableList<LibraryDocument>,
+        media: MutableList<LibraryMediaItem>,
+        seenDocIds: MutableSet<String>,
+        seenMediaUrls: MutableSet<String>
+    ) {
+        val convRegex = Regex("""c_[0-9a-fA-F]{12,}""")
+        val dateFmt = java.text.SimpleDateFormat("d MMM yyyy", Locale("ru"))
+        val rootArr = root as? JsonArray ?: return
+        val cards = rootArr.arrAt(0) ?: rootArr
+        for (cardEl in cards) {
+            val cardText = cardEl.toString()
+            val cid = convRegex.find(cardText)?.value
+
+            val foundMediaUrls = mutableListOf<String>()
+            val foundStrings = mutableListOf<String>()
+            var foundEpochSec: Long? = null
+
+            fun walk(el: JsonElement, depth: Int) {
+                if (depth > 14) return
+                when (el) {
+                    is JsonPrimitive -> {
+                        if (el.isString) {
+                            val s = el.content.trim()
+                            if (s.startsWith("https://lh3.googleusercontent.com/") ||
+                                s.startsWith("https://contribution.usercontent.google.com/download") ||
+                                s.startsWith("https://work.fife.usercontent.google.com/")
+                            ) {
+                                foundMediaUrls.add(s)
+                            } else if (s.length in 2..160 &&
+                                !s.startsWith("http") &&
+                                !s.startsWith("c_") &&
+                                !s.startsWith("r_") &&
+                                !s.startsWith("rc_") &&
+                                !s.startsWith("$") &&
+                                !s.startsWith("/")
+                            ) {
+                                foundStrings.add(s)
+                            }
+                        } else {
+                            val num = el.longOrNull
+                            if (num != null && num in 1_650_000_000L..2_100_000_000L && foundEpochSec == null) {
+                                foundEpochSec = num
+                            }
+                        }
+                    }
+                    is JsonArray -> el.forEach { walk(it, depth + 1) }
+                    is JsonObject -> el.values.forEach { walk(it, depth + 1) }
+                }
+            }
+            walk(cardEl, 0)
+
+            val bestTitle = foundStrings.firstOrNull { str ->
+                !str.equals("image/jpeg", true) &&
+                    !str.equals("image/png", true) &&
+                    !str.equals("image/webp", true) &&
+                    !str.equals("video/mp4", true) &&
+                    !str.endsWith(".png", true) &&
+                    !str.endsWith(".jpg", true) &&
+                    !str.endsWith(".jpeg", true)
+            }.orEmpty()
+
+            if (foundMediaUrls.isNotEmpty()) {
+                for (url in foundMediaUrls) {
+                    val normalizedKey = url.substringBefore('?').substringBefore('=')
+                    if (!seenMediaUrls.add(normalizedKey)) continue
+                    val isVid = url.contains("video", ignoreCase = true) ||
+                        url.contains("usercontent.google.com/download", ignoreCase = true) ||
+                        foundStrings.any { it.equals("video/mp4", ignoreCase = true) }
+                    media.add(
+                        LibraryMediaItem(
+                            url = url,
+                            title = bestTitle,
+                            conversationId = cid,
+                            isVideo = isVid,
+                            mimeType = if (isVid) "video/mp4" else "image/jpeg"
+                        )
+                    )
+                }
+            } else if (bestTitle.isNotBlank()) {
+                val docId = cid ?: "doc_${bestTitle.hashCode()}"
+                if (seenDocIds.add(docId)) {
+                    val dateLabel = foundEpochSec?.let {
+                        runCatching { dateFmt.format(java.util.Date(it * 1000L)) }.getOrNull()
+                    }.orEmpty()
+                    docs.add(
+                        LibraryDocument(
+                            id = docId,
+                            title = bestTitle,
+                            updatedAtLabel = dateLabel,
+                            conversationId = cid
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun fetchServerLibrary(count: Int = 40): Result<ServerLibraryData> = withContext(Dispatchers.IO) {
         runCatching {
             val docs = mutableListOf<LibraryDocument>()
@@ -937,121 +1070,30 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val seenDocIds = linkedSetOf<String>()
             val seenMediaUrls = linkedSetOf<String>()
 
-            val payloadsToTry = listOf(
-                "[[1,2],$count,null]",
-                "[[1],$count,null]",
-                "[[2],$count,null]"
-            )
+            val payloadsToTry = buildList {
+                cachedLibraryInnerPayload?.let { add(it) }
+                add("[[1,2,3,4,5],$count,null]")
+                add("[[1,2,3,4],$count,null]")
+                add("[null,$count,null]")
+                add("[[1,2],$count,null]")
+                add("[[1],$count,null]")
+                add("[[2],$count,null]")
+            }.distinct()
 
-            val convRegex = Regex("""c_[0-9a-fA-F]{12,}""")
-            val dateFmt = java.text.SimpleDateFormat("d MMM yyyy", Locale("ru"))
-
-            fun parseLibraryPayload(root: JsonElement) {
-                val rootArr = root as? JsonArray ?: return
-                val cards = rootArr.arrAt(0) ?: rootArr
-                for (cardEl in cards) {
-                    val cardText = cardEl.toString()
-                    val cid = convRegex.find(cardText)?.value
-
-                    val foundMediaUrls = mutableListOf<String>()
-                    val foundStrings = mutableListOf<String>()
-                    var foundEpochSec: Long? = null
-
-                    fun walk(el: JsonElement, depth: Int) {
-                        if (depth > 14) return
-                        when (el) {
-                            is JsonPrimitive -> {
-                                if (el.isString) {
-                                    val s = el.content.trim()
-                                    if (s.startsWith("https://lh3.googleusercontent.com/") ||
-                                        s.startsWith("https://contribution.usercontent.google.com/download") ||
-                                        s.startsWith("https://work.fife.usercontent.google.com/")
-                                    ) {
-                                        foundMediaUrls.add(s)
-                                    } else if (s.length in 2..160 &&
-                                        !s.startsWith("http") &&
-                                        !s.startsWith("c_") &&
-                                        !s.startsWith("r_") &&
-                                        !s.startsWith("rc_") &&
-                                        !s.startsWith("$") &&
-                                        !s.startsWith("/")
-                                    ) {
-                                        foundStrings.add(s)
-                                    }
-                                } else {
-                                    val num = el.longOrNull
-                                    if (num != null && num in 1_650_000_000L..2_100_000_000L && foundEpochSec == null) {
-                                        foundEpochSec = num
-                                    }
-                                }
-                            }
-                            is JsonArray -> el.forEach { walk(it, depth + 1) }
-                            is JsonObject -> el.values.forEach { walk(it, depth + 1) }
-                        }
-                    }
-                    walk(cardEl, 0)
-
-                    val bestTitle = foundStrings.firstOrNull { str ->
-                        !str.equals("image/jpeg", true) &&
-                            !str.equals("image/png", true) &&
-                            !str.equals("image/webp", true) &&
-                            !str.equals("video/mp4", true) &&
-                            !str.endsWith(".png", true) &&
-                            !str.endsWith(".jpg", true) &&
-                            !str.endsWith(".jpeg", true)
-                    }.orEmpty()
-
-                    if (foundMediaUrls.isNotEmpty()) {
-                        for (url in foundMediaUrls) {
-                            val normalizedKey = url.substringBefore('?').substringBefore('=')
-                            if (!seenMediaUrls.add(normalizedKey)) continue
-                            val isVid = url.contains("video", ignoreCase = true) ||
-                                url.contains("usercontent.google.com/download", ignoreCase = true) ||
-                                foundStrings.any { it.equals("video/mp4", ignoreCase = true) }
-                            media.add(
-                                LibraryMediaItem(
-                                    url = url,
-                                    title = bestTitle,
-                                    conversationId = cid,
-                                    isVideo = isVid,
-                                    mimeType = if (isVid) "video/mp4" else "image/jpeg"
-                                )
-                            )
-                        }
-                    } else if (bestTitle.isNotBlank()) {
-                        val docId = cid ?: "doc_${bestTitle.hashCode()}"
-                        if (seenDocIds.add(docId)) {
-                            val dateLabel = foundEpochSec?.let {
-                                runCatching { dateFmt.format(java.util.Date(it * 1000L)) }.getOrNull()
-                            }.orEmpty()
-                            docs.add(
-                                LibraryDocument(
-                                    id = docId,
-                                    title = bestTitle,
-                                    updatedAtLabel = dateLabel,
-                                    conversationId = cid
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-
-            var anySucceeded = false
             for (payloadStr in payloadsToTry) {
                 val res = runCatching {
                     executeBatchRpc(
                         rpcId = RPC_LIBRARY_LIST,
                         payloadJson = payloadStr,
-                        sourcePath = "/mystuff",
-                        hlOverride = "ru"
+                        sourcePath = "/library",
+                        hlOverride = hl
                     )
                 }
                 res.onSuccess { root ->
-                    anySucceeded = true
-                    parseLibraryPayload(root)
+                    extractLibraryCardsFromJson(root, docs, media, seenDocIds, seenMediaUrls)
                 }
-                if (anySucceeded && (docs.isNotEmpty() || media.isNotEmpty()) && payloadStr == payloadsToTry.first()) {
+                if (docs.isNotEmpty() || media.isNotEmpty()) {
+                    cachedLibraryInnerPayload = payloadStr
                     break
                 }
             }
@@ -1063,38 +1105,125 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         }
     }
 
+    suspend fun downloadGoogleDriveFile(
+        fileId: String,
+        driveKind: String,
+        suggestedName: String? = null
+    ): Result<Triple<ByteArray, String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (downloadUrl, defaultMime, defaultExt) = when (driveKind.lowercase(Locale.US)) {
+                "document" -> Triple(
+                    "https://docs.google.com/document/d/$fileId/export?format=pdf",
+                    "application/pdf",
+                    ".pdf"
+                )
+                "spreadsheets" -> Triple(
+                    "https://docs.google.com/spreadsheets/d/$fileId/export?format=xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    ".xlsx"
+                )
+                "presentation" -> Triple(
+                    "https://docs.google.com/presentation/d/$fileId/export?format=pdf",
+                    "application/pdf",
+                    ".pdf"
+                )
+                else -> Triple(
+                    "https://drive.google.com/uc?export=download&confirm=t&id=$fileId",
+                    "application/octet-stream",
+                    ""
+                )
+            }
+
+            val driveClient = httpClient.newBuilder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            val req = Request.Builder()
+                .url(downloadUrl)
+                .get()
+                .header("User-Agent", DESKTOP_CHROME_UA)
+                .header("Referer", "https://drive.google.com/")
+                .build()
+
+            driveClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw GeminiApiException("Не удалось скачать файл с Google Диска (HTTP ${resp.code})", resp.code)
+                }
+                val bytes = resp.body?.bytes()
+                    ?: throw GeminiApiException("Пустой ответ от Google Диска")
+                val contentType = resp.header("Content-Type")
+                    ?.substringBefore(';')
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() && !it.equals("text/html", ignoreCase = true) }
+                    ?: defaultMime
+                if (resp.header("Content-Type")?.contains("text/html", ignoreCase = true) == true &&
+                    bytes.size < 120_000 &&
+                    String(bytes, StandardCharsets.UTF_8).contains("accounts.google.com", ignoreCase = true)
+                ) {
+                    throw GeminiAuthException("Нет доступа к файлу Google Диска. Проверьте вход в аккаунт.")
+                }
+                val cd = resp.header("Content-Disposition").orEmpty()
+                val cdName = Regex("filename\*?=(?:UTF-8''|\")?([^\";\r\n]+)")
+                    .find(cd)?.groupValues?.getOrNull(1)
+                    ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                    ?.trim()
+                val baseName = (cdName?.takeIf { it.isNotBlank() }
+                    ?: suggestedName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: "drive_$fileId")
+                    .replace(Regex("[\\/:*?"<>|]"), "_")
+                val finalName = if (defaultExt.isNotEmpty() && !baseName.endsWith(defaultExt, ignoreCase = true)) {
+                    "$baseName$defaultExt"
+                } else {
+                    baseName
+                }
+                Triple(bytes, finalName, contentType)
+            }
+        }
+    }
+
     suspend fun listNotebooks(): Result<List<GeminiNotebook>> = withContext(Dispatchers.IO) {
         runCatching {
             val (nlmSnlm, nlmBl, nlmSid) = fetchNotebookSessionTokens()
-            val raw = executeNotebookBatchRpc(
-                rpcId = RPC_NLM_LIST_NOTEBOOKS,
-                payloadJson = "[null,1,null,[2]]",
-                snlm0e = nlmSnlm,
-                bl = nlmBl,
-                fSid = nlmSid
-            )
-            val parsed = mutableListOf<GeminiNotebook>()
-            val root = raw as? JsonArray
-            val listArr = root?.arrAt(0) ?: root
-            if (listArr != null) {
-                for (entryEl in listArr) {
-                    val entry = entryEl as? JsonArray ?: continue
-                    val title = entry.strAt(0)?.trim().orEmpty()
-                    val sourcesArr = entry.arrAt(1)
-                    val id = entry.strAt(2)?.trim().orEmpty()
-                    if (id.isNotEmpty()) {
-                        parsed.add(
-                            GeminiNotebook(
-                                id = id,
-                                title = title.ifEmpty { "Блокнот без названия" },
-                                sourceCount = sourcesArr?.size ?: 0,
-                                url = "https://notebooklm.google.com/notebook/$id"
-                            )
-                        )
+            val payloads = listOf("[null,1,null,[2]]", "[null,1]")
+            var lastErr: Throwable? = null
+            for (payloadStr in payloads) {
+                val attempt = runCatching {
+                    val raw = executeNotebookBatchRpc(
+                        rpcId = RPC_NLM_LIST_NOTEBOOKS,
+                        payloadJson = payloadStr,
+                        snlm0e = nlmSnlm,
+                        bl = nlmBl,
+                        fSid = nlmSid
+                    )
+                    val parsed = mutableListOf<GeminiNotebook>()
+                    val root = raw as? JsonArray
+                    val listArr = root?.arrAt(0) ?: root
+                    if (listArr != null) {
+                        for (entryEl in listArr) {
+                            val entry = entryEl as? JsonArray ?: continue
+                            val title = entry.strAt(0)?.trim().orEmpty()
+                            val sourcesArr = entry.arrAt(1)
+                            val id = entry.strAt(2)?.trim().orEmpty()
+                            if (id.isNotEmpty()) {
+                                parsed.add(
+                                    GeminiNotebook(
+                                        id = id,
+                                        title = title.ifEmpty { "Блокнот без названия" },
+                                        sourceCount = sourcesArr?.size ?: 0,
+                                        url = "https://notebooklm.google.com/notebook/$id"
+                                    )
+                                )
+                            }
+                        }
                     }
+                    parsed
                 }
+                if (attempt.isSuccess) {
+                    return@runCatching attempt.getOrDefault(emptyList())
+                }
+                lastErr = attempt.exceptionOrNull()
             }
-            parsed
+            throw (lastErr ?: GeminiApiException("Не удалось загрузить Блокноты"))
         }
     }
 
@@ -1135,41 +1264,42 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     }
 
     private fun fetchNotebookSessionTokens(): Triple<String, String?, String?> {
-        val hosts = listOf("https://notebooklm.google.com/", "https://notebook.google.com/")
-        var html = ""
-        var token: String? = null
-        var lastError: Throwable? = null
-        for (url in hosts) {
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .get()
-                    .header("User-Agent", CHROME_ANDROID_UA)
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                    .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
-                    .build()
-                val body = httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw GeminiApiException("NotebookLM вернул HTTP ${resp.code}", resp.code)
-                    }
-                    resp.body?.string().orEmpty()
-                }
-                val found = REGEX_SNLM0E.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-                if (found != null) {
-                    html = body
-                    token = found
-                    break
-                }
-            } catch (t: Throwable) {
-                lastError = t
-            }
+        val nlmClient = httpClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val req = Request.Builder()
+            .url("https://notebooklm.google.com/")
+            .get()
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+            .build()
+        val (finalUrl, statusCode, body) = nlmClient.newCall(req).execute().use { resp ->
+            Triple(resp.request.url.toString(), resp.code, resp.body?.string().orEmpty())
         }
-        val resolvedToken = token
-            ?: throw (lastError ?: GeminiAuthException("Не удалось авторизоваться в Блокнотах Google"))
-        val bl = REGEX_CFB2H.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-        val fSid = REGEX_FDRFJE.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-            ?: REGEX_FSID_FALLBACK.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-        return Triple(resolvedToken, bl, fSid)
+        val isAuthRedirect = finalUrl.contains("accounts.google.com", ignoreCase = true)
+        val token = REGEX_SNLM0E.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: Regex("\\"SNlM0e\\"\s*:\s*\\"([^\\"]+)\\"").find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        val bl = REGEX_CFB2H.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        val fSid = REGEX_FDRFJE.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: REGEX_FSID_FALLBACK.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        NetworkDebugLog.log(
+            tag = "NotebookAuth",
+            method = "GET",
+            url = finalUrl,
+            statusCode = statusCode,
+            requestSummary = "token=${token != null}, bl=${bl != null}, sid=${fSid != null}",
+            responseSnippet = body.take(400),
+            error = if (isAuthRedirect) "Redirected to accounts.google.com" else if (token == null) "SNlM0e missing" else null
+        )
+        if (isAuthRedirect) {
+            throw GeminiAuthException("Сессия Google не авторизована в NotebookLM. Перевойдите в аккаунт.")
+        }
+        if (statusCode !in 200..299 || token == null) {
+            throw GeminiAuthException("Не удалось получить токен NotebookLM (HTTP $statusCode)")
+        }
+        return Triple(token, bl, fSid)
     }
 
     private fun executeNotebookBatchRpc(
@@ -1213,7 +1343,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val request = Request.Builder()
             .url(urlBuilder.build())
             .post(formBody)
-            .header("User-Agent", CHROME_ANDROID_UA)
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Content-Type", CONTENT_TYPE_FORM)
             .header("Origin", "https://notebooklm.google.com")
             .header("Referer", "https://notebooklm.google.com/")
             .header("X-Same-Domain", "1")
@@ -1234,6 +1365,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             bodyStr
         }
         val envelopes = GeminiFrameParser.parseAllEnvelopes(rawBody)
+        val errEnv = envelopes.filterIsInstance<ParsedEnvelope.ErrorFrame>().firstOrNull()
+        if (errEnv != null) {
+            throw GeminiApiException("NotebookLM: ${errEnv.message} (код ${errEnv.code})", errEnv.code)
+        }
         val wrb = envelopes.filterIsInstance<ParsedEnvelope.WrbFrame>()
             .firstOrNull { it.rpcId == rpcId || it.rpcId == null }
             ?: throw GeminiApiException("Пустой ответ от Блокнотов ($rpcId)")
@@ -1353,17 +1488,27 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
         val isGuest = _isGuestSession.value || snlm0e.isNullOrBlank()
         val isTaskMode = !isGuest && featureMode == 40
+        val isVideoFeature = !isGuest && featureMode == 11
+        val isMusicFeature = !isGuest && featureMode == 21
         if (isTaskMode) {
             ensureTaskModeOnboarding()
         }
-        val effectiveTempChat = if (isTaskMode || isGuest) false else isTemporaryChat
+        val effectiveTempChat = if (isTaskMode || isVideoFeature || isGuest) false else isTemporaryChat
 
         val activeAt = snlm0e
         if (!isGuest && activeAt.isNullOrBlank()) {
             throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
         }
-        val activeModel = model ?: _availableModels.value.firstOrNull() ?: DEFAULT_FALLBACK_MODELS.first()
-        val effectiveThinkingLevel = if (isTaskMode) 1 else (thinkingLevelOverride ?: activeModel.thinkingLevel)
+        val activeModel = if (isGuest) {
+            GUEST_MODEL
+        } else {
+            model ?: _availableModels.value.firstOrNull() ?: DEFAULT_FALLBACK_MODELS.first()
+        }
+        val effectiveThinkingLevel = when {
+            isGuest -> null
+            isTaskMode -> 1
+            else -> thinkingLevelOverride ?: activeModel.thinkingLevel
+        }
         val reqUuidUpper = UUID.randomUUID().toString().uppercase(Locale.US)
         val innerHexUuid = UUID.randomUUID().toString().replace("-", "").lowercase(Locale.US)
         val existingContextToken = cid?.let { contextTokens[it] }
@@ -1385,7 +1530,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             branchParentContext = branchParentContext,
             branchTurnIndex = branchTurnIndex,
             branchAction = branchAction,
-            previousTurnCount = previousTurnCount
+            previousTurnCount = previousTurnCount,
+            isGuest = isGuest
         )
 
         val fReq = json.encodeToString(
@@ -1582,8 +1728,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 )
 
                 val pollCid = lastCid
-                val isVideoMode = featureMode == 11
-                if (!isGuest && (isTaskMode || isVideoMode || lastAsyncRunning) && !emittedComplete && !pollCid.isNullOrBlank()) {
+                val isVideoMode = isVideoFeature
+                if (!isGuest && (isTaskMode || isVideoMode || isMusicFeature || lastAsyncRunning) && !emittedComplete && !pollCid.isNullOrBlank()) {
                     var lastPolledSignature = ""
                     for (attempt in 1..120) {
                         currentCoroutineContext().ensureActive()
@@ -1932,11 +2078,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         branchParentContext: Triple<String, String, String>? = null,
         branchTurnIndex: Int? = null,
         branchAction: Int? = null,
-        previousTurnCount: Int = 0
+        previousTurnCount: Int = 0,
+        isGuest: Boolean = false
     ): JsonArray {
         val slots = Array<JsonElement>(99) { JsonNull }
-        val isTaskMode = featureMode == 40
-        val modelMode = model.modelNumber.takeIf { it > 0 } ?: 1
+        val isTaskMode = !isGuest && featureMode == 40
+        val modelMode = if (isGuest) 6 else (model.modelNumber.takeIf { it > 0 } ?: 1)
 
         val fileData: JsonElement = if (uploadedAttachments.isNotEmpty()) {
             buildJsonArray {
@@ -2027,34 +2174,39 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             add(JsonPrimitive(19))
         }
         slots[41] = buildJsonArray { add(JsonPrimitive(1)) }
-        slots[45] = if (isTaskMode) JsonNull else if (isTemporaryChat) JsonPrimitive(1) else JsonNull
-        slots[49] = if (isTaskMode) JsonPrimitive(40) else JsonPrimitive(featureMode ?: 0)
+        slots[45] = if (isGuest || isTaskMode || isVideoMode) JsonNull else if (isTemporaryChat) JsonPrimitive(1) else JsonNull
+        slots[49] = if (isGuest) JsonPrimitive(0) else if (isTaskMode) JsonPrimitive(40) else JsonPrimitive(featureMode ?: 0)
         slots[53] = JsonPrimitive(0)
-        slots[54] = if (featureMode == 1) {
+        slots[54] = if (!isGuest && featureMode == 1) {
             buildJsonArray {
                 add(buildJsonArray { add(buildJsonArray { add(buildJsonArray { add(buildJsonArray { add(JsonPrimitive(1)) }) }) }) })
             }
         } else {
             JsonNull
         }
-        slots[55] = when (featureMode) {
-            11 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(16)) }) }
-            1 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(1)) }) }
-            else -> JsonNull
+        slots[55] = if (isGuest) {
+            JsonNull
+        } else {
+            when (featureMode) {
+                11 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(16)) }) }
+                21 -> buildJsonArray {}
+                1 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(1)) }) }
+                else -> JsonNull
+            }
         }
         slots[59] = JsonPrimitive(reqUuidUpper)
         slots[61] = buildJsonArray {}
-        slots[67] = if (!isTemporaryChat && personalIntelligenceEnabled != null) {
+        slots[67] = if (!isGuest && !isTemporaryChat && personalIntelligenceEnabled != null) {
             JsonPrimitive(if (personalIntelligenceEnabled) 0 else 1)
         } else {
             JsonNull
         }
         slots[68] = JsonPrimitive(1)
         slots[79] = JsonPrimitive(modelMode)
-        slots[80] = if (isTaskMode) {
-            JsonPrimitive(1)
-        } else {
-            effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
+        slots[80] = when {
+            isGuest -> JsonNull
+            isTaskMode -> JsonPrimitive(1)
+            else -> effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
         }
         if (isTaskMode) {
             slots[83] = JsonPrimitive(1)
@@ -2113,7 +2265,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(JsonNull)
                 add(JsonNull)
                 add(JsonNull)
-                add(if (model.hash.isNotBlank()) JsonPrimitive(model.hash) else JsonNull)
+                add(if (!isGuest && model.hash.isNotBlank()) JsonPrimitive(model.hash) else JsonNull)
                 add(JsonNull)
                 add(JsonNull)
                 add(JsonPrimitive(if (isTaskMode || isGuest) 0 else if (isTemporaryChat) 1 else 0))
@@ -2123,8 +2275,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(JsonPrimitive(if (isGuest) 1 else model.tierCode))
                 add(JsonNull)
                 add(JsonNull)
-                add(JsonPrimitive(if (isTaskMode) modelMode else model.modelNumber))
-                add(if (isTaskMode) JsonPrimitive(1) else (effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull))
+                add(JsonPrimitive(if (isGuest) 6 else if (isTaskMode) modelMode else model.modelNumber))
+                add(if (isGuest) JsonNull else if (isTaskMode) JsonPrimitive(1) else (effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull))
                 add(JsonPrimitive(clientUuid))
                 bl?.takeIf { it.isNotBlank() }?.let { b ->
                     add(buildJsonArray { add(JsonPrimitive(b)) })
@@ -2136,6 +2288,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private fun cleanModelTitle(raw: String): String {
         val stripped = raw.trim()
             .replace(Regex("^Gemini\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^\\d+(?:\\.\\d+)?\\s+"), "")
             .trim()
         return stripped.ifEmpty { raw.trim() }
     }
@@ -2221,6 +2374,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val UPLOAD_URL = "https://content-push.googleapis.com/upload"
 
         private const val CHROME_ANDROID_UA =
+        private const val DESKTOP_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        val GUEST_MODEL = DiscoveredModel(
+            id = "guest_flash_lite",
+            hash = "",
+            displayName = "Flash-Lite",
+            description = "Гостевой режим",
+            modelNumber = 6,
+            tierCode = 1,
+            thinkingLevel = null,
+            shortName = "Flash-Lite"
+        )
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         private const val CONTENT_TYPE_FORM = "application/x-www-form-urlencoded;charset=utf-8"

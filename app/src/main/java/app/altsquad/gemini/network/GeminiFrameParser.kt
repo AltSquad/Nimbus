@@ -371,6 +371,18 @@ internal object GeminiFrameParser {
             }
         }
 
+        // Official Lyria music payload: candidate[12] sparse key "87" -> [0][1] MP3, [1][1] MP4
+        val card87 = sparseField(richContent, arrayIndex = 86, objectKey = "87") as? JsonArray
+        if (card87 != null) {
+            val mp4Url = card87.arrAt(1)?.strAt(1)
+            val mp3Url = card87.arrAt(0)?.strAt(1)
+            if (!mp4Url.isNullOrBlank()) {
+                addVideo(url = mp4Url, mimeType = "video/mp4", fileName = "music.mp4")
+            } else if (!mp3Url.isNullOrBlank()) {
+                addVideo(url = mp3Url, mimeType = "audio/mpeg", fileName = "music.mp3")
+            }
+        }
+
         if (found.isEmpty()) {
             fun scanElement(el: JsonElement, depth: Int) {
                 if (depth > 16 || found.size >= 4) return
