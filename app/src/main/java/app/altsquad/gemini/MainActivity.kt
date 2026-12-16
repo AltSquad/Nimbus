@@ -10,6 +10,10 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -18,16 +22,17 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.IntOffset
 import app.altsquad.gemini.assistant.AssistantConstants
 import app.altsquad.gemini.data.NetworkDebugLog
 import app.altsquad.gemini.ui.screens.AuthWebViewScreen
 import app.altsquad.gemini.ui.screens.ChatScreen
 import app.altsquad.gemini.ui.screens.DebugLogScreen
-import app.altsquad.gemini.ui.screens.LiveVoiceScreen
 import app.altsquad.gemini.ui.screens.SettingsScreen
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
+import app.altsquad.gemini.ui.theme.expressiveSpatialSpring
 import app.altsquad.gemini.viewmodel.AppScreen
 import app.altsquad.gemini.viewmodel.GeminiViewModel
 
@@ -46,7 +51,7 @@ class MainActivity : ComponentActivity() {
             val authenticatedImageClient = remember { viewModel.getAuthenticatedImageClient() }
 
             val canHandleBack = when (uiState.screen) {
-                AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.LIVE -> true
+                AppScreen.SETTINGS, AppScreen.DEBUG -> true
                 AppScreen.AUTH -> uiState.canNavigateBackFromAuth
                 AppScreen.CHAT -> false
             }
@@ -67,8 +72,59 @@ class MainActivity : ComponentActivity() {
                     AnimatedContent(
                         targetState = uiState.screen,
                         transitionSpec = {
-                            fadeIn(expressiveEffectsSpring())
-                                .togetherWith(fadeOut(expressiveEffectsSpring()))
+                            if (!uiState.settings.enhancedAnimations) {
+                                fadeIn(expressiveEffectsSpring())
+                                    .togetherWith(fadeOut(expressiveEffectsSpring()))
+                            } else {
+                                val initialDepth = screenDepth(initialState)
+                                val targetDepth = screenDepth(targetState)
+                                val spatialOffsetSpec = expressiveSpatialSpring<IntOffset>()
+                                val spatialScaleSpec = expressiveSpatialSpring<Float>()
+                                val effectsSpec = expressiveEffectsSpring<Float>()
+
+                                when {
+                                    targetDepth > initialDepth && initialState != AppScreen.AUTH -> {
+                                        (slideInHorizontally(animationSpec = spatialOffsetSpec) { width ->
+                                            (width * 0.18f).toInt()
+                                        } + fadeIn(animationSpec = effectsSpec) + scaleIn(
+                                            initialScale = 0.96f,
+                                            animationSpec = spatialScaleSpec
+                                        )).togetherWith(
+                                            slideOutHorizontally(animationSpec = spatialOffsetSpec) { width ->
+                                                -(width * 0.12f).toInt()
+                                            } + fadeOut(animationSpec = effectsSpec) + scaleOut(
+                                                targetScale = 0.96f,
+                                                animationSpec = spatialScaleSpec
+                                            )
+                                        )
+                                    }
+
+                                    targetDepth < initialDepth && targetState != AppScreen.AUTH -> {
+                                        (slideInHorizontally(animationSpec = spatialOffsetSpec) { width ->
+                                            -(width * 0.18f).toInt()
+                                        } + fadeIn(animationSpec = effectsSpec) + scaleIn(
+                                            initialScale = 0.96f,
+                                            animationSpec = spatialScaleSpec
+                                        )).togetherWith(
+                                            slideOutHorizontally(animationSpec = spatialOffsetSpec) { width ->
+                                                (width * 0.18f).toInt()
+                                            } + fadeOut(animationSpec = effectsSpec) + scaleOut(
+                                                targetScale = 0.96f,
+                                                animationSpec = spatialScaleSpec
+                                            )
+                                        )
+                                    }
+
+                                    else -> {
+                                        (fadeIn(animationSpec = effectsSpec) + scaleIn(
+                                            initialScale = 0.96f,
+                                            animationSpec = spatialScaleSpec
+                                        )).togetherWith(
+                                            fadeOut(animationSpec = effectsSpec)
+                                        )
+                                    }
+                                }
+                            }
                         },
                         label = "main_screen_transition"
                     ) { screen ->
@@ -100,18 +156,9 @@ class MainActivity : ComponentActivity() {
                                     onSendMessage = viewModel::sendMessage,
                                     onStopGeneration = viewModel::stopGeneration,
                                     onRegenerateLast = viewModel::regenerateLast,
-                                    onOpenLiveMode = { viewModel.navigateTo(AppScreen.LIVE) },
                                     onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                                     onOpenDebugLog = { viewModel.navigateTo(AppScreen.DEBUG) },
                                     onSnackbarShown = viewModel::clearSnackbar
-                                )
-                            }
-
-                            AppScreen.LIVE -> {
-                                LiveVoiceScreen(
-                                    webClient = viewModel.webClientInstance,
-                                    selectedModel = uiState.selectedModel,
-                                    onClose = { viewModel.navigateTo(AppScreen.CHAT) }
                                 )
                             }
 
@@ -157,9 +204,15 @@ class MainActivity : ComponentActivity() {
         val isAssist = intent.action == Intent.ACTION_ASSIST ||
             intent.action == "android.intent.action.VOICE_ASSIST" ||
             intent.getBooleanExtra(AssistantConstants.EXTRA_START_ASSISTANT, false)
-        val startLive = intent.getBooleanExtra(AssistantConstants.EXTRA_START_LIVE, false)
-        if (isAssist || startLive) {
-            viewModel.handleAssistantLaunch(startLive = startLive)
+        if (isAssist) {
+            viewModel.handleAssistantLaunch()
         }
+    }
+
+    private fun screenDepth(screen: AppScreen): Int = when (screen) {
+        AppScreen.AUTH -> 0
+        AppScreen.CHAT -> 1
+        AppScreen.SETTINGS -> 2
+        AppScreen.DEBUG -> 3
     }
 }

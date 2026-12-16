@@ -12,7 +12,6 @@ import app.altsquad.gemini.MainActivity
 
 object AssistantConstants {
     const val EXTRA_START_ASSISTANT = "app.altsquad.gemini.START_ASSISTANT"
-    const val EXTRA_START_LIVE = "app.altsquad.gemini.START_LIVE"
 }
 
 class GeminiVoiceInteractionService : VoiceInteractionService() {
