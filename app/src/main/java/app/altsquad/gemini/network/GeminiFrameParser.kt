@@ -51,7 +51,7 @@ internal object GeminiFrameParser {
         RegexOption.IGNORE_CASE
     )
     private val STANDALONE_UUID_LINE_REGEX = Regex(
-        "(?m)^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"
+        "(?m)^[0-9a-fA-F]{4,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"
     )
     private val IMAGE_TAG_REGEX = Regex(
         "<Image\\b[^>]*?/?>",
@@ -994,9 +994,16 @@ internal object GeminiFrameParser {
         "&&", "||", " | ", " > ", " >> ", "$(", " --", "./", "/usr/", "/bin/"
     )
 
+    private val SHELL_ASSIGN_REGEX = Regex("^[A-Za-z_][A-Za-z0-9_]*=")
+    private val SHELL_START_PREFIXES = listOf(
+        "#!", "set ", "git ", "python", "curl ", "wget ", "bash ", "sh ",
+        "cd ", "ls ", "rm ", "cp ", "mv ", "mkdir ", "cat ", "echo ",
+        "grep ", "find ", "chmod ", "npm ", "pip ", "adb ", "./"
+    )
+
     private fun looksLikeShellCommand(s: String): Boolean {
         val trimmed = s.trim()
-        if (trimmed.length !in 2..1200) return false
+        if (trimmed.length !in 2..24_000) return false
         if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true) ||
             trimmed.startsWith("c_") ||
@@ -1004,18 +1011,22 @@ internal object GeminiFrameParser {
             trimmed.startsWith("rc_") ||
             trimmed.startsWith("{") ||
             trimmed.startsWith("[") ||
+            trimmed.contains("<ElicitationsGroup", ignoreCase = true) ||
             trimmed.matches(Regex("^[0-9a-fA-F-]{20,}$"))
         ) {
             return false
         }
-        if (SHELL_OPERATOR_TOKENS.any { trimmed.contains(it) }) {
+        val firstLine = trimmed.lineSequence().firstOrNull()?.trim().orEmpty()
+        if (SHELL_ASSIGN_REGEX.containsMatchIn(firstLine) ||
+            SHELL_START_PREFIXES.any { firstLine.startsWith(it, ignoreCase = false) }
+        ) {
             return true
         }
-        if (trimmed.contains('\n') && !trimmed.contains("<ElicitationsGroup", ignoreCase = true)) {
-            val firstLine = trimmed.lineSequence().firstOrNull()?.trim().orEmpty()
-            if (firstLine.startsWith("#!") ||
-                firstLine.contains(' ') && firstLine.all { it.code < 128 }
-            ) {
+        if (SHELL_OPERATOR_TOKENS.any { trimmed.contains(it) } || trimmed.contains("<<")) {
+            return true
+        }
+        if (trimmed.contains('\n')) {
+            if (firstLine.contains(' ') && firstLine.all { it.code < 128 }) {
                 return true
             }
         }
@@ -1129,7 +1140,9 @@ internal object GeminiFrameParser {
             return null
         }
 
-        val structured = commandCandidates.firstOrNull()?.takeIf { it.isNotBlank() }
+        val structured = commandCandidates
+            .filter { it.isNotBlank() && !it.equals("execute_bash", ignoreCase = true) && !it.equals("run_command", ignoreCase = true) }
+            .maxByOrNull { it.length }
         if (structured != null) {
             return structured
         }

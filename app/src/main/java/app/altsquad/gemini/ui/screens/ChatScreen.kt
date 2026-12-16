@@ -2273,7 +2273,7 @@ private fun AssistantMessageBlock(
             val displayText = remember(message.text) {
                 message.text
                     .replace(Regex("https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/[^\\s)]*\\n*", RegexOption.IGNORE_CASE), "")
-                    .replace(Regex("(?m)^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"), "")
+                    .replace(Regex("(?m)^[0-9a-fA-F]{4,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"), "")
                     .trim()
             }
             if (displayText.isNotBlank()) {
@@ -2469,93 +2469,102 @@ private fun CommandApprovalCard(
     onDeny: () -> Unit,
     onAllow: () -> Unit
 ) {
+    val isGenericPlaceholder = command.isBlank() ||
+        command.equals("Подтвердите выполнение команды в терминале", ignoreCase = true)
+
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth()
     ) {
-        val isGenericPlaceholder = command.isBlank() ||
-            command.equals("Подтвердите выполнение команды в терминале", ignoreCase = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Code,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (isGenericPlaceholder) "Подтвердить действие" else "Выполнить команду",
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Gemini запрашивает разрешение на продолжение",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
+            Text(
+                text = "Выполнить команду",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Text(
+                text = "Это действие помечено как потенциально небезопасное.",
+                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp),
+                color = MaterialTheme.colorScheme.onSurface
+            )
 
             if (!isGenericPlaceholder) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLowest,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = command,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 18.sp
-                        ),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Команда",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = command,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 19.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
-            Row(
+            Text(
+                text = "Проверьте действия и сведения, которые вы можете считать конфиденциальными.",
+                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 FilledTonalButton(
                     onClick = onDeny,
                     enabled = enabled,
-                    shape = RoundedCornerShape(22.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    ),
                     modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
+                        .fillMaxWidth()
+                        .height(48.dp)
                 ) {
-                    Text("Отклонить", fontWeight = FontWeight.Medium)
+                    Text(
+                        text = "Не разрешать",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium)
+                    )
                 }
                 Button(
                     onClick = onAllow,
                     enabled = enabled,
-                    shape = RoundedCornerShape(22.dp),
+                    shape = RoundedCornerShape(24.dp),
                     modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
+                        .fillMaxWidth()
+                        .height(48.dp)
                 ) {
-                    Text("Разрешить", fontWeight = FontWeight.Medium)
+                    Text(
+                        text = "Разрешить",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium)
+                    )
                 }
             }
         }
@@ -4224,7 +4233,8 @@ private fun MediaLibrarySheet(
     onVideoClick: (GeneratedVideo) -> Unit,
     onStartCreateVideo: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedCategory by remember(videosOnly) { mutableStateOf(if (videosOnly) "videos" else "all") }
 
     val mergedDocs = remember(sessions, serverDocuments, videosOnly) {
         if (videosOnly) {
@@ -4310,290 +4320,476 @@ private fun MediaLibrarySheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        dragHandle = { NimbusCleanDragHandle() },
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = if (videosOnly) "Видео (Veo)" else "Библиотека",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(start = 6.dp)
-                    )
-                    IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Обновить библиотеку",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                FilledTonalButton(
-                    onClick = onStartCreateVideo,
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Movie,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Создать видео")
-                }
-            }
+    val query = searchQuery.trim().lowercase()
+    val filteredDocs = remember(mergedDocs, query) {
+        if (query.isEmpty()) mergedDocs else mergedDocs.filter {
+            it.title.lowercase().contains(query) || it.updatedAtLabel.lowercase().contains(query)
+        }
+    }
+    val filteredAudio = remember(mergedAudio, query) {
+        if (query.isEmpty()) mergedAudio else mergedAudio.filter {
+            it.fileName.lowercase().contains(query) || it.url.lowercase().contains(query)
+        }
+    }
+    val filteredVideos = remember(mergedVideos, query) {
+        if (query.isEmpty()) mergedVideos else mergedVideos.filter {
+            it.fileName.lowercase().contains(query) || it.mimeType.lowercase().contains(query)
+        }
+    }
+    val filteredImages = remember(mergedImages, query) {
+        if (query.isEmpty()) mergedImages else mergedImages.filter {
+            it.title.lowercase().contains(query) || it.alt.lowercase().contains(query) || it.url.lowercase().contains(query)
+        }
+    }
 
-            if (isLoading && mergedDocs.isEmpty() && mergedAudio.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 32.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    GeminiOfficialSparkle(size = 32.dp, isAnimating = true)
-                }
-            } else if (mergedDocs.isEmpty() && mergedAudio.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
-                Text(
-                    text = if (videosOnly) {
-                        "Сгенерированных видео пока нет. Нажмите «Создать видео», чтобы запустить генератор Veo."
-                    } else {
-                        "В библиотеке пока нет документов, изображений и видео."
+    val totalCount = filteredDocs.size + filteredAudio.size + filteredVideos.size + filteredImages.size
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.surface,
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = if (videosOnly) "Видео (Veo)" else "Библиотека",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                        )
                     },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 16.dp)
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 520.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (mergedDocs.isNotEmpty()) {
-                        item(key = "lib_docs_header") {
-                            Text(
-                                text = "Документы",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Назад"
                             )
                         }
-                        items(mergedDocs.take(20), key = { "doc_${it.id}" }) { doc ->
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable(enabled = !doc.conversationId.isNullOrBlank()) {
-                                        doc.conversationId?.let { onOpenConversation(it) }
-                                    }
-                            ) {
+                    },
+                    actions = {
+                        IconButton(onClick = onRefresh) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Обновить библиотеку"
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onStartCreateVideo,
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.padding(end = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Movie,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Veo", maxLines = 1)
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    )
+                )
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // File-manager search bar
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        TextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = {
+                                Text(
+                                    text = "Поиск по файлам, фото и документам...",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            singleLine = true,
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Очистить поиск",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Category filter chips
+                if (!videosOnly) {
+                    val categories = listOf(
+                        Triple("all", "Все", totalCount),
+                        Triple("images", "Фото", filteredImages.size),
+                        Triple("videos", "Видео", filteredVideos.size),
+                        Triple("audio", "Музыка", filteredAudio.size),
+                        Triple("docs", "Документы", filteredDocs.size)
+                    )
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(categories, key = { it.first }) { (key, label, count) ->
+                            FilterChip(
+                                selected = selectedCategory == key,
+                                onClick = { selectedCategory = key },
+                                label = { Text("$label ($count)") },
+                                shape = RoundedCornerShape(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                val showDocs = (selectedCategory == "all" || selectedCategory == "docs") && filteredDocs.isNotEmpty()
+                val showAudio = (selectedCategory == "all" || selectedCategory == "audio") && filteredAudio.isNotEmpty()
+                val showVideos = (selectedCategory == "all" || selectedCategory == "videos") && filteredVideos.isNotEmpty()
+                val showImages = (selectedCategory == "all" || selectedCategory == "images") && filteredImages.isNotEmpty()
+
+                if (isLoading && totalCount == 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        GeminiOfficialSparkle(size = 36.dp, isAnimating = true)
+                    }
+                } else if (!showDocs && !showAudio && !showVideos && !showImages) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (query.isNotEmpty()) {
+                                "По запросу «$searchQuery» ничего не найдено."
+                            } else if (videosOnly) {
+                                "Сгенерированных видео пока нет. Нажмите «Veo», чтобы создать видео."
+                            } else {
+                                "В этом разделе пока пусто."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (showDocs) {
+                            val docsSlice = if (selectedCategory == "all" && query.isEmpty()) filteredDocs.take(6) else filteredDocs
+                            item(key = "lib_docs_header") {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        .padding(top = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Code,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
+                                    Text(
+                                        text = "Документы и код (${filteredDocs.size})",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = doc.title,
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (doc.updatedAtLabel.isNotBlank()) {
-                                            Text(
-                                                text = doc.updatedAtLabel,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
+                                    if (selectedCategory == "all" && filteredDocs.size > 6) {
+                                        TextButton(onClick = { selectedCategory = "docs" }) {
+                                            Text("Показать все")
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    if (mergedAudio.isNotEmpty()) {
-                        item(key = "lib_audio_header") {
-                            Text(
-                                text = "Музыка",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                            )
-                        }
-                        items(mergedAudio, key = { "aud_${it.url}" }) { track ->
-                            MusicMiniPlayerCard(
-                                track = track,
-                                imageLoader = imageLoader,
-                                httpClient = httpClient
-                            )
-                        }
-                    }
-
-                    if (mergedVideos.isNotEmpty()) {
-                        item(key = "lib_videos_header") {
-                            Text(
-                                text = "Видео",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                            )
-                        }
-                        items(mergedVideos, key = { "vid_${it.url}" }) { video ->
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable { onVideoClick(video) }
-                            ) {
-                                Row(
+                            items(docsSlice, key = { "doc_${it.id}" }) { doc ->
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .clickable(enabled = !doc.conversationId.isNullOrBlank()) {
+                                            doc.conversationId?.let { onOpenConversation(it) }
+                                        }
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Movie,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = video.fileName.ifBlank { "Видео Veo" },
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = video.mimeType,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Icon(
-                                        imageVector = Icons.Rounded.OpenInNew,
-                                        contentDescription = "Открыть видео",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (mergedImages.isNotEmpty()) {
-                        item(key = "lib_media_header") {
-                            Text(
-                                text = "Мультимедиа",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                            )
-                        }
-                        items(mergedImages.chunked(3)) { rowImgs ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                rowImgs.forEach { img ->
-                                    var retryNonce by remember(img.url) { mutableIntStateOf(0) }
-                                    SubcomposeAsyncImage(
-                                        model = ImageRequest.Builder(LocalContext.current)
-                                            .data(img.url)
-                                            .setParameter("retry", retryNonce, memoryCacheKey = null)
-                                            .crossfade(true)
-                                            .build(),
-                                        imageLoader = imageLoader,
-                                        contentDescription = img.alt,
-                                        contentScale = ContentScale.Crop,
+                                    Row(
                                         modifier = Modifier
-                                            .weight(1f)
-                                            .aspectRatio(1f)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        when (painter.state) {
-                                            is AsyncImagePainter.State.Loading -> {
-                                                Box(
-                                                    modifier = Modifier.fillMaxSize(),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    CircularProgressIndicator(
-                                                        modifier = Modifier.size(22.dp),
-                                                        strokeWidth = 2.dp
-                                                    )
-                                                }
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Code,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
                                             }
-                                            is AsyncImagePainter.State.Error -> {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .clickable { retryNonce++ },
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Refresh,
-                                                        contentDescription = "Повторить загрузку",
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        modifier = Modifier.size(24.dp)
-                                                    )
-                                                }
-                                            }
-                                            else -> {
-                                                SubcomposeAsyncImageContent(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .clickable { onImageClick(img) }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = doc.title,
+                                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (doc.updatedAtLabel.isNotBlank()) {
+                                                Text(
+                                                    text = doc.updatedAtLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
                                         }
                                     }
                                 }
-                                repeat(3 - rowImgs.size) {
-                                    Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+
+                        if (showAudio) {
+                            val audioSlice = if (selectedCategory == "all" && query.isEmpty()) filteredAudio.take(5) else filteredAudio
+                            item(key = "lib_audio_header") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Музыка и аудио (${filteredAudio.size})",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (selectedCategory == "all" && filteredAudio.size > 5) {
+                                        TextButton(onClick = { selectedCategory = "audio" }) {
+                                            Text("Показать все")
+                                        }
+                                    }
+                                }
+                            }
+                            items(audioSlice, key = { "aud_${it.url}" }) { track ->
+                                MusicMiniPlayerCard(
+                                    track = track,
+                                    imageLoader = imageLoader,
+                                    httpClient = httpClient
+                                )
+                            }
+                        }
+
+                        if (showVideos) {
+                            val videoSlice = if (selectedCategory == "all" && query.isEmpty()) filteredVideos.take(5) else filteredVideos
+                            item(key = "lib_videos_header") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Видео (${filteredVideos.size})",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (selectedCategory == "all" && filteredVideos.size > 5) {
+                                        TextButton(onClick = { selectedCategory = "videos" }) {
+                                            Text("Показать все")
+                                        }
+                                    }
+                                }
+                            }
+                            items(videoSlice, key = { "vid_${it.url}" }) { video ->
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .clickable { onVideoClick(video) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Movie,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = video.fileName.ifBlank { "Видео Veo" },
+                                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = video.mimeType,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.OpenInNew,
+                                            contentDescription = "Открыть видео",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (showImages) {
+                            val imageSlice = if (selectedCategory == "all" && query.isEmpty()) filteredImages.take(9) else filteredImages
+                            item(key = "lib_media_header") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Изображения (${filteredImages.size})",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (selectedCategory == "all" && filteredImages.size > 9) {
+                                        TextButton(onClick = { selectedCategory = "images" }) {
+                                            Text("Показать все")
+                                        }
+                                    }
+                                }
+                            }
+                            items(imageSlice.chunked(3)) { rowImgs ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    rowImgs.forEach { img ->
+                                        var retryNonce by remember(img.url) { mutableIntStateOf(0) }
+                                        SubcomposeAsyncImage(
+                                            model = ImageRequest.Builder(LocalContext.current)
+                                                .data(img.url)
+                                                .setParameter("retry", retryNonce, memoryCacheKey = null)
+                                                .crossfade(true)
+                                                .build(),
+                                            imageLoader = imageLoader,
+                                            contentDescription = img.alt,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                        ) {
+                                            when (painter.state) {
+                                                is AsyncImagePainter.State.Loading -> {
+                                                    Box(
+                                                        modifier = Modifier.fillMaxSize(),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(22.dp),
+                                                            strokeWidth = 2.dp
+                                                        )
+                                                    }
+                                                }
+                                                is AsyncImagePainter.State.Error -> {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .clickable { retryNonce++ },
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Refresh,
+                                                            contentDescription = "Повторить загрузку",
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            modifier = Modifier.size(24.dp)
+                                                        )
+                                                    }
+                                                }
+                                                else -> {
+                                                    SubcomposeAsyncImageContent(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .clickable { onImageClick(img) }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    repeat(3 - rowImgs.size) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(6.dp))
         }
     }
 }
