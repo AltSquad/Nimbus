@@ -1,6 +1,7 @@
 package app.altsquad.gemini.network
 
 import app.altsquad.gemini.data.ChatMessage
+import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.NetworkDebugLog
 import app.altsquad.gemini.data.RealUsageLimits
@@ -201,6 +202,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val _isSessionReady = MutableStateFlow(false)
     val isSessionReady: StateFlow<Boolean> = _isSessionReady.asStateFlow()
 
+    private val _isGuestSession = MutableStateFlow(false)
+    val isGuestSession: StateFlow<Boolean> = _isGuestSession.asStateFlow()
+
     private val _availableModels = MutableStateFlow<List<DiscoveredModel>>(DEFAULT_FALLBACK_MODELS)
     val availableModels: StateFlow<List<DiscoveredModel>> = _availableModels.asStateFlow()
 
@@ -238,11 +242,16 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val lastCookieRotationMs = AtomicLong(0L)
     private val contextTokens = ConcurrentHashMap<String, String>()
 
-    suspend fun initSession(): Result<String?> = withContext(Dispatchers.IO) {
+    suspend fun initSession(allowGuest: Boolean = true): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
-            if (cookieVault.getAllCookies().isEmpty() || !cookieVault.hasSession()) {
+            val guestRequested = cookieVault.isGuestMode() || cookieVault.getAllCookies().isEmpty() || !cookieVault.hasSession()
+            if (guestRequested && !allowGuest) {
                 _isSessionReady.value = false
+                _isGuestSession.value = false
                 throw GeminiAuthException("Куки сессии отсутствуют. Выполните вход в аккаунт Google.")
+            }
+            if (guestRequested) {
+                cookieJar.clear()
             }
 
             val request = Request.Builder()
@@ -298,8 +307,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 }
 
                 val extractedAt = extractRegexGroup(REGEX_SNLM0E, body)
-                if (extractedAt.isNullOrBlank()) {
+                if (extractedAt.isNullOrBlank() && !guestRequested) {
                     _isSessionReady.value = false
+                    _isGuestSession.value = false
                     NetworkDebugLog.log(
                         tag = "InitSession",
                         method = "GET",
@@ -320,16 +330,25 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val extractedPushId = extractRegexGroup(REGEX_QKIAYE, body)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_PUSH_ID
                 val extractedThykhd = extractRegexGroup(REGEX_THYKHD, body).orEmpty()
-                val extractedEmail = extractRegexGroup(REGEX_OPEP7C, body)?.takeIf { it.isNotBlank() }
+                val extractedEmail = if (guestRequested) {
+                    null
+                } else {
+                    extractRegexGroup(REGEX_OPEP7C, body)?.takeIf { it.isNotBlank() }
+                }
 
-                snlm0e = extractedAt
+                snlm0e = if (guestRequested) null else extractedAt
                 bl = extractedBl
                 fSid = extractedFSid
                 hl = extractedHl
                 pushId = extractedPushId
                 thykhd = extractedThykhd
                 taskModeOnboarded = false
+                _isGuestSession.value = guestRequested
                 _accountEmail.value = extractedEmail
+                if (guestRequested) {
+                    _hasProSubscription.value = false
+                    _supportsPersonalIntelligence.value = false
+                }
                 _isSessionReady.value = true
 
                 NetworkDebugLog.log(
@@ -474,14 +493,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     val hash = row.strAt(0)?.takeIf { it.isNotBlank() } ?: continue
                     if (!seenHashes.add(hash)) continue
 
-                    val displayName = row.strAt(11)?.takeIf { it.isNotBlank() } ?: continue
+                    val rawDisplayName = row.strAt(11)?.takeIf { it.isNotBlank() }
+                        ?: row.strAt(19)?.takeIf { it.isNotBlank() }
+                        ?: continue
+                    val displayName = cleanModelTitle(rawDisplayName)
                     val description = row.strAt(12).orEmpty()
                     val modelNumber = row.intAt(17) ?: continue
 
                     val known = DEFAULT_FALLBACK_MODELS.firstOrNull { it.hash == hash }
                     val id = known?.id ?: buildModelId(displayName, hash)
                     val tierCode = known?.tierCode ?: 1
-                    val shortName = known?.shortName ?: displayName
+                    val shortName = cleanModelTitle(known?.shortName ?: displayName)
                     val thinkingLevel = known?.thinkingLevel
                         ?: if (modelNumber == 3 || displayName.contains("pro", ignoreCase = true) ||
                             displayName.contains("think", ignoreCase = true)
@@ -766,7 +788,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val firstCandidate = candidates?.arrAt(0)
                 if (firstCandidate != null) {
                     val parsed = GeminiFrameParser.parseCandidate(firstCandidate)
-                    if (parsed.text.isNotEmpty() || parsed.generatedImages.isNotEmpty() || !parsed.thoughts.isNullOrEmpty() || parsed.canvasArtifact != null) {
+                    if (parsed.text.isNotEmpty() ||
+                        parsed.generatedImages.isNotEmpty() ||
+                        parsed.generatedVideos.isNotEmpty() ||
+                        !parsed.thoughts.isNullOrEmpty() ||
+                        parsed.canvasArtifact != null ||
+                        parsed.taskSteps.isNotEmpty() ||
+                        !parsed.taskStatus.isNullOrBlank()
+                    ) {
                         messages.add(
                             ChatMessage(
                                 id = parsed.rcid ?: "${rid ?: "${cid}_$index"}_model",
@@ -774,13 +803,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                 text = parsed.text,
                                 thoughts = parsed.thoughts,
                                 generatedImages = parsed.generatedImages,
+                                generatedVideos = parsed.generatedVideos,
                                 canvasArtifact = parsed.canvasArtifact,
                                 timestamp = baseTimestamp + 1L,
-                                isStreaming = false,
+                                isStreaming = !parsed.isComplete,
                                 isError = false,
                                 rcid = parsed.rcid,
                                 turnRid = rid,
-                                turnRcid = parsed.rcid
+                                turnRcid = parsed.rcid,
+                                taskStatus = parsed.taskStatus,
+                                taskSteps = parsed.taskSteps,
+                                browserUrl = parsed.browserUrl
                             )
                         )
                     }
@@ -802,6 +835,197 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             contextTokens.remove(cid)
             Unit
         }
+    }
+
+    suspend fun pinChat(cid: String, pinned: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payloadJson = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(cid))
+                    add(JsonPrimitive(pinned))
+                }
+            )
+            executeBatchRpc(RPC_PIN_CHAT, payloadJson)
+            Unit
+        }
+    }
+
+    suspend fun renameChat(cid: String, newTitle: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payloadJson = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(cid))
+                    add(JsonPrimitive(newTitle.trim()))
+                }
+            )
+            try {
+                executeBatchRpc(RPC_RENAME_CHAT, payloadJson)
+            } catch (_: Exception) {
+                executeBatchRpc(RPC_RENAME_CHAT_FALLBACK, payloadJson)
+            }
+            Unit
+        }
+    }
+
+    suspend fun listNotebooks(): Result<List<GeminiNotebook>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (nlmSnlm, nlmBl, nlmSid) = fetchNotebookSessionTokens()
+            val raw = executeNotebookBatchRpc(
+                rpcId = RPC_NLM_LIST_NOTEBOOKS,
+                payloadJson = "[null,1,null,[2]]",
+                snlm0e = nlmSnlm,
+                bl = nlmBl,
+                fSid = nlmSid
+            )
+            val parsed = mutableListOf<GeminiNotebook>()
+            val root = raw as? JsonArray
+            val listArr = root?.arrAt(0) ?: root
+            if (listArr != null) {
+                for (entryEl in listArr) {
+                    val entry = entryEl as? JsonArray ?: continue
+                    val title = entry.strAt(0)?.trim().orEmpty()
+                    val sourcesArr = entry.arrAt(1)
+                    val id = entry.strAt(2)?.trim().orEmpty()
+                    if (id.isNotEmpty()) {
+                        parsed.add(
+                            GeminiNotebook(
+                                id = id,
+                                title = title.ifEmpty { "Блокнот без названия" },
+                                sourceCount = sourcesArr?.size ?: 0,
+                                url = "https://notebooklm.google.com/notebook/$id"
+                            )
+                        )
+                    }
+                }
+            }
+            parsed
+        }
+    }
+
+    suspend fun createNotebook(title: String): Result<GeminiNotebook> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanTitle = title.trim().ifEmpty { "Новый блокнот" }
+            val (nlmSnlm, nlmBl, nlmSid) = fetchNotebookSessionTokens()
+            val payloadJson = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(cleanTitle))
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(buildJsonArray { add(JsonPrimitive(2)) })
+                    add(buildJsonArray { add(JsonPrimitive(1)) })
+                }
+            )
+            val raw = executeNotebookBatchRpc(
+                rpcId = RPC_NLM_CREATE_NOTEBOOK,
+                payloadJson = payloadJson,
+                snlm0e = nlmSnlm,
+                bl = nlmBl,
+                fSid = nlmSid
+            )
+            val arr = raw as? JsonArray
+            val createdId = arr?.strAt(2)?.takeIf { it.isNotBlank() }
+                ?: arr?.arrAt(0)?.strAt(2)?.takeIf { it.isNotBlank() }
+                ?: ""
+            if (createdId.isEmpty()) {
+                throw GeminiApiException("Не удалось получить идентификатор нового блокнота")
+            }
+            GeminiNotebook(
+                id = createdId,
+                title = cleanTitle,
+                sourceCount = 0,
+                url = "https://notebooklm.google.com/notebook/$createdId"
+            )
+        }
+    }
+
+    private fun fetchNotebookSessionTokens(): Triple<String, String?, String?> {
+        val req = Request.Builder()
+            .url("https://notebooklm.google.com/")
+            .get()
+            .header("User-Agent", CHROME_UA)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .build()
+        val html = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw GeminiApiException("NotebookLM вернул HTTP ${resp.code}", resp.code)
+            }
+            resp.body?.string().orEmpty()
+        }
+        val token = REGEX_SNLM0E.find(html)?.groupValues?.getOrNull(1)
+            ?.takeIf { it.isNotBlank() }
+            ?: throw GeminiAuthException("Не удалось авторизоваться в Блокнотах Google")
+        val bl = REGEX_CFB2H.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        val fSid = REGEX_FDRFJE.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: REGEX_FSID_FALLBACK.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        return Triple(token, bl, fSid)
+    }
+
+    private fun executeNotebookBatchRpc(
+        rpcId: String,
+        payloadJson: String,
+        snlm0e: String,
+        bl: String?,
+        fSid: String?
+    ): JsonElement {
+        val urlBuilder = "https://notebooklm.google.com/_/LabsTailwindUi/data/batchexecute"
+            .toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("rpcids", rpcId)
+            .addQueryParameter("source-path", "/")
+            .addQueryParameter("hl", "ru")
+            .addQueryParameter("_reqid", nextReqId().toString())
+            .addQueryParameter("rt", "c")
+        if (!bl.isNullOrBlank()) urlBuilder.addQueryParameter("bl", bl)
+        if (!fSid.isNullOrBlank()) urlBuilder.addQueryParameter("f.sid", fSid)
+
+        val fReq = json.encodeToString(
+            buildJsonArray {
+                add(
+                    buildJsonArray {
+                        add(
+                            buildJsonArray {
+                                add(JsonPrimitive(rpcId))
+                                add(JsonPrimitive(payloadJson))
+                                add(JsonNull)
+                                add(JsonPrimitive("generic"))
+                            }
+                        )
+                    }
+                )
+            }
+        )
+        val formBody = FormBody.Builder()
+            .add("f.req", fReq)
+            .add("at", snlm0e)
+            .build()
+        val request = Request.Builder()
+            .url(urlBuilder.build())
+            .post(formBody)
+            .header("User-Agent", CHROME_UA)
+            .header("Origin", "https://notebooklm.google.com")
+            .header("Referer", "https://notebooklm.google.com/")
+            .header("X-Same-Domain", "1")
+            .build()
+        val rawBody = httpClient.newCall(request).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            NetworkDebugLog.record(
+                tag = "NotebookRPC:$rpcId",
+                method = "POST",
+                url = request.url.toString(),
+                statusCode = resp.code,
+                requestSummary = payloadJson.take(180),
+                responseSnippet = bodyStr.take(600)
+            )
+            if (!resp.isSuccessful) {
+                throw GeminiApiException("Ошибка Блокнотов (HTTP ${resp.code})", resp.code)
+            }
+            bodyStr
+        }
+        val envelopes = GeminiFrameParser.parseAllEnvelopes(rawBody)
+        val wrb = envelopes.filterIsInstance<ParsedEnvelope.WrbFrame>()
+            .firstOrNull { it.rpcId == rpcId || it.rpcId == null }
+            ?: throw GeminiApiException("Пустой ответ от Блокнотов ($rpcId)")
+        return json.parseToJsonElement(wrb.payloadJson)
     }
 
     suspend fun stopGeneration(
@@ -910,18 +1134,22 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         personalIntelligenceEnabled: Boolean? = null,
         branchParentContext: Triple<String, String, String>? = null,
         branchTurnIndex: Int? = null,
-        branchAction: Int? = null
+        branchAction: Int? = null,
+        previousTurnCount: Int = 0
     ): Flow<StreamChunk> = flow {
         ensureSessionReady()
 
-        val isTaskMode = featureMode == 40
+        val isGuest = _isGuestSession.value || snlm0e.isNullOrBlank()
+        val isTaskMode = !isGuest && featureMode == 40
         if (isTaskMode) {
             ensureTaskModeOnboarding()
         }
-        val effectiveTempChat = if (isTaskMode) false else isTemporaryChat
+        val effectiveTempChat = if (isTaskMode || isGuest) false else isTemporaryChat
 
         val activeAt = snlm0e
-            ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
+        if (!isGuest && activeAt.isNullOrBlank()) {
+            throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
+        }
         val activeModel = model ?: _availableModels.value.firstOrNull() ?: DEFAULT_FALLBACK_MODELS.first()
         val effectiveThinkingLevel = if (isTaskMode) 1 else (thinkingLevelOverride ?: activeModel.thinkingLevel)
         val reqUuidUpper = UUID.randomUUID().toString().uppercase(Locale.US)
@@ -937,14 +1165,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             innerHexUuid = innerHexUuid,
             reqUuidUpper = reqUuidUpper,
             model = activeModel,
-            uploadedAttachments = uploadedAttachments,
+            uploadedAttachments = if (isGuest) emptyList() else uploadedAttachments,
             isTemporaryChat = effectiveTempChat,
-            featureMode = featureMode,
+            featureMode = if (isGuest) null else featureMode,
             effectiveThinkingLevel = effectiveThinkingLevel,
-            personalIntelligenceEnabled = personalIntelligenceEnabled,
+            personalIntelligenceEnabled = if (isGuest) null else personalIntelligenceEnabled,
             branchParentContext = branchParentContext,
             branchTurnIndex = branchTurnIndex,
-            branchAction = branchAction
+            branchAction = branchAction,
+            previousTurnCount = previousTurnCount
         )
 
         val fReq = json.encodeToString(
@@ -955,16 +1184,19 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         )
 
         val url = buildStreamGenerateUrl()
-        val formBody = FormBody.Builder()
-            .add("at", activeAt)
+        val formBuilder = FormBody.Builder()
             .add("f.req", fReq)
-            .build()
+        if (!activeAt.isNullOrBlank()) {
+            formBuilder.add("at", activeAt)
+        }
+        val formBody = formBuilder.build()
 
         val modelHeader = buildModelExtHeader(
             model = activeModel,
             isTemporaryChat = effectiveTempChat,
             effectiveThinkingLevel = effectiveThinkingLevel,
-            isTaskMode = isTaskMode
+            isTaskMode = isTaskMode,
+            isGuest = isGuest
         )
         val request = Request.Builder()
             .url(url)
@@ -1138,30 +1370,58 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 )
 
                 val pollCid = lastCid
-                if (lastAsyncRunning && lastText.isBlank() && !pollCid.isNullOrBlank()) {
-                    for (attempt in 1..15) {
+                val isVideoMode = featureMode == 11
+                if (!isGuest && (isTaskMode || isVideoMode || lastAsyncRunning) && !emittedComplete && !pollCid.isNullOrBlank()) {
+                    var lastPolledSignature = ""
+                    for (attempt in 1..120) {
                         currentCoroutineContext().ensureActive()
-                        delay(2000L)
+                        delay(if (isVideoMode) 5000L else 3000L)
                         val history = loadChatMessages(pollCid).getOrNull().orEmpty()
-                        val latestAssistant = history.lastOrNull()?.takeIf { !it.isUser && it.text.isNotBlank() }
-                        if (latestAssistant != null) {
+                        val latestAssistant = history.lastOrNull { !it.isUser } ?: continue
+                        val done = !latestAssistant.isStreaming || latestAssistant.generatedVideos.isNotEmpty()
+                        val signature = "${latestAssistant.text.length}|${latestAssistant.thoughts?.length ?: 0}|${latestAssistant.taskSteps.size}|${latestAssistant.generatedVideos.size}|${latestAssistant.taskStatus.orEmpty()}|${latestAssistant.browserUrl.orEmpty()}|$done"
+                        if (signature != lastPolledSignature) {
+                            lastPolledSignature = signature
                             val polledChunk = StreamChunk(
                                 text = latestAssistant.text,
                                 thoughts = latestAssistant.thoughts,
                                 cid = pollCid,
-                                rid = lastRid,
+                                rid = latestAssistant.turnRid ?: lastRid,
                                 rcid = latestAssistant.rcid ?: lastRcid,
                                 controlToken = lastControlToken,
-                                isAsyncTaskRunning = false,
+                                isAsyncTaskRunning = !done,
                                 generatedImages = latestAssistant.generatedImages,
+                                generatedVideos = latestAssistant.generatedVideos,
                                 canvasArtifact = latestAssistant.canvasArtifact,
-                                isComplete = true
+                                taskStatus = latestAssistant.taskStatus ?: when {
+                                    !done && isVideoMode -> "Генерация видео (Veo)..."
+                                    !done && isTaskMode -> "Выполнение задачи..."
+                                    else -> null
+                                },
+                                taskSteps = latestAssistant.taskSteps,
+                                browserUrl = latestAssistant.browserUrl,
+                                isComplete = done
                             )
-                            lastText = latestAssistant.text
+                            if (latestAssistant.text.isNotBlank()) {
+                                lastText = latestAssistant.text
+                            }
                             lastEmittedChunk = polledChunk
-                            emittedAnyContent = true
-                            emittedComplete = true
+                            if (latestAssistant.text.isNotBlank() ||
+                                latestAssistant.generatedImages.isNotEmpty() ||
+                                latestAssistant.generatedVideos.isNotEmpty() ||
+                                latestAssistant.canvasArtifact != null ||
+                                latestAssistant.taskSteps.isNotEmpty() ||
+                                !latestAssistant.thoughts.isNullOrBlank()
+                            ) {
+                                emittedAnyContent = true
+                            }
                             emit(polledChunk)
+                            if (done) {
+                                emittedComplete = true
+                                break
+                            }
+                        } else if (done) {
+                            emittedComplete = true
                             break
                         }
                     }
@@ -1203,14 +1463,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         cookieJar.clear()
         _accountEmail.value = null
         _isSessionReady.value = false
+        _isGuestSession.value = false
         _hasProSubscription.value = false
         _supportsPersonalIntelligence.value = false
         _availableModels.value = DEFAULT_FALLBACK_MODELS
     }
 
     private suspend fun ensureSessionReady() {
-        if (!_isSessionReady.value || snlm0e.isNullOrBlank()) {
-            initSession().getOrThrow()
+        if (!_isSessionReady.value || (!_isGuestSession.value && snlm0e.isNullOrBlank())) {
+            initSession(allowGuest = true).getOrThrow()
         }
     }
 
@@ -1297,8 +1558,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         hlOverride: String? = null
     ): JsonElement {
         ensureSessionReady()
+        val isGuest = _isGuestSession.value || snlm0e.isNullOrBlank()
         val activeAt = snlm0e
-            ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
+        if (!isGuest && activeAt.isNullOrBlank()) {
+            throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
+        }
 
         val url = buildBatchExecuteUrl(rpcId, sourcePath = sourcePath, hlOverride = hlOverride)
         val fReq = json.encodeToString(
@@ -1318,10 +1582,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             }
         )
 
-        val formBody = FormBody.Builder()
-            .add("at", activeAt)
+        val formBuilder = FormBody.Builder()
             .add("f.req", fReq)
-            .build()
+        if (!activeAt.isNullOrBlank()) {
+            formBuilder.add("at", activeAt)
+        }
+        val formBody = formBuilder.build()
 
         val request = Request.Builder()
             .url(url)
@@ -1453,7 +1719,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         personalIntelligenceEnabled: Boolean?,
         branchParentContext: Triple<String, String, String>? = null,
         branchTurnIndex: Int? = null,
-        branchAction: Int? = null
+        branchAction: Int? = null,
+        previousTurnCount: Int = 0
     ): JsonArray {
         val slots = Array<JsonElement>(99) { JsonNull }
         val isTaskMode = featureMode == 40
@@ -1474,6 +1741,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             JsonNull
         }
 
+        val isVideoMode = featureMode == 11
         slots[0] = buildJsonArray {
             add(JsonPrimitive(prompt))
             add(JsonPrimitive(0))
@@ -1482,37 +1750,86 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             add(JsonNull)
             add(JsonNull)
             add(JsonPrimitive(0))
+            if (isVideoMode) {
+                add(JsonNull)
+                add(JsonNull)
+                add(
+                    buildJsonArray {
+                        repeat(6) { add(JsonNull) }
+                        add(
+                            buildJsonArray {
+                                add(
+                                    buildJsonArray {
+                                        add(JsonNull)
+                                        add(JsonNull)
+                                        add(JsonNull)
+                                        add(JsonPrimitive(1))
+                                    }
+                                )
+                            }
+                        )
+                    }
+                )
+            }
         }
         slots[1] = buildJsonArray { add(JsonPrimitive(hl)) }
-        slots[2] = buildJsonArray {
-            add(JsonPrimitive(cid ?: ""))
-            add(JsonPrimitive(rid ?: ""))
-            add(JsonPrimitive(rcid ?: ""))
-            add(JsonNull)
-            add(JsonNull)
-            add(JsonNull)
-            add(JsonNull)
-            add(JsonNull)
-            add(JsonNull)
-            add(JsonPrimitive(contextToken ?: ""))
+        if (branchAction != null && branchParentContext != null) {
+            slots[2] = buildJsonArray {
+                add(JsonPrimitive(branchParentContext.first))
+                add(JsonPrimitive(branchParentContext.second))
+                add(JsonPrimitive(branchParentContext.third))
+                repeat(6) { add(JsonNull) }
+                add(JsonPrimitive(""))
+            }
+        } else if (!cid.isNullOrBlank()) {
+            if (!contextToken.isNullOrBlank()) {
+                slots[2] = JsonNull
+                slots[71] = buildJsonArray {
+                    add(JsonPrimitive(cid))
+                    repeat(6) { add(JsonNull) }
+                    add(JsonPrimitive(if (isTemporaryChat) "" else contextToken))
+                }
+            } else {
+                slots[2] = buildJsonArray {
+                    add(JsonPrimitive(cid))
+                    add(JsonPrimitive(rid ?: ""))
+                    add(JsonPrimitive(rcid ?: ""))
+                    repeat(6) { add(JsonNull) }
+                    add(JsonPrimitive(""))
+                }
+            }
         }
         slots[4] = JsonPrimitive(innerHexUuid)
-        slots[6] = buildJsonArray { add(JsonPrimitive(1)) }
+        slots[6] = buildJsonArray { add(JsonPrimitive(0)) }
         slots[7] = JsonPrimitive(1)
         slots[10] = JsonPrimitive(1)
         slots[11] = JsonPrimitive(0)
         slots[17] = buildJsonArray {
-            add(buildJsonArray { add(JsonPrimitive(0)) })
+            add(buildJsonArray { add(JsonPrimitive((branchTurnIndex ?: previousTurnCount).coerceAtLeast(0))) })
         }
         slots[18] = JsonPrimitive(0)
         slots[27] = JsonPrimitive(1)
-        slots[30] = buildJsonArray { add(JsonPrimitive(4)) }
+        slots[30] = buildJsonArray {
+            add(JsonPrimitive(4))
+            add(JsonPrimitive(16))
+            add(JsonPrimitive(19))
+        }
         slots[41] = buildJsonArray { add(JsonPrimitive(1)) }
         slots[45] = if (isTaskMode) JsonNull else if (isTemporaryChat) JsonPrimitive(1) else JsonNull
-        slots[49] = if (isTaskMode) JsonPrimitive(40) else if (featureMode != null) JsonPrimitive(featureMode) else JsonNull
+        slots[49] = if (isTaskMode) JsonPrimitive(40) else JsonPrimitive(featureMode ?: 0)
         slots[53] = JsonPrimitive(0)
-        slots[54] = JsonNull
-        slots[55] = JsonNull
+        slots[54] = if (featureMode == 1) {
+            buildJsonArray {
+                add(buildJsonArray { add(buildJsonArray { add(buildJsonArray { add(buildJsonArray { add(JsonPrimitive(1)) }) }) }) })
+            }
+        } else {
+            JsonNull
+        }
+        slots[55] = when (featureMode) {
+            11 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(16)) }) }
+            1 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(1)) }) }
+            else -> JsonNull
+        }
         slots[59] = JsonPrimitive(reqUuidUpper)
         slots[61] = buildJsonArray {}
         slots[67] = if (!isTemporaryChat && personalIntelligenceEnabled != null) {
@@ -1520,7 +1837,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         } else {
             JsonNull
         }
-        slots[68] = if (isTemporaryChat && !isTaskMode) JsonPrimitive(2) else JsonPrimitive(1)
+        slots[68] = JsonPrimitive(1)
         slots[79] = JsonPrimitive(modelMode)
         slots[80] = if (isTaskMode) {
             JsonPrimitive(1)
@@ -1530,18 +1847,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         if (isTaskMode) {
             slots[83] = JsonPrimitive(1)
         }
+        slots[98] = JsonPrimitive(1)
 
         if (branchAction != null && branchParentContext != null) {
-            slots[2] = buildJsonArray {
-                add(JsonPrimitive(branchParentContext.first))
-                add(JsonPrimitive(branchParentContext.second))
-                add(JsonPrimitive(branchParentContext.third))
-                repeat(6) { add(JsonNull) }
-                add(JsonPrimitive(""))
-            }
-            slots[17] = buildJsonArray {
-                add(buildJsonArray { add(JsonPrimitive(branchTurnIndex ?: 0)) })
-            }
             slots[71] = JsonNull
             slots[72] = JsonPrimitive(branchAction)
             if (branchAction == 5) {
@@ -1558,30 +1866,18 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     }
 
     private fun buildBaseExtHeader(): String {
+        val isGuest = _isGuestSession.value || snlm0e.isNullOrBlank()
+        val caps = if (isGuest) listOf(4, 6, 16, 19, 20) else listOf(4, 5, 6, 8, 16, 19, 20)
         return json.encodeToString(
             buildJsonArray {
                 add(JsonPrimitive(1))
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(buildJsonArray {
-                    add(JsonPrimitive(4))
-                    add(JsonPrimitive(5))
-                    add(JsonPrimitive(6))
-                    add(JsonPrimitive(8))
-                })
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
-                add(JsonNull)
+                repeat(7) { add(JsonNull) }
+                add(buildJsonArray { caps.forEach { add(JsonPrimitive(it)) } })
+                repeat(7) { add(JsonNull) }
                 add(JsonPrimitive(clientUuid))
+                bl?.takeIf { it.isNotBlank() }?.let { b ->
+                    add(buildJsonArray { add(JsonPrimitive(b)) })
+                }
             }
         )
     }
@@ -1590,9 +1886,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         model: DiscoveredModel,
         isTemporaryChat: Boolean,
         effectiveThinkingLevel: Int?,
-        isTaskMode: Boolean = false
+        isTaskMode: Boolean = false,
+        isGuest: Boolean = false
     ): String {
         val modelMode = model.modelNumber.takeIf { it > 0 } ?: 1
+        val caps = if (isGuest) {
+            listOf(4, 6, 16, 19, 20)
+        } else {
+            listOf(4, 5, 6, 8, 16, 19, 20, 4, 5, 6, 8, 16, 19, 20)
+        }
         return json.encodeToString(
             buildJsonArray {
                 add(JsonPrimitive(1))
@@ -1602,23 +1904,28 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(if (model.hash.isNotBlank()) JsonPrimitive(model.hash) else JsonNull)
                 add(JsonNull)
                 add(JsonNull)
-                add(JsonPrimitive(if (isTaskMode) 0 else if (isTemporaryChat) 1 else 0))
-                add(buildJsonArray {
-                    add(JsonPrimitive(4))
-                    add(JsonPrimitive(5))
-                    add(JsonPrimitive(6))
-                    add(JsonPrimitive(8))
-                })
+                add(JsonPrimitive(if (isTaskMode || isGuest) 0 else if (isTemporaryChat) 1 else 0))
+                add(buildJsonArray { caps.forEach { add(JsonPrimitive(it)) } })
                 add(JsonNull)
                 add(JsonNull)
-                add(JsonPrimitive(model.tierCode))
+                add(JsonPrimitive(if (isGuest) 1 else model.tierCode))
                 add(JsonNull)
                 add(JsonNull)
                 add(JsonPrimitive(if (isTaskMode) modelMode else model.modelNumber))
                 add(if (isTaskMode) JsonPrimitive(1) else (effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull))
                 add(JsonPrimitive(clientUuid))
+                bl?.takeIf { it.isNotBlank() }?.let { b ->
+                    add(buildJsonArray { add(JsonPrimitive(b)) })
+                }
             }
         )
+    }
+
+    private fun cleanModelTitle(raw: String): String {
+        val stripped = raw.trim()
+            .replace(Regex("^Gemini\s+", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return stripped.ifEmpty { raw.trim() }
     }
 
     private fun buildBatchExecuteUrl(
@@ -1741,6 +2048,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_WRITE_PREFS = "L5adhe"
         private const val RPC_STOP_GENERATION = "NkpXw"
         private const val RPC_CLEAR_UNREAD = "MUAZcd"
+        private const val RPC_PIN_CHAT = "aPya6c"
+        private const val RPC_RENAME_CHAT = "Jy2u3c"
+        private const val RPC_RENAME_CHAT_FALLBACK = "RcZs5d"
+        private const val RPC_NLM_LIST_NOTEBOOKS = "wXbhsf"
+        private const val RPC_NLM_CREATE_NOTEBOOK = "CCqFvf"
 
         private const val MIN_VALID_USAGE_EPOCH_SEC = 1_700_000_000L
         private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L
@@ -1759,41 +2071,41 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 id = "auto",
                 hash = "cf41b0e0dd7d53e5",
                 displayName = "Авто",
-                description = "Адаптируется к вашим потребностям",
+                description = "",
                 modelNumber = 6,
                 tierCode = 1,
                 thinkingLevel = null,
-                shortName = "Auto"
+                shortName = "Авто"
             ),
             DiscoveredModel(
-                id = "hydrogen",
-                hash = "fbb127bbb056c959",
-                displayName = "Повседневные дела",
-                description = "4 Hydrogen",
+                id = "flash",
+                hash = "56fdd199312815e2",
+                displayName = "3.8 Flash",
+                description = "",
                 modelNumber = 1,
                 tierCode = 1,
                 thinkingLevel = null,
-                shortName = "Hydrogen"
+                shortName = "3.8 Flash"
             ),
             DiscoveredModel(
-                id = "neon",
+                id = "pro",
                 hash = "e6fa609c3fa255c0",
-                displayName = "Глубокий анализ",
-                description = "4 Neon",
+                displayName = "3.1 Pro",
+                description = "",
                 modelNumber = 3,
                 tierCode = 2,
                 thinkingLevel = 1,
-                shortName = "Neon"
+                shortName = "3.1 Pro"
             ),
             DiscoveredModel(
-                id = "carbon",
+                id = "argon",
                 hash = "95a4c0abcba24364",
-                displayName = "Код и сложные задачи",
-                description = "4 Carbon",
+                displayName = "4 Argon",
+                description = "",
                 modelNumber = 8,
                 tierCode = 2,
                 thinkingLevel = 2,
-                shortName = "Carbon"
+                shortName = "4 Argon"
             )
         )
 

@@ -6,6 +6,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebStorage
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -71,7 +72,8 @@ fun AuthWebViewScreen(
     canNavigateBack: Boolean,
     onNavigateBack: () -> Unit,
     onCookiesCaptured: (Map<String, String>) -> Unit,
-    onImportRawCookies: (String) -> String?
+    onImportRawCookies: (String) -> String?,
+    onContinueAsGuest: () -> Unit = {}
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val tabs = listOf("Вход через Google", "Импорт кук")
@@ -86,7 +88,7 @@ fun AuthWebViewScreen(
                     ) {
                         GeminiSparkle(size = 20.dp)
                         Text(
-                            text = "Вход в Gemini",
+                            text = "Вход в Nimbus",
                             style = MaterialTheme.typography.titleMedium
                         )
                     }
@@ -137,6 +139,7 @@ fun AuthWebViewScreen(
             if (selectedTab == 0) {
                 GoogleWebViewAuthTab(
                     onCookiesCaptured = onCookiesCaptured,
+                    onContinueAsGuest = onContinueAsGuest,
                     modifier = Modifier.weight(1f)
                 )
             } else {
@@ -153,6 +156,7 @@ fun AuthWebViewScreen(
 @Composable
 private fun GoogleWebViewAuthTab(
     onCookiesCaptured: (Map<String, String>) -> Unit,
+    onContinueAsGuest: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var isLoading by remember { mutableStateOf(true) }
@@ -251,7 +255,15 @@ private fun GoogleWebViewAuthTab(
                             }
                         }
 
-                        loadUrl(GOOGLE_LOGIN_URL)
+                        clearCache(true)
+                        clearHistory()
+                        WebStorage.getInstance().deleteAllData()
+                        cm.removeAllCookies {
+                            cm.flush()
+                            post {
+                                loadUrl(GOOGLE_LOGIN_URL)
+                            }
+                        }
                     }
                 }
             )
@@ -296,6 +308,12 @@ private fun GoogleWebViewAuthTab(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Я вошёл, забрать сессию")
+                }
+                androidx.compose.material3.TextButton(
+                    onClick = onContinueAsGuest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Продолжить без аккаунта")
                 }
             }
         }

@@ -1,6 +1,9 @@
 package app.altsquad.gemini.viewmodel
 
 import android.app.Application
+import android.graphics.Bitmap
+import java.io.File
+import java.io.FileOutputStream
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -10,10 +13,14 @@ import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.ChatAttachment
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
+import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.MemoryExportBundle
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import app.altsquad.gemini.data.RealUsageLimits
+import app.altsquad.gemini.data.SavedAccount
 import app.altsquad.gemini.data.UsageStats
 import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.network.GeminiApiException
@@ -55,7 +62,10 @@ data class GeminiUiState(
     val isInitializing: Boolean = false,
     val isSyncingChats: Boolean = false,
     val isSessionReady: Boolean = false,
+    val isGuestMode: Boolean = false,
     val accountEmail: String? = null,
+    val savedAccounts: List<SavedAccount> = emptyList(),
+    val activeAccountId: String? = null,
     val sessions: List<ChatSession> = emptyList(),
     val activeSessionId: String? = null,
     val temporarySession: ChatSession? = null,
@@ -74,6 +84,9 @@ data class GeminiUiState(
     val isLoadingUsageLimits: Boolean = false,
     val supportsPersonalIntelligence: Boolean = true,
     val replyingToMessage: ChatMessage? = null,
+    val replyingToQuote: String? = null,
+    val notebooks: List<GeminiNotebook> = emptyList(),
+    val isLoadingNotebooks: Boolean = false,
     val editingMessage: ChatMessage? = null,
     val snackbarMessage: String? = null,
     val canNavigateBackFromAuth: Boolean = false
@@ -125,12 +138,26 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     private fun observeClientFlows() {
         viewModelScope.launch {
             webClient.accountEmail.collect { email ->
-                _uiState.update { it.copy(accountEmail = email) }
+                if (!email.isNullOrBlank() && !cookieVault.isGuestMode()) {
+                    cookieVault.updateActiveAccountEmail(email)
+                }
+                _uiState.update {
+                    it.copy(
+                        accountEmail = email,
+                        savedAccounts = cookieVault.getSavedAccounts(),
+                        activeAccountId = cookieVault.getActiveAccountId()
+                    )
+                }
             }
         }
         viewModelScope.launch {
             webClient.isSessionReady.collect { ready ->
                 _uiState.update { it.copy(isSessionReady = ready) }
+            }
+        }
+        viewModelScope.launch {
+            webClient.isGuestSession.collect { guest ->
+                _uiState.update { it.copy(isGuestMode = guest) }
             }
         }
         viewModelScope.launch {
@@ -171,10 +198,13 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             val loadedUsageStats = localChatStore.loadUsageStats()
 
             val hasSession = cookieVault.hasSession()
+            val isGuest = cookieVault.isGuestMode()
+            val savedAccounts = cookieVault.getSavedAccounts()
+            val activeAccountId = cookieVault.getActiveAccountId()
             val initialSessionId = loadedSessions.firstOrNull()?.id
 
-            val targetScreen = if (!hasSession) AppScreen.AUTH else AppScreen.CHAT
-            val shouldStartNewChat = hasSession && pendingAssistantNewChat
+            val targetScreen = if (hasSession || isGuest) AppScreen.CHAT else AppScreen.AUTH
+            val shouldStartNewChat = (hasSession || isGuest) && pendingAssistantNewChat
             pendingAssistantNewChat = false
             isBootstrapped = true
 
@@ -184,7 +214,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     usageStats = loadedUsageStats,
                     sessions = loadedSessions,
                     activeSessionId = initialSessionId,
-                    isTemporaryChat = loadedSettings.defaultTemporaryChat,
+                    isGuestMode = isGuest,
+                    savedAccounts = savedAccounts,
+                    activeAccountId = activeAccountId,
+                    isTemporaryChat = if (isGuest) false else loadedSettings.defaultTemporaryChat,
                     thinkingLevelOverride = loadedSettings.defaultThinkingLevel,
                     screen = targetScreen,
                     canNavigateBackFromAuth = false
@@ -195,17 +228,20 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             if (hasSession) {
-                initializeRemoteSession()
+                syncWebViewCookiesFromVault()
+                initializeRemoteSession(allowGuest = false)
                 startAutoCookieRotationIfNeeded()
+            } else if (isGuest) {
+                initializeRemoteSession(allowGuest = true)
             }
         }
     }
 
-    private fun initializeRemoteSession() {
+    private fun initializeRemoteSession(allowGuest: Boolean = true) {
         viewModelScope.launch {
             _uiState.update { it.copy(isInitializing = true) }
 
-            val initResult = webClient.initSession()
+            val initResult = webClient.initSession(allowGuest = allowGuest)
             if (initResult.isFailure) {
                 val err = initResult.exceptionOrNull()
                 val msg = when (err) {
@@ -221,6 +257,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
+            val isGuest = webClient.isGuestSession.value
             val modelsResult = webClient.discoverModels()
             if (modelsResult.isSuccess) {
                 val discovered = modelsResult.getOrDefault(emptyList())
@@ -229,13 +266,27 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         ?: discovered.firstOrNull()
                     state.copy(
                         availableModels = discovered,
-                        selectedModel = resolved
+                        selectedModel = resolved,
+                        isGuestMode = isGuest,
+                        savedAccounts = cookieVault.getSavedAccounts(),
+                        activeAccountId = cookieVault.getActiveAccountId()
                     )
                 }
             }
 
-            refreshUsageLimits()
-            syncChatsInternal()
+            if (!isGuest) {
+                refreshUsageLimits()
+                syncChatsInternal()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        realUsageLimits = null,
+                        hasProSubscription = false,
+                        isTaskMode = false,
+                        isTemporaryChat = false
+                    )
+                }
+            }
             _uiState.update { it.copy(isInitializing = false) }
         }
     }
@@ -286,16 +337,25 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             showSnackbar("Не найден основной cookie сессии (__Secure-1PSID).")
             return
         }
-        cookieVault.saveCookies(cookies)
+        stopGeneration()
+        val account = cookieVault.upsertAccount(cookies, email = null)
+        syncWebViewCookiesFromVault()
         webClient.resetSession()
         _uiState.update {
             it.copy(
                 screen = AppScreen.CHAT,
                 canNavigateBackFromAuth = false,
-                snackbarMessage = "Вход выполнен, загружаем сессию..."
+                isGuestMode = false,
+                savedAccounts = cookieVault.getSavedAccounts(),
+                activeAccountId = account.id,
+                sessions = emptyList(),
+                activeSessionId = null,
+                temporarySession = null,
+                realUsageLimits = null,
+                snackbarMessage = "Аккаунт добавлен, загружаем сессию..."
             )
         }
-        initializeRemoteSession()
+        initializeRemoteSession(allowGuest = false)
         startAutoCookieRotationIfNeeded()
     }
 
@@ -307,18 +367,197 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         if (parsed[CookieVault.PRIMARY_SESSION_COOKIE].isNullOrBlank()) {
             return "Отсутствует обязательный cookie __Secure-1PSID."
         }
-        cookieVault.saveCookies(parsed)
+        stopGeneration()
+        val account = cookieVault.upsertAccount(parsed, email = null)
+        syncWebViewCookiesFromVault()
         webClient.resetSession()
         _uiState.update {
             it.copy(
                 screen = AppScreen.CHAT,
                 canNavigateBackFromAuth = false,
+                isGuestMode = false,
+                savedAccounts = cookieVault.getSavedAccounts(),
+                activeAccountId = account.id,
+                sessions = emptyList(),
+                activeSessionId = null,
+                temporarySession = null,
+                realUsageLimits = null,
                 snackbarMessage = "Импортировано кук: ${parsed.size}"
             )
         }
-        initializeRemoteSession()
+        initializeRemoteSession(allowGuest = false)
         startAutoCookieRotationIfNeeded()
         return null
+    }
+
+    fun switchToAccount(accountId: String) {
+        if (accountId == cookieVault.getActiveAccountId() && !_uiState.value.isGuestMode) {
+            return
+        }
+        stopGeneration()
+        if (!cookieVault.switchToAccount(accountId)) {
+            showSnackbar("Не удалось переключиться на выбранный аккаунт")
+            return
+        }
+        syncWebViewCookiesFromVault()
+        webClient.resetSession()
+        val target = cookieVault.getSavedAccounts().firstOrNull { it.id == accountId }
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.CHAT,
+                isGuestMode = false,
+                accountEmail = target?.email?.takeIf { e -> e.isNotBlank() },
+                savedAccounts = cookieVault.getSavedAccounts(),
+                activeAccountId = accountId,
+                sessions = emptyList(),
+                activeSessionId = null,
+                temporarySession = null,
+                realUsageLimits = null,
+                hasProSubscription = false,
+                isTaskMode = false,
+                replyingToMessage = null,
+                replyingToQuote = null,
+                editingMessage = null,
+                snackbarMessage = "Переключение на ${target?.label ?: "аккаунт"}..."
+            )
+        }
+        initializeRemoteSession(allowGuest = false)
+        startAutoCookieRotationIfNeeded()
+    }
+
+    fun enterGuestMode() {
+        stopGeneration()
+        cookieRotationJob?.cancel()
+        cookieVault.enterGuestMode()
+        clearWebViewSessionData()
+        webClient.resetSession()
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.CHAT,
+                canNavigateBackFromAuth = false,
+                isGuestMode = true,
+                accountEmail = null,
+                savedAccounts = cookieVault.getSavedAccounts(),
+                activeAccountId = null,
+                hasProSubscription = false,
+                realUsageLimits = null,
+                isLoadingUsageLimits = false,
+                isTaskMode = false,
+                isTemporaryChat = false,
+                temporarySession = null,
+                selectedToolMode = null,
+                pendingAttachments = emptyList(),
+                replyingToMessage = null,
+                replyingToQuote = null,
+                editingMessage = null,
+                sessions = emptyList(),
+                activeSessionId = null,
+                snackbarMessage = "Гостевой режим без аккаунта"
+            )
+        }
+        initializeRemoteSession(allowGuest = true)
+    }
+
+    fun removeAccount(accountId: String) {
+        stopGeneration()
+        val wasActive = accountId == cookieVault.getActiveAccountId()
+        val nextActiveId = cookieVault.removeAccount(accountId)
+        val remaining = cookieVault.getSavedAccounts()
+        if (!wasActive) {
+            _uiState.update {
+                it.copy(
+                    savedAccounts = remaining,
+                    activeAccountId = nextActiveId,
+                    snackbarMessage = "Аккаунт удалён"
+                )
+            }
+            return
+        }
+        cookieRotationJob?.cancel()
+        clearWebViewSessionData()
+        webClient.resetSession()
+        if (nextActiveId != null) {
+            syncWebViewCookiesFromVault()
+            val nextAcc = remaining.firstOrNull { it.id == nextActiveId }
+            _uiState.update {
+                it.copy(
+                    screen = AppScreen.CHAT,
+                    isGuestMode = false,
+                    accountEmail = nextAcc?.email?.takeIf { e -> e.isNotBlank() },
+                    savedAccounts = remaining,
+                    activeAccountId = nextActiveId,
+                    sessions = emptyList(),
+                    activeSessionId = null,
+                    temporarySession = null,
+                    realUsageLimits = null,
+                    hasProSubscription = false,
+                    isTaskMode = false,
+                    replyingToMessage = null,
+                    replyingToQuote = null,
+                    editingMessage = null,
+                    snackbarMessage = "Выход выполнен. Активен ${nextAcc?.label ?: "следующий аккаунт"}"
+                )
+            }
+            initializeRemoteSession(allowGuest = false)
+            startAutoCookieRotationIfNeeded()
+        } else {
+            _uiState.update {
+                it.copy(
+                    screen = AppScreen.CHAT,
+                    canNavigateBackFromAuth = false,
+                    isGuestMode = true,
+                    isSessionReady = false,
+                    accountEmail = null,
+                    savedAccounts = emptyList(),
+                    activeAccountId = null,
+                    hasProSubscription = false,
+                    realUsageLimits = null,
+                    isLoadingUsageLimits = false,
+                    isTaskMode = false,
+                    isTemporaryChat = false,
+                    temporarySession = null,
+                    selectedToolMode = null,
+                    pendingAttachments = emptyList(),
+                    replyingToMessage = null,
+                    replyingToQuote = null,
+                    editingMessage = null,
+                    sessions = emptyList(),
+                    activeSessionId = null,
+                    snackbarMessage = "Вы вышли из аккаунта. Включён гостевой режим."
+                )
+            }
+            initializeRemoteSession(allowGuest = true)
+        }
+    }
+
+    private fun clearWebViewSessionData() {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+            WebStorage.getInstance().deleteAllData()
+        }
+    }
+
+    private fun syncWebViewCookiesFromVault() {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            val cookies = cookieVault.getAllCookies()
+            if (cookies.isNotEmpty()) {
+                val origins = listOf(
+                    "https://gemini.google.com",
+                    "https://www.google.com",
+                    "https://lh3.googleusercontent.com"
+                )
+                for (origin in origins) {
+                    for ((name, value) in cookies) {
+                        cm.setCookie(origin, "$name=$value; Path=/; Secure")
+                    }
+                }
+            }
+            cm.flush()
+        }
     }
 
     fun syncChats() {
@@ -355,8 +594,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             if (existing != null) {
                 existing.copy(
                     title = remote.title.ifBlank { existing.title },
-                    isPinned = existing.isPinned || remote.isPinned,
-                    isTaskMode = remote.isTaskMode || existing.isTaskMode,
+                    isPinned = remote.isPinned,
+                    isTaskMode = remote.isTaskMode,
                     hasUnreadUpdate = remote.hasUnreadUpdate,
                     updatedAt = maxOf(existing.updatedAt, remote.updatedAtMs)
                 )
@@ -537,12 +776,27 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun togglePinChat(sessionId: String) {
-        val exists = _uiState.value.sessions.any { it.id == sessionId }
-        if (!exists) return
+        val target = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return
+        val previousPinned = target.isPinned
+        val nextPinned = !previousPinned
         updateSession(sessionId) { session ->
-            session.copy(isPinned = !session.isPinned)
+            session.copy(isPinned = nextPinned)
         }
         viewModelScope.launch {
+            val remoteCid = target.cid?.takeIf { it.isNotBlank() }
+            if (remoteCid != null && !_uiState.value.isGuestMode) {
+                val res = webClient.pinChat(remoteCid, nextPinned)
+                if (res.isFailure) {
+                    updateSession(sessionId) { session ->
+                        session.copy(isPinned = previousPinned)
+                    }
+                    showSnackbar(
+                        res.exceptionOrNull()?.message
+                            ?: "Не удалось синхронизировать закрепление на сервере"
+                    )
+                    return@launch
+                }
+            }
             persistSessions()
         }
     }
@@ -550,13 +804,116 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     fun renameChat(sessionId: String, newTitle: String) {
         val trimmed = newTitle.trim()
         if (trimmed.isEmpty()) return
-        val exists = _uiState.value.sessions.any { it.id == sessionId }
-        if (!exists) return
+        val target = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return
+        val previousTitle = target.title
         updateSession(sessionId) { session ->
             session.copy(title = trimmed)
         }
         viewModelScope.launch {
+            val remoteCid = target.cid?.takeIf { it.isNotBlank() }
+            if (remoteCid != null && !_uiState.value.isGuestMode) {
+                val res = webClient.renameChat(remoteCid, trimmed)
+                if (res.isFailure) {
+                    updateSession(sessionId) { session ->
+                        session.copy(title = previousTitle)
+                    }
+                    showSnackbar(
+                        res.exceptionOrNull()?.message
+                            ?: "Не удалось переименовать чат на сервере"
+                    )
+                    return@launch
+                }
+            }
             persistSessions()
+        }
+    }
+
+    fun refreshNotebooks() {
+        if (_uiState.value.isGuestMode) {
+            showSnackbar("Блокноты доступны после входа в аккаунт Google")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingNotebooks = true) }
+            val result = webClient.listNotebooks()
+            result.onSuccess { list ->
+                _uiState.update { it.copy(notebooks = list, isLoadingNotebooks = false) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingNotebooks = false) }
+                showSnackbar(err.message ?: "Не удалось загрузить Блокноты")
+            }
+        }
+    }
+
+    fun createNotebook(title: String) {
+        if (_uiState.value.isGuestMode) {
+            showSnackbar("Блокноты доступны после входа в аккаунт Google")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingNotebooks = true) }
+            val result = webClient.createNotebook(title)
+            result.onSuccess { created ->
+                _uiState.update {
+                    it.copy(
+                        notebooks = listOf(created) + it.notebooks.filterNot { n -> n.id == created.id },
+                        isLoadingNotebooks = false
+                    )
+                }
+                showSnackbar("Блокнот «${created.title}» создан")
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingNotebooks = false) }
+                showSnackbar(err.message ?: "Не удалось создать блокнот")
+            }
+        }
+    }
+
+    fun addCameraBitmapAttachment(bitmap: Bitmap) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val outDir = File(getApplication<Application>().cacheDir, "camera_uploads").apply { mkdirs() }
+                val file = File(outDir, "photo_${System.currentTimeMillis()}.jpg")
+                FileOutputStream(file).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                }
+                val uri = Uri.fromFile(file)
+                val attachment = ChatAttachment(
+                    id = UUID.randomUUID().toString(),
+                    localUri = uri.toString(),
+                    fileName = file.name,
+                    mimeType = "image/jpeg"
+                )
+                _uiState.update { state ->
+                    state.copy(pendingAttachments = state.pendingAttachments + attachment)
+                }
+            }.onFailure {
+                showSnackbar("Не удалось сохранить фото с камеры")
+            }
+        }
+    }
+
+    fun addCodeSnippetAttachment(fileName: String, content: String) {
+        val cleanContent = content.trim()
+        if (cleanContent.isEmpty()) return
+        val safeName = fileName.trim().ifEmpty { "snippet.txt" }.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val outDir = File(getApplication<Application>().cacheDir, "code_uploads").apply { mkdirs() }
+                val file = File(outDir, "${System.currentTimeMillis()}_$safeName")
+                file.writeText(cleanContent, Charsets.UTF_8)
+                val uri = Uri.fromFile(file)
+                val attachment = ChatAttachment(
+                    id = UUID.randomUUID().toString(),
+                    localUri = uri.toString(),
+                    fileName = safeName,
+                    mimeType = "text/plain"
+                )
+                _uiState.update { state ->
+                    state.copy(pendingAttachments = state.pendingAttachments + attachment)
+                }
+            }.onFailure {
+                showSnackbar("Не удалось прикрепить фрагмент кода")
+            }
         }
     }
 
@@ -636,16 +993,35 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startReplyTo(message: ChatMessage) {
+        val snippet = message.text.take(280).trim().takeIf { it.isNotEmpty() }
         _uiState.update {
             it.copy(
                 replyingToMessage = message,
+                replyingToQuote = snippet,
+                editingMessage = null
+            )
+        }
+    }
+
+    fun startReplyWithQuote(quotedText: String) {
+        val cleaned = quotedText.trim().take(500)
+        if (cleaned.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                replyingToMessage = null,
+                replyingToQuote = cleaned,
                 editingMessage = null
             )
         }
     }
 
     fun cancelReply() {
-        _uiState.update { it.copy(replyingToMessage = null) }
+        _uiState.update {
+            it.copy(
+                replyingToMessage = null,
+                replyingToQuote = null
+            )
+        }
     }
 
     fun startEditUserMessage(message: ChatMessage) {
@@ -679,24 +1055,23 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
         val precedingMessages = session.messages.take(editIndex)
         val parentAssistant = precedingMessages.lastOrNull { !it.isUser }
-        val parentRid = parentAssistant?.turnRid
-        val parentRcid = parentAssistant?.turnRcid ?: parentAssistant?.rcid
+        val parentRid = parentAssistant?.turnRid.orEmpty()
+        val parentRcid = (parentAssistant?.turnRcid ?: parentAssistant?.rcid).orEmpty()
         val cid = session.cid
-        val hasBranchParent = !cid.isNullOrBlank() &&
-            !parentRid.isNullOrBlank() &&
-            !parentRcid.isNullOrBlank()
+        val canBranchOnServer = !cid.isNullOrBlank() &&
+            (editIndex == 0 || (parentRid.isNotBlank() && parentRcid.isNotBlank()))
 
-        val branchParentContext = if (hasBranchParent) {
-            Triple(cid!!, parentRid!!, parentRcid!!)
+        val branchParentContext = if (canBranchOnServer) {
+            Triple(cid!!, parentRid, parentRcid)
         } else {
             null
         }
-        val branchTurnIndex = if (hasBranchParent) {
-            (precedingMessages.count { !it.isUser } - 1).coerceAtLeast(0)
+        val branchTurnIndex = if (canBranchOnServer) {
+            precedingMessages.count { !it.isUser }
         } else {
             null
         }
-        val branchAction = if (hasBranchParent) 2 else null
+        val branchAction = if (canBranchOnServer) 2 else null
 
         val updatedUserMessage = target.copy(
             text = trimmed,
@@ -707,9 +1082,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         updateSession(session.id) { current ->
             current.copy(
                 messages = truncatedMessages,
-                cid = if (hasBranchParent) current.cid else if (editIndex == 0) null else current.cid,
-                rid = if (hasBranchParent) parentRid else if (editIndex == 0) null else current.rid,
-                rcid = if (hasBranchParent) parentRcid else if (editIndex == 0) null else current.rcid,
+                cid = if (canBranchOnServer) current.cid else if (editIndex == 0) null else current.cid,
+                rid = if (canBranchOnServer) parentRid.ifBlank { null } else if (editIndex == 0) null else current.rid,
+                rcid = if (canBranchOnServer) parentRcid.ifBlank { null } else if (editIndex == 0) null else current.rcid,
                 updatedAt = System.currentTimeMillis()
             )
         }
@@ -717,7 +1092,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 editingMessage = null,
-                replyingToMessage = null
+                replyingToMessage = null,
+                replyingToQuote = null
             )
         }
 
@@ -745,8 +1121,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isStreaming) return
 
         val effectivePrompt = prompt.ifEmpty { "Опиши это вложение" }
-        val replyingTo = _uiState.value.replyingToMessage
-        val quotedText = replyingTo?.text?.take(280)?.trim()?.takeIf { it.isNotEmpty() }
+        val quotedText = (_uiState.value.replyingToQuote
+            ?: _uiState.value.replyingToMessage?.text?.take(280))
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         val apiPrompt = if (quotedText != null) {
             "> ${quotedText.replace("\n", "\n> ")}\n\n$effectivePrompt"
         } else {
@@ -757,7 +1135,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 pendingAttachments = emptyList(),
-                replyingToMessage = null
+                replyingToMessage = null,
+                replyingToQuote = null
             )
         }
 
@@ -945,6 +1324,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
                 recordUsageIncrement(model = selectedModel, featureMode = featureMode)
 
+                val previousTurns = currentSession?.messages
+                    ?.count { !it.isUser && it.id != assistantMessageId }
+                    ?: 0
+
                 webClient.streamGenerate(
                     prompt = apiPrompt,
                     cid = currentSession?.cid,
@@ -958,7 +1341,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     personalIntelligenceEnabled = personalIntelligenceEnabled,
                     branchParentContext = branchParentContext,
                     branchTurnIndex = branchTurnIndex,
-                    branchAction = branchAction
+                    branchAction = branchAction,
+                    previousTurnCount = previousTurns
                 ).catch { throwable ->
                     throw throwable
                 }.collect { chunk ->
@@ -982,7 +1366,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                     } else {
                                         msg.generatedImages
                                     },
+                                    generatedVideos = if (chunk.generatedVideos.isNotEmpty()) {
+                                        chunk.generatedVideos
+                                    } else {
+                                        msg.generatedVideos
+                                    },
                                     canvasArtifact = chunk.canvasArtifact ?: msg.canvasArtifact,
+                                    taskStatus = chunk.taskStatus ?: msg.taskStatus,
+                                    taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else msg.taskSteps,
+                                    browserUrl = chunk.browserUrl ?: msg.browserUrl,
                                     rcid = chunk.rcid ?: msg.rcid,
                                     turnRid = chunk.rid ?: msg.turnRid,
                                     turnRcid = chunk.rcid ?: msg.turnRcid,
@@ -1213,6 +1605,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openAuthForAccountSwitch() {
+        clearWebViewSessionData()
         _uiState.update {
             it.copy(
                 screen = AppScreen.AUTH,
@@ -1227,7 +1620,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
             AppScreen.SETTINGS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
             AppScreen.AUTH -> {
-                if (_uiState.value.canNavigateBackFromAuth && cookieVault.hasSession()) {
+                if (_uiState.value.canNavigateBackFromAuth) {
+                    if (cookieVault.hasSession()) {
+                        syncWebViewCookiesFromVault()
+                    }
                     _uiState.update {
                         it.copy(
                             screen = AppScreen.CHAT,
@@ -1410,27 +1806,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun signOut() {
-        stopGeneration()
-        cookieRotationJob?.cancel()
-        cookieVault.clear()
-        webClient.resetSession()
-        _uiState.update {
-            it.copy(
-                screen = AppScreen.AUTH,
-                canNavigateBackFromAuth = false,
-                isSessionReady = false,
-                accountEmail = null,
-                hasProSubscription = false,
-                realUsageLimits = null,
-                isLoadingUsageLimits = false,
-                isTaskMode = false,
-                isTemporaryChat = false,
-                temporarySession = null,
-                pendingAttachments = emptyList(),
-                replyingToMessage = null,
-                editingMessage = null,
-                snackbarMessage = "Вы вышли из аккаунта"
-            )
+        val activeId = cookieVault.getActiveAccountId()
+        if (activeId != null) {
+            removeAccount(activeId)
+        } else {
+            enterGuestMode()
         }
     }
 

@@ -49,7 +49,10 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
@@ -119,6 +122,13 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
         icon = Icons.Rounded.AutoAwesome
     ),
     ComposerToolOption(
+        code = 11,
+        title = "Создавайте видео (Veo)",
+        shortTitle = "Видео",
+        subtitle = "Генерируйте видеоклипы через Veo",
+        icon = Icons.Rounded.Movie
+    ),
+    ComposerToolOption(
         code = 2,
         title = "Canvas",
         shortTitle = "Canvas",
@@ -150,10 +160,13 @@ fun GeminiComposer(
     onRemoveAttachment: (String) -> Unit,
     onPickPhotos: () -> Unit,
     onPickFiles: () -> Unit,
+    onTakePhoto: () -> Unit = {},
+    onAttachCode: () -> Unit = {},
     hasProSubscription: Boolean = false,
     isTaskMode: Boolean,
     onSetTaskMode: (Boolean) -> Unit,
     isTemporaryChat: Boolean,
+    isGuestMode: Boolean = false,
     selectedToolMode: Int?,
     onSelectToolMode: (Int?) -> Unit,
     isStreaming: Boolean,
@@ -322,9 +335,17 @@ fun GeminiComposer(
                     showAttachSheet = false
                     onPickPhotos()
                 },
+                onTakePhoto = {
+                    showAttachSheet = false
+                    onTakePhoto()
+                },
                 onPickFiles = {
                     showAttachSheet = false
                     onPickFiles()
+                },
+                onAttachCode = {
+                    showAttachSheet = false
+                    onAttachCode()
                 },
                 onSelectTool = { code ->
                     val next = if (selectedToolMode == code) null else code
@@ -345,7 +366,7 @@ fun GeminiComposer(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         AnimatedVisibility(
-            visible = showModeSwitcher && hasProSubscription && !isTemporaryChat,
+            visible = showModeSwitcher && hasProSubscription && !isTemporaryChat && !isGuestMode,
             enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
             exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
         ) {
@@ -409,49 +430,7 @@ fun GeminiComposer(
             }
         }
 
-        AnimatedVisibility(
-            visible = activeTool != null,
-            enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
-            exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
-        ) {
-            if (activeTool != null) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                ) {
-                    Row(
-                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = activeTool.icon,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = activeTool.shortTitle,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .clickable { onSelectToolMode(null) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Убрать инструмент",
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
+
 
         AnimatedVisibility(
             visible = editingOriginalText != null,
@@ -840,7 +819,9 @@ private fun ModePillItem(
 private fun ComposerAttachSheetContent(
     selectedToolMode: Int?,
     onPickPhotos: () -> Unit,
+    onTakePhoto: () -> Unit,
     onPickFiles: () -> Unit,
+    onAttachCode: () -> Unit,
     onSelectTool: (Int) -> Unit
 ) {
     Column(
@@ -848,24 +829,43 @@ private fun ComposerAttachSheetContent(
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 18.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            AttachSquircleTile(
-                icon = Icons.Rounded.PhotoLibrary,
-                label = "Фото",
-                onClick = onPickPhotos,
-                modifier = Modifier.weight(1f)
-            )
-            AttachSquircleTile(
-                icon = Icons.Rounded.AttachFile,
-                label = "Файлы",
-                onClick = onPickFiles,
-                modifier = Modifier.weight(1f)
-            )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AttachSquircleTile(
+                    icon = Icons.Rounded.PhotoLibrary,
+                    label = "Галерея",
+                    onClick = onPickPhotos,
+                    modifier = Modifier.weight(1f)
+                )
+                AttachSquircleTile(
+                    icon = Icons.Rounded.PhotoCamera,
+                    label = "Камера",
+                    onClick = onTakePhoto,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AttachSquircleTile(
+                    icon = Icons.Rounded.AttachFile,
+                    label = "Файлы",
+                    onClick = onPickFiles,
+                    modifier = Modifier.weight(1f)
+                )
+                AttachSquircleTile(
+                    icon = Icons.Rounded.Code,
+                    label = "Код / Текст",
+                    onClick = onAttachCode,
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
 
         Column(

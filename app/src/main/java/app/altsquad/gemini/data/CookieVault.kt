@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -12,6 +13,15 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.UUID
+
+@Serializable
+private data class StoredAccountRecord(
+    val id: String,
+    val email: String = "",
+    val cookies: Map<String, String> = emptyMap(),
+    val addedAt: Long = System.currentTimeMillis()
+)
 
 class CookieVault(context: Context) {
 
@@ -23,6 +33,12 @@ class CookieVault(context: Context) {
     }
 
     private val prefs: SharedPreferences = createPreferences(appContext)
+
+    init {
+        synchronized(lock) {
+            migrateLegacySingleAccountIfNeededLocked()
+        }
+    }
 
     private fun createPreferences(context: Context): SharedPreferences {
         return runCatching {
@@ -41,65 +57,232 @@ class CookieVault(context: Context) {
         }
     }
 
+    private fun migrateLegacySingleAccountIfNeededLocked() {
+        val existingRecords = loadAccountRecordsLocked()
+        if (existingRecords.isNotEmpty()) return
+        val legacyMap = loadActiveCookiesLocked()
+        if (!legacyMap[PRIMARY_SESSION_COOKIE].isNullOrBlank()) {
+            val id = UUID.randomUUID().toString()
+            val record = StoredAccountRecord(
+                id = id,
+                email = "",
+                cookies = legacyMap,
+                addedAt = System.currentTimeMillis()
+            )
+            persistAccountRecordsLocked(listOf(record))
+            prefs.edit()
+                .putString(KEY_ACTIVE_ACCOUNT_ID, id)
+                .putBoolean(KEY_GUEST_MODE, false)
+                .apply()
+        }
+    }
+
+    fun isGuestMode(): Boolean = synchronized(lock) {
+        prefs.getBoolean(KEY_GUEST_MODE, false) || getActiveAccountIdLocked() == null
+    }
+
+    fun getActiveAccountId(): String? = synchronized(lock) {
+        if (prefs.getBoolean(KEY_GUEST_MODE, false)) return@synchronized null
+        getActiveAccountIdLocked()
+    }
+
+    fun getSavedAccounts(): List<SavedAccount> = synchronized(lock) {
+        loadAccountRecordsLocked().map {
+            SavedAccount(id = it.id, email = it.email, addedAt = it.addedAt)
+        }
+    }
+
+    fun hasAnySavedAccounts(): Boolean = synchronized(lock) {
+        loadAccountRecordsLocked().isNotEmpty()
+    }
+
     fun hasSession(): Boolean = synchronized(lock) {
-        !getCookie(PRIMARY_SESSION_COOKIE).isNullOrBlank()
+        if (prefs.getBoolean(KEY_GUEST_MODE, false)) return@synchronized false
+        !loadActiveCookiesLocked()[PRIMARY_SESSION_COOKIE].isNullOrBlank()
     }
 
     fun getCookieHeader(): String = synchronized(lock) {
+        if (prefs.getBoolean(KEY_GUEST_MODE, false)) return@synchronized ""
         val storedHeader = prefs.getString(KEY_RAW_HEADER, null)
         if (!storedHeader.isNullOrBlank()) {
             return storedHeader
         }
-        val map = loadCookiesLocked()
+        val map = loadActiveCookiesLocked()
         buildHeaderString(map)
     }
 
     fun getCookie(name: String): String? = synchronized(lock) {
-        loadCookiesLocked()[name]
+        if (prefs.getBoolean(KEY_GUEST_MODE, false)) return@synchronized null
+        loadActiveCookiesLocked()[name]
     }
 
     fun getAllCookies(): Map<String, String> = synchronized(lock) {
-        loadCookiesLocked().toMap()
+        if (prefs.getBoolean(KEY_GUEST_MODE, false)) return@synchronized emptyMap()
+        loadActiveCookiesLocked().toMap()
     }
 
     fun updateCookie(name: String, value: String) = synchronized(lock) {
+        if (prefs.getBoolean(KEY_GUEST_MODE, false)) return
         val trimmedName = name.trim()
         val trimmedValue = value.trim()
         if (trimmedName.isEmpty()) return
 
-        val updated = loadCookiesLocked().toMutableMap()
+        val updated = loadActiveCookiesLocked().toMutableMap()
         if (trimmedValue.isEmpty()) {
             updated.remove(trimmedName)
         } else {
             updated[trimmedName] = trimmedValue
         }
-        persistCookiesLocked(updated)
+        persistActiveCookiesLocked(updated)
+
+        val activeId = getActiveAccountIdLocked()
+        if (activeId != null) {
+            val records = loadAccountRecordsLocked().map { rec ->
+                if (rec.id == activeId) rec.copy(cookies = updated) else rec
+            }
+            persistAccountRecordsLocked(records)
+        }
     }
 
-    fun saveCookies(map: Map<String, String>) = synchronized(lock) {
-        val sanitized = linkedMapOf<String, String>()
-        for ((k, v) in map) {
-            val key = k.trim()
-            val value = v.trim()
-            if (key.isNotEmpty() && value.isNotEmpty()) {
-                sanitized[key] = value
-            }
+    fun upsertAccount(
+        map: Map<String, String>,
+        email: String? = null
+    ): SavedAccount = synchronized(lock) {
+        val sanitized = sanitizeCookies(map)
+        val cleanEmail = email?.trim().orEmpty()
+        val psid = sanitized[PRIMARY_SESSION_COOKIE].orEmpty()
+        val records = loadAccountRecordsLocked().toMutableList()
+
+        val matchIndex = records.indexOfFirst { rec ->
+            (cleanEmail.isNotEmpty() && rec.email.equals(cleanEmail, ignoreCase = true)) ||
+                (psid.isNotEmpty() && rec.cookies[PRIMARY_SESSION_COOKIE] == psid)
         }
-        persistCookiesLocked(sanitized)
+
+        val targetRecord = if (matchIndex >= 0) {
+            val existing = records[matchIndex]
+            val updated = existing.copy(
+                email = cleanEmail.ifBlank { existing.email },
+                cookies = sanitized
+            )
+            records[matchIndex] = updated
+            updated
+        } else {
+            val created = StoredAccountRecord(
+                id = UUID.randomUUID().toString(),
+                email = cleanEmail,
+                cookies = sanitized,
+                addedAt = System.currentTimeMillis()
+            )
+            records.add(created)
+            created
+        }
+
+        persistAccountRecordsLocked(records)
+        persistActiveCookiesLocked(sanitized)
+        prefs.edit()
+            .putString(KEY_ACTIVE_ACCOUNT_ID, targetRecord.id)
+            .putBoolean(KEY_GUEST_MODE, false)
+            .apply()
+
+        SavedAccount(id = targetRecord.id, email = targetRecord.email, addedAt = targetRecord.addedAt)
+    }
+
+    fun updateActiveAccountEmail(email: String) = synchronized(lock) {
+        val cleanEmail = email.trim()
+        if (cleanEmail.isEmpty()) return
+        val activeId = getActiveAccountIdLocked() ?: return
+        val records = loadAccountRecordsLocked().toMutableList()
+        val activeIdx = records.indexOfFirst { it.id == activeId }
+        if (activeIdx < 0) return
+
+        val updatedActive = records[activeIdx].copy(email = cleanEmail)
+        records[activeIdx] = updatedActive
+
+        // Deduplicate if another saved record had the same email
+        val deduplicated = records.filter { rec ->
+            rec.id == activeId || !rec.email.equals(cleanEmail, ignoreCase = true)
+        }
+        persistAccountRecordsLocked(deduplicated)
+    }
+
+    fun switchToAccount(accountId: String): Boolean = synchronized(lock) {
+        val record = loadAccountRecordsLocked().firstOrNull { it.id == accountId } ?: return false
+        persistActiveCookiesLocked(record.cookies)
+        prefs.edit()
+            .putString(KEY_ACTIVE_ACCOUNT_ID, record.id)
+            .putBoolean(KEY_GUEST_MODE, false)
+            .apply()
+        true
+    }
+
+    /**
+     * Removes an account from the vault.
+     * Returns the next active account ID if switched to another saved account, or null if now in Guest Mode.
+     */
+    fun removeAccount(accountId: String): String? = synchronized(lock) {
+        val remaining = loadAccountRecordsLocked().filterNot { it.id == accountId }
+        persistAccountRecordsLocked(remaining)
+
+        val currentActive = getActiveAccountIdLocked()
+        if (currentActive == accountId || currentActive == null) {
+            val next = remaining.firstOrNull()
+            if (next != null) {
+                persistActiveCookiesLocked(next.cookies)
+                prefs.edit()
+                    .putString(KEY_ACTIVE_ACCOUNT_ID, next.id)
+                    .putBoolean(KEY_GUEST_MODE, false)
+                    .apply()
+                next.id
+            } else {
+                enterGuestModeLocked()
+                null
+            }
+        } else {
+            currentActive
+        }
+    }
+
+    fun enterGuestMode() = synchronized(lock) {
+        enterGuestModeLocked()
+    }
+
+    private fun enterGuestModeLocked() {
+        prefs.edit()
+            .remove(KEY_COOKIE_MAP)
+            .remove(KEY_RAW_HEADER)
+            .remove(KEY_ACTIVE_ACCOUNT_ID)
+            .putBoolean(KEY_GUEST_MODE, true)
+            .apply()
+    }
+
+    fun saveCookies(map: Map<String, String>) {
+        upsertAccount(map, email = null)
     }
 
     fun importFromRawInput(raw: String): Int {
         val parsed = parseCookies(raw)
         if (parsed.isNotEmpty()) {
-            saveCookies(parsed)
+            upsertAccount(parsed, email = null)
         }
         return parsed.size
     }
 
     fun clear() = synchronized(lock) {
+        val activeId = getActiveAccountIdLocked()
+        if (activeId != null) {
+            removeAccount(activeId)
+        } else {
+            enterGuestModeLocked()
+        }
+    }
+
+    fun clearAllAccounts() = synchronized(lock) {
         prefs.edit()
             .remove(KEY_COOKIE_MAP)
             .remove(KEY_RAW_HEADER)
+            .remove(KEY_SAVED_ACCOUNTS)
+            .remove(KEY_ACTIVE_ACCOUNT_ID)
+            .putBoolean(KEY_GUEST_MODE, true)
             .apply()
     }
 
@@ -118,6 +301,18 @@ class CookieVault(context: Context) {
         }
 
         return parseRawCookieHeader(trimmed)
+    }
+
+    private fun sanitizeCookies(map: Map<String, String>): Map<String, String> {
+        val sanitized = linkedMapOf<String, String>()
+        for ((k, v) in map) {
+            val key = k.trim()
+            val value = v.trim()
+            if (key.isNotEmpty() && value.isNotEmpty()) {
+                sanitized[key] = value
+            }
+        }
+        return sanitized
     }
 
     private fun parseJsonCookies(input: String): Map<String, String> {
@@ -205,14 +400,31 @@ class CookieVault(context: Context) {
         return result
     }
 
-    private fun loadCookiesLocked(): Map<String, String> {
+    private fun getActiveAccountIdLocked(): String? {
+        return prefs.getString(KEY_ACTIVE_ACCOUNT_ID, null)?.takeIf { it.isNotBlank() }
+    }
+
+    private fun loadAccountRecordsLocked(): List<StoredAccountRecord> {
+        val serialized = prefs.getString(KEY_SAVED_ACCOUNTS, null) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString<List<StoredAccountRecord>>(serialized)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistAccountRecordsLocked(records: List<StoredAccountRecord>) {
+        prefs.edit()
+            .putString(KEY_SAVED_ACCOUNTS, json.encodeToString(records))
+            .apply()
+    }
+
+    private fun loadActiveCookiesLocked(): Map<String, String> {
         val serialized = prefs.getString(KEY_COOKIE_MAP, null) ?: return emptyMap()
         return runCatching {
             json.decodeFromString<Map<String, String>>(serialized)
         }.getOrDefault(emptyMap())
     }
 
-    private fun persistCookiesLocked(map: Map<String, String>) {
+    private fun persistActiveCookiesLocked(map: Map<String, String>) {
         val serialized = json.encodeToString(map)
         val header = buildHeaderString(map)
         prefs.edit()
@@ -230,6 +442,9 @@ class CookieVault(context: Context) {
         private const val FALLBACK_PREFS_NAME = "gemini_cookie_vault_fallback"
         private const val KEY_COOKIE_MAP = "cookie_map_json"
         private const val KEY_RAW_HEADER = "cookie_raw_header"
+        private const val KEY_SAVED_ACCOUNTS = "saved_accounts_json"
+        private const val KEY_ACTIVE_ACCOUNT_ID = "active_account_id"
+        private const val KEY_GUEST_MODE = "guest_mode_enabled"
         const val PRIMARY_SESSION_COOKIE = "__Secure-1PSID"
     }
 }

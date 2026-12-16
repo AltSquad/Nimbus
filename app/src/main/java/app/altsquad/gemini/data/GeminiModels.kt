@@ -11,25 +11,25 @@ enum class GeminiModel(
 ) {
     DEFAULT(
         id = "default",
-        displayName = "Gemini Default",
+        displayName = "Auto",
         subtitle = "Balanced everyday assistant",
         headerValue = ""
     ),
     FLASH(
         id = "flash",
-        displayName = "Gemini Flash",
+        displayName = "Flash",
         subtitle = "Fast responses for everyday tasks",
         headerValue = ""
     ),
     PRO(
         id = "pro",
-        displayName = "Gemini Pro",
+        displayName = "Pro",
         subtitle = "Advanced reasoning and coding",
         headerValue = ""
     ),
     THINKING(
         id = "thinking",
-        displayName = "Gemini Thinking",
+        displayName = "Thinking",
         subtitle = "Step-by-step deep reasoning",
         headerValue = ""
     );
@@ -49,6 +49,23 @@ enum class AvatarLimitRingMode {
 }
 
 @Serializable
+data class SavedAccount(
+    val id: String,
+    val email: String = "",
+    val addedAt: Long = System.currentTimeMillis()
+) {
+    val label: String
+        get() = email.ifBlank { "Аккаунт Google" }
+}
+
+@Serializable
+data class TaskStep(
+    val title: String,
+    val url: String? = null,
+    val status: String = ""
+)
+
+@Serializable
 data class ChatAttachment(
     val id: String,
     val localUri: String,
@@ -62,6 +79,24 @@ data class GeneratedImage(
     val url: String,
     val title: String = "",
     val alt: String = ""
+)
+
+@Serializable
+data class GeneratedVideo(
+    val url: String,
+    val mimeType: String = "video/mp4",
+    val fileName: String = "video.mp4",
+    val durationSeconds: Int? = null,
+    val width: Int? = null,
+    val height: Int? = null
+)
+
+@Serializable
+data class GeminiNotebook(
+    val id: String,
+    val title: String,
+    val sourceCount: Int = 0,
+    val url: String = ""
 )
 
 @Serializable
@@ -79,6 +114,7 @@ data class ChatMessage(
     val thoughts: String? = null,
     val attachments: List<ChatAttachment> = emptyList(),
     val generatedImages: List<GeneratedImage> = emptyList(),
+    val generatedVideos: List<GeneratedVideo> = emptyList(),
     val canvasArtifact: CanvasArtifact? = null,
     val timestamp: Long = System.currentTimeMillis(),
     val isStreaming: Boolean = false,
@@ -86,7 +122,10 @@ data class ChatMessage(
     val rcid: String? = null,
     val turnRid: String? = null,
     val turnRcid: String? = null,
-    val quotedText: String? = null
+    val quotedText: String? = null,
+    val taskStatus: String? = null,
+    val taskSteps: List<TaskStep> = emptyList(),
+    val browserUrl: String? = null
 )
 
 @Serializable
