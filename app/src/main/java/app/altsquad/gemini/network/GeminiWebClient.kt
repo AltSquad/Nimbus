@@ -1163,14 +1163,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     throw GeminiAuthException("Нет доступа к файлу Google Диска. Проверьте вход в аккаунт.")
                 }
                 val cd = resp.header("Content-Disposition").orEmpty()
-                val cdName = Regex("filename\*?=(?:UTF-8''|\")?([^\";\r\n]+)")
+                val cdName = Regex("""filename\*?=(?:UTF-8''|"?)([^";\r\n]+)""")
                     .find(cd)?.groupValues?.getOrNull(1)
                     ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
                     ?.trim()
                 val baseName = (cdName?.takeIf { it.isNotBlank() }
                     ?: suggestedName?.trim()?.takeIf { it.isNotBlank() }
                     ?: "drive_$fileId")
-                    .replace(Regex("[\\/:*?"<>|]"), "_")
+                    .replace(Regex("""[\\/:*?"<>|]"""), "_")
                 val finalName = if (defaultExt.isNotEmpty() && !baseName.endsWith(defaultExt, ignoreCase = true)) {
                     "$baseName$defaultExt"
                 } else {
@@ -1280,7 +1280,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         }
         val isAuthRedirect = finalUrl.contains("accounts.google.com", ignoreCase = true)
         val token = REGEX_SNLM0E.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-            ?: Regex("\\"SNlM0e\\"\s*:\s*\\"([^\\"]+)\\"").find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: Regex("\\\"SNlM0e\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"").find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
         val bl = REGEX_CFB2H.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
         val fSid = REGEX_FDRFJE.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
             ?: REGEX_FSID_FALLBACK.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
@@ -2374,7 +2374,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val UPLOAD_URL = "https://content-push.googleapis.com/upload"
 
         private const val CHROME_ANDROID_UA =
-        private const val DESKTOP_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val GUEST_MODEL = DiscoveredModel(
             id = "guest_flash_lite",
             hash = "",
@@ -2385,7 +2387,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             thinkingLevel = null,
             shortName = "Flash-Lite"
         )
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         private const val CONTENT_TYPE_FORM = "application/x-www-form-urlencoded;charset=utf-8"
         private val MEDIA_TYPE_JSON = "application/json; charset=utf-8".toMediaType()

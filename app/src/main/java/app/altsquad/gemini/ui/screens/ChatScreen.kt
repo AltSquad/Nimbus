@@ -954,7 +954,7 @@ fun ChatScreen(
                             showAttachCodeDialog = true
                         },
                         onOpenNotebooks = {
-                            showNotebooksModal = true
+                            showNotebooksSheet = true
                             onRefreshNotebooks()
                         },
                         onOpenMaps = {
