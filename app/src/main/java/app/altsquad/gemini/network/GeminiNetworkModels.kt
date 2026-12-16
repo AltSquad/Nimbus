@@ -13,7 +13,8 @@ data class DiscoveredModel(
     val description: String,
     val modelNumber: Int,
     val tierCode: Int = 1,
-    val thinkingLevel: Int? = null
+    val thinkingLevel: Int? = null,
+    val shortName: String = displayName
 )
 
 data class RemoteChatSummary(

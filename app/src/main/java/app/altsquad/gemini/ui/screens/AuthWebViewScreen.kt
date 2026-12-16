@@ -9,7 +9,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -163,12 +162,12 @@ private fun GoogleWebViewAuthTab(
     }
     var capturedAlready by remember { mutableStateOf(false) }
 
-    fun collectMergedGoogleCookies(): Map<String, String> {
+    fun captureCookiesFromManager(): Map<String, String> {
         val cm = CookieManager.getInstance()
         cm.flush()
         val origins = listOf(
             "https://accounts.google.com",
-            "https://google.com",
+            "https://www.google.com",
             "https://gemini.google.com"
         )
         val merged = linkedMapOf<String, String>()
@@ -194,7 +193,7 @@ private fun GoogleWebViewAuthTab(
         val isGeminiUrl = currentUrl?.contains("gemini.google.com", ignoreCase = true) == true
         if (!isGeminiUrl) return
 
-        val cookies = collectMergedGoogleCookies()
+        val cookies = captureCookiesFromManager()
         if (!cookies[CookieVault.PRIMARY_SESSION_COOKIE].isNullOrBlank()) {
             capturedAlready = true
             onCookiesCaptured(cookies)
@@ -260,7 +259,7 @@ private fun GoogleWebViewAuthTab(
 
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 2.dp,
+            tonalElevation = 0.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
@@ -278,7 +277,7 @@ private fun GoogleWebViewAuthTab(
                 )
                 FilledTonalButton(
                     onClick = {
-                        val cookies = collectMergedGoogleCookies()
+                        val cookies = captureCookiesFromManager()
                         if (!cookies[CookieVault.PRIMARY_SESSION_COOKIE].isNullOrBlank()) {
                             capturedAlready = true
                             onCookiesCaptured(cookies)
@@ -341,12 +340,8 @@ private fun ManualCookieImportTab(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(
-                width = 0.75.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-            ),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(

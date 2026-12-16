@@ -44,7 +44,10 @@ import kotlin.random.Random
 
 class GeminiWebClient(private val cookieVault: CookieVault) {
 
+    private val cookieJar = VaultCookieJar(cookieVault)
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -60,7 +63,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val _isSessionReady = MutableStateFlow(false)
     val isSessionReady: StateFlow<Boolean> = _isSessionReady.asStateFlow()
 
-    private val _availableModels = MutableStateFlow<List<DiscoveredModel>>(DEFAULT_MODELS)
+    private val _availableModels = MutableStateFlow<List<DiscoveredModel>>(DEFAULT_FALLBACK_MODELS)
     val availableModels: StateFlow<List<DiscoveredModel>> = _availableModels.asStateFlow()
 
     @Volatile
@@ -87,8 +90,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun initSession(): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
-            val cookieHeader = cookieVault.getCookieHeader()
-            if (cookieHeader.isBlank() || !cookieVault.hasSession()) {
+            if (cookieVault.getAllCookies().isEmpty() || !cookieVault.hasSession()) {
                 _isSessionReady.value = false
                 throw GeminiAuthException("Куки сессии отсутствуют. Выполните вход в аккаунт Google.")
             }
@@ -101,28 +103,34 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 .header("User-Agent", CHROME_ANDROID_UA)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
-                .header("Cookie", cookieHeader)
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
-                absorbSetCookies(response)
+            val initClient = httpClient.newBuilder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+
+            initClient.newCall(request).execute().use { response ->
                 val finalUrl = response.request.url.toString()
+                val redirectChain = buildRedirectChainSummary(response)
                 val body = response.body?.string().orEmpty()
 
-                if (response.request.url.host.contains("accounts.google.com", ignoreCase = true) ||
-                    response.code == 401 || response.code == 403
-                ) {
+                val isSigninRedirect = finalUrl.contains("accounts.google.com/v3/signin", ignoreCase = true) ||
+                    finalUrl.contains("accounts.google.com/ServiceLogin", ignoreCase = true) ||
+                    response.request.url.host.contains("accounts.google.com", ignoreCase = true)
+
+                if (isSigninRedirect || response.code == 401 || response.code == 403) {
                     _isSessionReady.value = false
                     NetworkDebugLog.log(
                         tag = "InitSession",
                         method = "GET",
                         url = finalUrl,
                         statusCode = response.code,
-                        requestSummary = "Init session redirected to auth",
+                        requestSummary = "redirects: $redirectChain",
                         responseSnippet = body.take(512),
-                        error = "Redirected to accounts.google.com or unauthorized"
+                        error = "Redirected to auth or unauthorized (HTTP ${response.code})"
                     )
-                    throw GeminiAuthException("Сессия недействительна. Требуется повторный вход в Google.")
+                    throw GeminiAuthException("Сессия истекла или не хватает кук. Войдите заново через Google.")
                 }
 
                 if (!response.isSuccessful) {
@@ -132,6 +140,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         method = "GET",
                         url = finalUrl,
                         statusCode = response.code,
+                        requestSummary = "redirects: $redirectChain",
                         responseSnippet = body.take(512),
                         error = "HTTP ${response.code}"
                     )
@@ -146,6 +155,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         method = "GET",
                         url = finalUrl,
                         statusCode = response.code,
+                        requestSummary = "redirects: $redirectChain",
                         responseSnippet = body.take(512),
                         error = "SNlM0e token missing"
                     )
@@ -174,7 +184,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     method = "GET",
                     url = finalUrl,
                     statusCode = response.code,
-                    requestSummary = "hl=$extractedHl bl=${extractedBl.orEmpty().take(32)}",
+                    requestSummary = "hl=$extractedHl bl=${extractedBl.orEmpty().take(32)} | redirects: $redirectChain",
                     responseSnippet = "email=${extractedEmail ?: "unknown"}, f.sid=${extractedFSid != null}"
                 )
 
@@ -191,8 +201,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 return@runCatching
             }
 
-            val cookieHeader = cookieVault.getCookieHeader()
-            if (cookieHeader.isBlank()) {
+            if (cookieVault.getAllCookies().isEmpty()) {
                 throw GeminiAuthException("Нет сохраненных куки для обновления.")
             }
 
@@ -203,46 +212,92 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 .header("Content-Type", "application/json")
                 .header("Origin", ACCOUNTS_ORIGIN)
                 .header("User-Agent", CHROME_ANDROID_UA)
-                .header("Cookie", cookieHeader)
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
-                val absorbed = absorbSetCookies(response)
+            val primarySucceeded = httpClient.newCall(request).execute().use { response ->
+                val setCookieCount = countSetCookies(response)
                 val body = response.body?.string().orEmpty()
 
-                if (response.code == 401) {
-                    _isSessionReady.value = false
+                if (response.code == 200) {
+                    lastCookieRotationMs.set(System.currentTimeMillis())
                     NetworkDebugLog.log(
                         tag = "RotateCookies",
                         method = "POST",
                         url = ROTATE_COOKIES_URL,
                         statusCode = response.code,
-                        responseSnippet = body.take(256),
-                        error = "HTTP 401 Unauthorized"
+                        requestSummary = "force=$force",
+                        responseSnippet = "received=$setCookieCount Set-Cookie headers"
                     )
-                    throw GeminiAuthException("Сессия истекла при обновлении куки (HTTP 401).")
-                }
-
-                if (!response.isSuccessful) {
+                    true
+                } else {
                     NetworkDebugLog.log(
                         tag = "RotateCookies",
                         method = "POST",
                         url = ROTATE_COOKIES_URL,
                         statusCode = response.code,
+                        requestSummary = "force=$force (falling back to RotateCookiesPage)",
                         responseSnippet = body.take(256),
                         error = "HTTP ${response.code}"
                     )
-                    throw GeminiApiException("Ошибка обновления куки (HTTP ${response.code})", response.code)
+                    false
+                }
+            }
+
+            if (primarySucceeded) {
+                return@runCatching
+            }
+
+            val fallbackRequest = Request.Builder()
+                .url(ROTATE_COOKIES_PAGE_URL)
+                .get()
+                .header("Origin", GEMINI_ORIGIN)
+                .header("Referer", GEMINI_REFERER)
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .build()
+
+            httpClient.newCall(fallbackRequest).execute().use { fallbackResponse ->
+                val setCookieCount = countSetCookies(fallbackResponse)
+                val finalUrl = fallbackResponse.request.url.toString()
+                val body = fallbackResponse.body?.string().orEmpty()
+                val isSigninRedirect = finalUrl.contains("accounts.google.com/v3/signin", ignoreCase = true) ||
+                    finalUrl.contains("accounts.google.com/ServiceLogin", ignoreCase = true)
+
+                if (fallbackResponse.code == 401 || fallbackResponse.code == 403 || isSigninRedirect) {
+                    _isSessionReady.value = false
+                    NetworkDebugLog.log(
+                        tag = "RotateCookiesPage",
+                        method = "GET",
+                        url = finalUrl,
+                        statusCode = fallbackResponse.code,
+                        responseSnippet = body.take(256),
+                        error = "Auth failed (HTTP ${fallbackResponse.code})"
+                    )
+                    throw GeminiAuthException("Сессия истекла при обновлении куки (HTTP ${fallbackResponse.code}).")
+                }
+
+                if (!fallbackResponse.isSuccessful) {
+                    NetworkDebugLog.log(
+                        tag = "RotateCookiesPage",
+                        method = "GET",
+                        url = finalUrl,
+                        statusCode = fallbackResponse.code,
+                        responseSnippet = body.take(256),
+                        error = "HTTP ${fallbackResponse.code}"
+                    )
+                    throw GeminiApiException(
+                        "Ошибка обновления куки (HTTP ${fallbackResponse.code})",
+                        fallbackResponse.code
+                    )
                 }
 
                 lastCookieRotationMs.set(System.currentTimeMillis())
                 NetworkDebugLog.log(
-                    tag = "RotateCookies",
-                    method = "POST",
-                    url = ROTATE_COOKIES_URL,
-                    statusCode = response.code,
-                    requestSummary = "force=$force",
-                    responseSnippet = "absorbed=$absorbed cookies"
+                    tag = "RotateCookiesPage",
+                    method = "GET",
+                    url = finalUrl,
+                    statusCode = fallbackResponse.code,
+                    requestSummary = "force=$force (fallback)",
+                    responseSnippet = "received=$setCookieCount Set-Cookie headers"
                 )
             }
         }
@@ -267,9 +322,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     val description = row.strAt(12).orEmpty()
                     val modelNumber = row.intAt(17) ?: continue
 
-                    val known = DEFAULT_MODELS.firstOrNull { it.hash == hash }
+                    val known = DEFAULT_FALLBACK_MODELS.firstOrNull { it.hash == hash }
                     val id = known?.id ?: buildModelId(displayName, hash)
                     val tierCode = known?.tierCode ?: 1
+                    val shortName = known?.shortName ?: displayName
                     val thinkingLevel = known?.thinkingLevel
                         ?: if (modelNumber == 3 || displayName.contains("pro", ignoreCase = true) ||
                             displayName.contains("think", ignoreCase = true)
@@ -287,7 +343,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                             description = description,
                             modelNumber = modelNumber,
                             tierCode = tierCode,
-                            thinkingLevel = thinkingLevel
+                            thinkingLevel = thinkingLevel,
+                            shortName = shortName
                         )
                     )
                 }
@@ -421,7 +478,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         runCatching {
             ensureSessionReady()
 
-            val cookieHeader = cookieVault.getCookieHeader()
             val mediaType = mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
             val multipartBody = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
@@ -436,11 +492,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 .header("User-Agent", CHROME_ANDROID_UA)
                 .header("X-Tenant-Id", UPLOAD_TENANT_ID)
                 .header("Push-ID", pushId)
-                .header("Cookie", cookieHeader)
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
-                absorbSetCookies(response)
                 val body = response.body?.string().orEmpty().trim()
 
                 if (response.code == 401 || response.code == 403) {
@@ -489,13 +543,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         rid: String?,
         rcid: String?,
         model: DiscoveredModel?,
-        uploadedAttachments: List<Pair<String, String>> = emptyList()
+        uploadedAttachments: List<Pair<String, String>> = emptyList(),
+        isTemporaryChat: Boolean = false,
+        featureMode: Int? = null,
+        thinkingLevelOverride: Int? = null
     ): Flow<StreamChunk> = flow {
         ensureSessionReady()
 
         val activeAt = snlm0e
             ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
-        val effectiveModel = model ?: _availableModels.value.firstOrNull() ?: DEFAULT_MODELS.first()
+        val activeModel = model ?: _availableModels.value.firstOrNull() ?: DEFAULT_FALLBACK_MODELS.first()
+        val effectiveThinkingLevel = thinkingLevelOverride ?: activeModel.thinkingLevel
         val reqUuidUpper = UUID.randomUUID().toString().uppercase(Locale.US)
         val innerHexUuid = UUID.randomUUID().toString().replace("-", "").lowercase(Locale.US)
         val existingContextToken = cid?.let { contextTokens[it] }
@@ -508,8 +566,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             contextToken = existingContextToken,
             innerHexUuid = innerHexUuid,
             reqUuidUpper = reqUuidUpper,
-            model = effectiveModel,
-            uploadedAttachments = uploadedAttachments
+            model = activeModel,
+            uploadedAttachments = uploadedAttachments,
+            isTemporaryChat = isTemporaryChat,
+            featureMode = featureMode,
+            effectiveThinkingLevel = effectiveThinkingLevel
         )
 
         val fReq = json.encodeToString(
@@ -525,7 +586,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             .add("f.req", fReq)
             .build()
 
-        val modelHeader = buildModelExtHeader(effectiveModel)
+        val modelHeader = buildModelExtHeader(
+            model = activeModel,
+            isTemporaryChat = isTemporaryChat,
+            effectiveThinkingLevel = effectiveThinkingLevel
+        )
         val request = Request.Builder()
             .url(url)
             .post(formBody)
@@ -538,7 +603,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             .header("x-goog-ext-73010989-jspb", "[0]")
             .header("x-goog-ext-73010990-jspb", "[0,0,0]")
             .header("x-goog-ext-525001261-jspb", modelHeader)
-            .header("Cookie", cookieVault.getCookieHeader())
             .build()
 
         val call = httpClient.newCall(request)
@@ -551,8 +615,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
         try {
             call.execute().use { response ->
-                absorbSetCookies(response)
-
                 if (response.code == 401 || response.code == 403) {
                     _isSessionReady.value = false
                     NetworkDebugLog.log(
@@ -560,7 +622,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         method = "POST",
                         url = url,
                         statusCode = response.code,
-                        requestSummary = "model=${effectiveModel.id}, cid=${cid ?: "new"}",
+                        requestSummary = "model=${activeModel.id}, cid=${cid ?: "new"}, temp=$isTemporaryChat",
                         error = "HTTP ${response.code}"
                     )
                     throw GeminiAuthException("Сессия истекла (HTTP ${response.code}). Выполните вход заново.")
@@ -573,7 +635,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         method = "POST",
                         url = url,
                         statusCode = response.code,
-                        requestSummary = "model=${effectiveModel.id}, cid=${cid ?: "new"}",
+                        requestSummary = "model=${activeModel.id}, cid=${cid ?: "new"}, temp=$isTemporaryChat",
                         responseSnippet = errBody.take(512),
                         error = "HTTP ${response.code}"
                     )
@@ -588,7 +650,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     method = "POST",
                     url = url,
                     statusCode = response.code,
-                    requestSummary = "model=${effectiveModel.id} (${effectiveModel.modelNumber}), cid=${cid ?: "new"}, files=${uploadedAttachments.size}",
+                    requestSummary = "model=${activeModel.id} (${activeModel.modelNumber}), cid=${cid ?: "new"}, files=${uploadedAttachments.size}, temp=$isTemporaryChat, feature=${featureMode ?: "none"}, thinking=${effectiveThinkingLevel ?: "default"}",
                     responseSnippet = "Streaming started"
                 )
 
@@ -620,7 +682,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                         method = "POST",
                                         url = url,
                                         statusCode = response.code,
-                                        requestSummary = "model=${effectiveModel.id}, cid=${cid ?: "new"}",
+                                        requestSummary = "model=${activeModel.id}, cid=${cid ?: "new"}",
                                         error = "${env.message} (code=${env.code})"
                                     )
                                     if (env.code == 401 || env.code == 403 || env.code == 16) {
@@ -663,9 +725,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         clientUuid = generateClientUuid()
         lastCookieRotationMs.set(0L)
         contextTokens.clear()
+        cookieJar.clear()
         _accountEmail.value = null
         _isSessionReady.value = false
-        _availableModels.value = DEFAULT_MODELS
+        _availableModels.value = DEFAULT_FALLBACK_MODELS
     }
 
     private suspend fun ensureSessionReady() {
@@ -712,11 +775,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             .header("X-Same-Domain", "1")
             .header("x-goog-ext-525001261-jspb", buildBaseExtHeader())
             .header("x-goog-ext-73010989-jspb", "[0]")
-            .header("Cookie", cookieVault.getCookieHeader())
             .build()
 
         httpClient.newCall(request).execute().use { response ->
-            absorbSetCookies(response)
             val body = response.body?.string().orEmpty()
 
             if (response.code == 401 || response.code == 403) {
@@ -823,7 +884,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         innerHexUuid: String,
         reqUuidUpper: String,
         model: DiscoveredModel,
-        uploadedAttachments: List<Pair<String, String>>
+        uploadedAttachments: List<Pair<String, String>>,
+        isTemporaryChat: Boolean,
+        featureMode: Int?,
+        effectiveThinkingLevel: Int?
     ): JsonArray {
         val slots = MutableList<JsonElement>(81) { JsonNull }
 
@@ -876,12 +940,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         slots[27] = JsonPrimitive(1)
         slots[30] = buildJsonArray { add(JsonPrimitive(4)) }
         slots[41] = buildJsonArray { add(JsonPrimitive(1)) }
+        slots[45] = if (isTemporaryChat) JsonPrimitive(1) else JsonNull
+        slots[49] = if (featureMode != null) JsonPrimitive(featureMode) else JsonNull
         slots[53] = JsonPrimitive(0)
         slots[59] = JsonPrimitive(reqUuidUpper)
         slots[61] = buildJsonArray {}
         slots[68] = JsonPrimitive(1)
         slots[79] = JsonPrimitive(model.modelNumber)
-        slots[80] = model.thinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
+        slots[80] = effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
 
         return JsonArray(slots)
     }
@@ -915,7 +981,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         )
     }
 
-    private fun buildModelExtHeader(model: DiscoveredModel): String {
+    private fun buildModelExtHeader(
+        model: DiscoveredModel,
+        isTemporaryChat: Boolean,
+        effectiveThinkingLevel: Int?
+    ): String {
         return json.encodeToString(
             buildJsonArray {
                 add(JsonPrimitive(1))
@@ -925,7 +995,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(JsonPrimitive(model.hash))
                 add(JsonNull)
                 add(JsonNull)
-                add(JsonPrimitive(0))
+                add(JsonPrimitive(if (isTemporaryChat) 1 else 0))
                 add(buildJsonArray {
                     add(JsonPrimitive(4))
                     add(JsonPrimitive(5))
@@ -938,7 +1008,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(JsonNull)
                 add(JsonNull)
                 add(JsonPrimitive(model.modelNumber))
-                add(model.thinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull)
+                add(effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull)
                 add(JsonPrimitive(clientUuid))
             }
         )
@@ -970,41 +1040,24 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         return reqIdCounter.addAndGet(100_000)
     }
 
-    private fun absorbSetCookies(response: Response): Int {
+    private fun countSetCookies(response: Response): Int {
         var count = 0
         var current: Response? = response
         while (current != null) {
-            val headers = current.headers("Set-Cookie")
-            for (rawHeader in headers) {
-                if (parseAndStoreSetCookie(rawHeader)) {
-                    count++
-                }
-            }
+            count += current.headers("Set-Cookie").size
             current = current.priorResponse
         }
         return count
     }
 
-    private fun parseAndStoreSetCookie(setCookieHeader: String): Boolean {
-        val firstSegment = setCookieHeader.substringBefore(';').trim()
-        val eqIndex = firstSegment.indexOf('=')
-        if (eqIndex <= 0) return false
-        val name = firstSegment.substring(0, eqIndex).trim()
-        val value = firstSegment.substring(eqIndex + 1).trim()
-        if (name.isEmpty()) return false
-
-        val lowerHeader = setCookieHeader.lowercase(Locale.US)
-        val isDeletion = value.isEmpty() ||
-            value.equals("deleted", ignoreCase = true) ||
-            lowerHeader.contains("max-age=0") ||
-            lowerHeader.contains("expires=thu, 01 jan 1970")
-
-        if (isDeletion) {
-            return false
+    private fun buildRedirectChainSummary(response: Response): String {
+        val hops = mutableListOf<String>()
+        var current: Response? = response
+        while (current != null) {
+            hops.add("${current.code} ${current.request.url}")
+            current = current.priorResponse
         }
-
-        cookieVault.updateCookie(name, value)
-        return true
+        return hops.asReversed().joinToString(" -> ")
     }
 
     private fun extractRegexGroup(regex: Regex, input: String): String? {
@@ -1030,6 +1083,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
         private const val GEMINI_APP_URL = "https://gemini.google.com/app"
         private const val ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
+        private const val ROTATE_COOKIES_PAGE_URL =
+            "https://accounts.google.com/RotateCookiesPage?og_pid=658&rot=3&origin=https%3A%2F%2Fgemini.google.com&exp_id=0"
         private const val BATCH_EXECUTE_URL = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
         private const val STREAM_GENERATE_URL =
             "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
@@ -1060,34 +1115,49 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private val REGEX_QKIAYE = Regex("\"qKIAYe\":\\s*\"(.*?)\"")
         private val REGEX_OPEP7C = Regex("\"oPEP7c\":\\s*\"(.*?)\"")
 
-        val DEFAULT_MODELS: List<DiscoveredModel> = listOf(
+        val DEFAULT_FALLBACK_MODELS: List<DiscoveredModel> = listOf(
             DiscoveredModel(
-                id = "flash-lite",
+                id = "auto",
                 hash = "cf41b0e0dd7d53e5",
-                displayName = "Gemini Flash-Lite",
-                description = "Быстрый режим по умолчанию",
+                displayName = "Авто",
+                description = "Адаптируется к вашим потребностям",
                 modelNumber = 6,
                 tierCode = 1,
-                thinkingLevel = null
+                thinkingLevel = null,
+                shortName = "Auto"
             ),
             DiscoveredModel(
-                id = "flash",
+                id = "hydrogen",
                 hash = "fbb127bbb056c959",
-                displayName = "Gemini Flash",
-                description = "Сбалансированный быстрый ответ",
+                displayName = "Повседневные дела",
+                description = "4 Hydrogen",
                 modelNumber = 1,
                 tierCode = 1,
-                thinkingLevel = null
+                thinkingLevel = null,
+                shortName = "Hydrogen"
             ),
             DiscoveredModel(
-                id = "pro",
-                hash = "9d8ca3786ebdfbea",
-                displayName = "Gemini Pro",
-                description = "Сложные задачи и код",
+                id = "neon",
+                hash = "e6fa609c3fa255c0",
+                displayName = "Глубокий анализ",
+                description = "4 Neon",
                 modelNumber = 3,
-                tierCode = 1,
-                thinkingLevel = 1
+                tierCode = 2,
+                thinkingLevel = 1,
+                shortName = "Neon"
+            ),
+            DiscoveredModel(
+                id = "carbon",
+                hash = "95a4c0abcba24364",
+                displayName = "Код и сложные задачи",
+                description = "4 Carbon",
+                modelNumber = 8,
+                tierCode = 2,
+                thinkingLevel = 2,
+                shortName = "Carbon"
             )
         )
+
+        val DEFAULT_MODELS: List<DiscoveredModel> = DEFAULT_FALLBACK_MODELS
     }
 }
