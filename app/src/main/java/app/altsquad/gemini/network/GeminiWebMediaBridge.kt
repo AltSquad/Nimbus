@@ -63,6 +63,9 @@ object GeminiWebMediaBridge {
     @Volatile
     private var isLoadingGeminiPage: Boolean = false
 
+    @Volatile
+    private var activeNavWaiter: CompletableDeferred<String?>? = null
+
     private class RequestCompleter(
         private val outputStream: OutputStream,
         val deferred: CompletableDeferred<FetchOutcome>
@@ -132,6 +135,104 @@ object GeminiWebMediaBridge {
         return resolved
     }
 
+    suspend fun fetchImageViaNavigation(url: String, timeoutMs: Long = 25_000L): Pair<ByteArray, String?>? {
+        if (url.isBlank()) return null
+        val ctx = resolveAppContext() ?: return null
+        val baos = ByteArrayOutputStream()
+        val outcome = withTimeoutOrNull(timeoutMs) {
+            bridgeMutex.withLock {
+                val wvDeferred = CompletableDeferred<WebView?>()
+                mainHandler.post {
+                    wvDeferred.complete(runCatching { getOrCreateWebViewOnMain(ctx) }.getOrNull())
+                }
+                val view = wvDeferred.await() ?: return@withLock FetchOutcome.Error("WebView unavailable")
+
+                val navDeferred = CompletableDeferred<String?>()
+                activeNavWaiter = navDeferred
+                mainHandler.post {
+                    pageReady = false
+                    isLoadingGeminiPage = false
+                    view.loadUrl(url)
+                }
+
+                val finalUrl = withTimeoutOrNull(timeoutMs - 4_000L) { navDeferred.await() }
+                activeNavWaiter = null
+                if (finalUrl.isNullOrBlank()) {
+                    return@withLock FetchOutcome.Error("Navigation timed out")
+                }
+
+                val requestId = UUID.randomUUID().toString()
+                val deferred = CompletableDeferred<FetchOutcome>()
+                val completer = RequestCompleter(baos, deferred)
+                activeRequests[requestId] = completer
+                try {
+                    val quotedId = JSONObject.quote(requestId)
+                    val extractJs = """
+                        (function(reqId) {
+                            function sendBase64(dataUrl, mime) {
+                                var comma = dataUrl.indexOf(',');
+                                if (comma < 0) {
+                                    $JS_BRIDGE_NAME.onError(reqId, 'Invalid canvas dataUrl');
+                                    return;
+                                }
+                                var b64 = dataUrl.substring(comma + 1);
+                                $JS_BRIDGE_NAME.onMeta(reqId, mime, -1);
+                                var step = 32768;
+                                for (var i = 0; i < b64.length; i += step) {
+                                    $JS_BRIDGE_NAME.onChunk(reqId, b64.substring(i, Math.min(i + step, b64.length)));
+                                }
+                                $JS_BRIDGE_NAME.onDone(reqId);
+                            }
+                            function tryExtract(attempt) {
+                                try {
+                                    var img = document.querySelector('img');
+                                    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                                        var c = document.createElement('canvas');
+                                        c.width = img.naturalWidth;
+                                        c.height = img.naturalHeight;
+                                        var ctx2d = c.getContext('2d');
+                                        ctx2d.drawImage(img, 0, 0);
+                                        var dataUrl = c.toDataURL('image/png');
+                                        sendBase64(dataUrl, 'image/png');
+                                        return;
+                                    }
+                                    if (attempt < 15) {
+                                        setTimeout(function() { tryExtract(attempt + 1); }, 150);
+                                        return;
+                                    }
+                                    $JS_BRIDGE_NAME.onError(reqId, 'No decoded img at ' + window.location.href + ' (title=' + document.title + ')');
+                                } catch (e) {
+                                    $JS_BRIDGE_NAME.onError(reqId, 'Canvas extract error: ' + (e && e.message ? e.message : String(e)));
+                                }
+                            }
+                            tryExtract(0);
+                        })($quotedId);
+                    """.trimIndent()
+                    mainHandler.post {
+                        runCatching { view.evaluateJavascript(extractJs, null) }.onFailure { err ->
+                            activeRequests.remove(requestId)?.finishError(err.message ?: "JS eval failed")
+                        }
+                    }
+                    deferred.await()
+                } finally {
+                    activeRequests.remove(requestId)?.close()
+                }
+            }
+        } ?: FetchOutcome.Error("Timed out after ${timeoutMs}ms")
+
+        return when (outcome) {
+            is FetchOutcome.Success -> {
+                val bytes = baos.toByteArray()
+                if (bytes.isEmpty()) null else (bytes to (outcome.mimeType ?: "image/png"))
+            }
+            is FetchOutcome.Error -> {
+                Log.w(TAG, "fetchImageViaNavigation failed for $url: ${outcome.message}")
+                NetworkDebugLog.log(tag = "MediaBridge", method = "NAV", url = url, statusCode = null, error = outcome.message)
+                null
+            }
+        }
+    }
+
     suspend fun fetchBytes(url: String, timeoutMs: Long = 25_000L): Pair<ByteArray, String?>? {
         if (url.isBlank()) return null
         val baos = ByteArrayOutputStream()
@@ -193,7 +294,7 @@ object GeminiWebMediaBridge {
                 val targetHost = parsedUri?.host?.lowercase(Locale.US).orEmpty()
                 val targetScheme = parsedUri?.scheme?.lowercase(Locale.US) ?: "https"
                 val sameOriginBase = if (targetHost.isNotEmpty()) {
-                    "file:///android_asset/"
+                    "$targetScheme://$targetHost/"
                 } else {
                     null
                 }
@@ -389,6 +490,7 @@ object GeminiWebMediaBridge {
                     if (!url.isNullOrBlank() && url != "about:blank") {
                         pageReady = true
                         isLoadingGeminiPage = false
+                        activeNavWaiter?.complete(url)
                         if (isGeminiUrl(url)) {
                             notifyPageWaiters(true)
                         }
@@ -405,6 +507,7 @@ object GeminiWebMediaBridge {
                     if (request?.isForMainFrame == true) {
                         isLoadingGeminiPage = false
                         pageReady = false
+                        activeNavWaiter?.complete(null)
                         notifyPageWaiters(false)
                     }
                 }

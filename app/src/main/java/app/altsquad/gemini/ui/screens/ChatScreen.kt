@@ -915,6 +915,8 @@ fun ChatScreen(
                                 ) {
                                     AccountAvatarButton(
                                         accountEmail = if (uiState.isGuestMode) null else uiState.accountEmail,
+                                        avatarUrl = if (uiState.isGuestMode) null else uiState.accountAvatarUrl,
+                                        imageLoader = authenticatedImageLoader,
                                         isGuestMode = uiState.isGuestMode,
                                         onClick = { showAccountSheet = true }
                                     )
@@ -1425,6 +1427,8 @@ private fun ThinkingSpeedometerButton(
 @Composable
 private fun AccountAvatarButton(
     accountEmail: String?,
+    avatarUrl: String? = null,
+    imageLoader: ImageLoader? = null,
     isGuestMode: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -1471,6 +1475,17 @@ private fun AccountAvatarButton(
                         MaterialTheme.colorScheme.onPrimaryContainer
                     },
                     modifier = Modifier.size(18.dp)
+                )
+            }
+            if (!isGuestMode && !avatarUrl.isNullOrBlank() && imageLoader != null) {
+                AsyncImage(
+                    model = avatarUrl,
+                    imageLoader = imageLoader,
+                    contentDescription = "Аккаунты",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(CircleShape)
                 )
             }
         }
@@ -2199,7 +2214,7 @@ private fun AssistantMessageBlock(
             )
         }
 
-        if (message.taskStatus != null || message.taskSteps.isNotEmpty() || message.browserUrl != null) {
+        if (message.taskStatus != null || message.taskSteps.isNotEmpty()) {
             TaskProgressCard(
                 status = message.taskStatus,
                 steps = message.taskSteps,
@@ -2255,10 +2270,18 @@ private fun AssistantMessageBlock(
                 }
             }
         } else if (message.text.isNotBlank()) {
-            MarkdownRenderer(
-                content = message.text,
-                onQuoteSelected = onQuoteText
-            )
+            val displayText = remember(message.text) {
+                message.text
+                    .replace(Regex("https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/[^\\s)]*\\n*", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("(?m)^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"), "")
+                    .trim()
+            }
+            if (displayText.isNotBlank()) {
+                MarkdownRenderer(
+                    content = displayText,
+                    onQuoteSelected = onQuoteText
+                )
+            }
         }
 
         if (message.canvasArtifact != null) {
@@ -2452,77 +2475,87 @@ private fun CommandApprovalCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth()
     ) {
+        val isGenericPlaceholder = command.isBlank() ||
+            command.equals("Подтвердите выполнение команды в терминале", ignoreCase = true)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.size(32.dp)
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.size(38.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.Code,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(18.dp)
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Выполнить команду",
+                        text = if (isGenericPlaceholder) "Подтвердить действие" else "Выполнить команду",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Требуется ваше подтверждение для продолжения",
+                        text = "Gemini запрашивает разрешение на продолжение",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = command,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        lineHeight = 18.sp
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(12.dp)
-                )
+            if (!isGenericPlaceholder) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = command,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 18.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                    )
+                }
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = onDeny,
                     enabled = enabled,
-                    shape = RoundedCornerShape(18.dp)
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
                 ) {
-                    Text("Не разрешать")
+                    Text("Отклонить", fontWeight = FontWeight.Medium)
                 }
                 Button(
                     onClick = onAllow,
                     enabled = enabled,
-                    shape = RoundedCornerShape(18.dp)
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
                 ) {
-                    Text("Разрешить")
+                    Text("Разрешить", fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -2624,7 +2657,15 @@ private fun TaskProgressCard(
                 }
             }
 
-            if (!browserUrl.isNullOrBlank()) {
+            val showBrowserAction = !browserUrl.isNullOrBlank() &&
+                !browserUrl.contains("googleusercontent.com", ignoreCase = true) &&
+                !browserUrl.contains("usercontent.google.com", ignoreCase = true) &&
+                steps.none { it.url == browserUrl }
+            if (showBrowserAction && browserUrl != null) {
+                val hostLabel = remember(browserUrl) {
+                    runCatching { android.net.Uri.parse(browserUrl).host?.removePrefix("www.") }.getOrNull()
+                        ?.takeIf { it.isNotBlank() } ?: "ссылку"
+                }
                 FilledTonalButton(
                     onClick = { onOpenBrowser(browserUrl) },
                     shape = RoundedCornerShape(14.dp),
@@ -2636,7 +2677,7 @@ private fun TaskProgressCard(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Открыть браузер")
+                    Text("Открыть $hostLabel", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -4585,8 +4626,9 @@ private class GeminiGoogleImageFetcherFactory(
                     }
                 }.getOrNull()
             }
-            val targetBridgeUrl = GeminiWebClient.peekResolvedMediaUrl(url) ?: url
-            val resolved = okBytes ?: GeminiWebMediaBridge.fetchBytes(targetBridgeUrl)
+            val resolved = okBytes
+                ?: GeminiWebMediaBridge.fetchImageViaNavigation(url)
+                ?: GeminiWebMediaBridge.fetchBytes(url)
                 ?: throw IllegalStateException("Failed to fetch authenticated media: $url")
             SourceResult(
                 source = ImageSource(Buffer().write(resolved.first), options.context),

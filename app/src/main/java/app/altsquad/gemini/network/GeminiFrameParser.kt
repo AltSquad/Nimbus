@@ -47,8 +47,11 @@ internal object GeminiFrameParser {
     private val CARD_CONTENT_REGEX = Regex("^https?://googleusercontent\\.com/card_content/\\d+")
     private val PLACEHOLDER_URL_REGEX = Regex("https?://googleusercontent\\.com/(?:\\w+/)+\\d+\\n*")
     private val IMMERSIVE_CHIP_REGEX = Regex(
-        "https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/\\d*\\n*",
+        "https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/[^\\s)]*\\n*",
         RegexOption.IGNORE_CASE
+    )
+    private val STANDALONE_UUID_LINE_REGEX = Regex(
+        "(?m)^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"
     )
     private val IMAGE_TAG_REGEX = Regex(
         "<Image\\b[^>]*?/?>",
@@ -639,15 +642,6 @@ internal object GeminiFrameParser {
             }
         }
 
-        if (detectedBrowserUrl == null && cleanedText.isNotBlank()) {
-            val mdLinkMatch = Regex("\\[[^\\]]+\\]\\((https?://[^\\s)]+)\\)").find(cleanedText)
-            val candidateUrl = mdLinkMatch?.groupValues?.getOrNull(1)?.trim()
-            if (!candidateUrl.isNullOrBlank() &&
-                !candidateUrl.contains("googleusercontent.com", ignoreCase = true)
-            ) {
-                detectedBrowserUrl = candidateUrl
-            }
-        }
         return TaskExtractionResult(
             status = detectedStatus,
             steps = steps.take(20),
@@ -706,7 +700,7 @@ internal object GeminiFrameParser {
         if (rawText.isEmpty()) return ""
         var text = IMAGE_TAG_REGEX.replace(rawText, "")
         text = IMMERSIVE_TAG_REGEX.replace(text, "")
-        text = IMMERSIVE_CHIP_REGEX.replace(text, "")
+        text = STANDALONE_UUID_LINE_REGEX.replace(IMMERSIVE_CHIP_REGEX.replace(text, ""), "")
         text = PLACEHOLDER_URL_REGEX.replace(text, "")
         text = Regex("https?://googleusercontent\\.com/generated_music_content/\\d+").replace(text, "")
         text = text
