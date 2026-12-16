@@ -13,8 +13,8 @@ android {
         applicationId = "app.altsquad.gemini"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.4.4"
+        versionCode = 10
+        versionName = "1.5.0"
 
         vectorDrawables {
             useSupportLibrary = true

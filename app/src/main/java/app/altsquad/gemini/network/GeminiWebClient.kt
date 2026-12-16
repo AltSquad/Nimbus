@@ -72,21 +72,27 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         .followSslRedirects(true)
         .build()
 
+    private val imageHostCookies = ConcurrentHashMap<String, ConcurrentHashMap<String, Cookie>>()
+
     private val imageCookieJar = object : CookieJar {
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             val host = url.host.lowercase(Locale.US)
             if (host == "google.com" || host.endsWith(".google.com")) {
                 cookieJar.saveFromResponse(url, cookies)
+            } else if (host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")) {
+                val bucket = imageHostCookies.getOrPut(host) { ConcurrentHashMap() }
+                for (c in cookies) {
+                    if (c.value.isNotEmpty()) bucket[c.name] = c
+                }
             }
         }
 
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
             val host = url.host.lowercase(Locale.US)
-            // Per Gemini web protocol: lh3.googleusercontent.com is cross-site and MUST NOT receive .google.com cookies.
-            // *.google.com relays (lh3.google.com, work.fife.usercontent.google.com, contribution.usercontent.google.com)
-            // are same-site and DO receive .google.com cookies.
+            // Keep .google.com session cookies isolated from googleusercontent.com,
+            // but preserve any cookies explicitly issued by googleusercontent.com during redirect hops.
             if (host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")) {
-                return emptyList()
+                return imageHostCookies[host]?.values?.toList().orEmpty()
             }
             val baseCookies = cookieJar.loadForRequest(url)
             if (host != "google.com" && !host.endsWith(".google.com")) {
@@ -891,7 +897,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         !parsed.thoughts.isNullOrEmpty() ||
                         parsed.canvasArtifact != null ||
                         parsed.taskSteps.isNotEmpty() ||
-                        !parsed.taskStatus.isNullOrBlank()
+                        !parsed.taskStatus.isNullOrBlank() ||
+                        !parsed.browserScreenshotUrl.isNullOrBlank() ||
+                        !parsed.approvalCommand.isNullOrBlank()
                     ) {
                         messages.add(
                             ChatMessage(
@@ -910,7 +918,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                 turnRcid = parsed.rcid,
                                 taskStatus = parsed.taskStatus,
                                 taskSteps = parsed.taskSteps,
-                                browserUrl = parsed.browserUrl
+                                browserUrl = parsed.browserUrl,
+                                browserScreenshotUrl = parsed.browserScreenshotUrl,
+                                approvalCommand = parsed.approvalCommand
                             )
                         )
                     }
@@ -949,18 +959,24 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun renameChat(cid: String, newTitle: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
+            val cleanTitle = newTitle.trim()
             val payloadJson = json.encodeToString(
                 buildJsonArray {
                     add(JsonPrimitive(cid))
-                    add(JsonPrimitive(newTitle.trim()))
+                    add(JsonPrimitive(cleanTitle))
                 }
             )
-            try {
-                executeBatchRpc(RPC_RENAME_CHAT, payloadJson)
-            } catch (_: Exception) {
-                executeBatchRpc(RPC_RENAME_CHAT_FALLBACK, payloadJson)
+            val rpcs = listOf(RPC_RENAME_CHAT_PRIMARY, RPC_RENAME_CHAT, RPC_RENAME_CHAT_FALLBACK)
+            var lastErr: Exception? = null
+            for (rpc in rpcs) {
+                try {
+                    executeBatchRpc(rpc, payloadJson)
+                    return@runCatching Unit
+                } catch (e: Exception) {
+                    lastErr = e
+                }
             }
-            Unit
+            throw (lastErr ?: GeminiApiException("Не удалось переименовать чат"))
         }
     }
 
@@ -1290,20 +1306,56 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     private fun fetchNotebookSessionTokens(): Triple<String, String?, String?> {
         val nlmClient = httpClient.newBuilder()
-            .followRedirects(true)
-            .followSslRedirects(true)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
-        val req = Request.Builder()
-            .url("https://notebooklm.google.com/")
-            .get()
-            .header("User-Agent", DESKTOP_CHROME_UA)
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
-            .build()
-        val (finalUrl, statusCode, body) = nlmClient.newCall(req).execute().use { resp ->
-            Triple(resp.request.url.toString(), resp.code, resp.body?.string().orEmpty())
+        var currentUrl = "https://notebooklm.google.com/".toHttpUrl()
+        val visited = linkedSetOf<String>()
+        var finalUrl = currentUrl.toString()
+        var statusCode = 0
+        var body = ""
+        var isAuthRedirect = false
+
+        for (hop in 0 until 8) {
+            if (!visited.add(currentUrl.toString())) {
+                isAuthRedirect = true
+                break
+            }
+            val req = Request.Builder()
+                .url(currentUrl)
+                .get()
+                .header("User-Agent", DESKTOP_CHROME_UA)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+                .build()
+            nlmClient.newCall(req).execute().use { resp ->
+                statusCode = resp.code
+                finalUrl = resp.request.url.toString()
+                if (statusCode in 300..399) {
+                    val loc = resp.header("Location")?.trim()
+                    val nextUrl = loc?.let { currentUrl.resolve(it) }
+                    val nextStr = nextUrl?.toString().orEmpty()
+                    if (nextStr.contains("accounts.google.com/ServiceLogin", true) ||
+                        nextStr.contains("accounts.google.com/v3/signin", true) ||
+                        nextStr.contains("accounts.google.com/InteractiveLogin", true) ||
+                        nextUrl == null
+                    ) {
+                        isAuthRedirect = true
+                        finalUrl = nextStr.ifBlank { finalUrl }
+                        return@use
+                    }
+                    currentUrl = nextUrl
+                    return@use
+                }
+                body = resp.body?.string().orEmpty()
+            }
+            if (isAuthRedirect || statusCode !in 300..399) {
+                break
+            }
         }
-        val isAuthRedirect = finalUrl.contains("accounts.google.com", ignoreCase = true)
+        if (finalUrl.contains("accounts.google.com", ignoreCase = true)) {
+            isAuthRedirect = true
+        }
         val token = REGEX_SNLM0E.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
             ?: Regex("\\\"SNlM0e\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"").find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
         val bl = REGEX_CFB2H.find(body)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
@@ -2453,6 +2505,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_CLEAR_UNREAD = "MUAZcd"
         private const val RPC_LIBRARY_LIST = "jGArJ"
         private const val RPC_PIN_CHAT = "aPya6c"
+        private const val RPC_RENAME_CHAT_PRIMARY = "cFji9"
         private const val RPC_RENAME_CHAT = "Jy2u3c"
         private const val RPC_RENAME_CHAT_FALLBACK = "RcZs5d"
         private const val RPC_NLM_LIST_NOTEBOOKS = "wXbhsf"

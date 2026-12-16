@@ -48,9 +48,13 @@ import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
+import android.net.Uri
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -588,13 +592,31 @@ private fun parseInlineMarkdown(
                     val closeParen = text.indexOf(')', closeBracket + 2)
                     if (closeParen != -1) {
                         val label = text.substring(idx + 1, closeBracket)
-                        withStyle(
-                            SpanStyle(
-                                color = linkColor,
-                                textDecoration = TextDecoration.Underline
-                            )
-                        ) {
-                            append(label)
+                        val rawUrl = text.substring(closeBracket + 2, closeParen).trim()
+                        val resolvedUrl = unwrapGoogleRedirectUrl(rawUrl)
+                        if (resolvedUrl.startsWith("http://", true) || resolvedUrl.startsWith("https://", true)) {
+                            withLink(
+                                LinkAnnotation.Url(
+                                    url = resolvedUrl,
+                                    styles = TextLinkStyles(
+                                        style = SpanStyle(
+                                            color = linkColor,
+                                            textDecoration = TextDecoration.Underline
+                                        )
+                                    )
+                                )
+                            ) {
+                                append(label)
+                            }
+                        } else {
+                            withStyle(
+                                SpanStyle(
+                                    color = linkColor,
+                                    textDecoration = TextDecoration.Underline
+                                )
+                            ) {
+                                append(label)
+                            }
                         }
                         idx = closeParen + 1
                         continue
@@ -602,8 +624,60 @@ private fun parseInlineMarkdown(
                 }
             }
 
+            // Bare URL: https://... or http://...
+            if ((text.startsWith("https://", idx) || text.startsWith("http://", idx))) {
+                var end = idx
+                while (end < n && !text[end].isWhitespace() && text[end] !in charArrayOf('<', '>', '"', '\'')) {
+                    end++
+                }
+                while (end > idx && text[end - 1] in charArrayOf('.', ',', ';', ':', '!', '?', ')', ']')) {
+                    end--
+                }
+                val rawUrl = text.substring(idx, end)
+                if (rawUrl.length > 10) {
+                    val resolvedUrl = unwrapGoogleRedirectUrl(rawUrl)
+                    withLink(
+                        LinkAnnotation.Url(
+                            url = resolvedUrl,
+                            styles = TextLinkStyles(
+                                style = SpanStyle(
+                                    color = linkColor,
+                                    textDecoration = TextDecoration.Underline
+                                )
+                            )
+                        )
+                    ) {
+                        append(resolvedUrl)
+                    }
+                    idx = end
+                    continue
+                }
+            }
+
             append(text[idx])
             idx++
         }
     }
+}
+
+fun unwrapGoogleRedirectUrl(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    return runCatching {
+        val uri = Uri.parse(trimmed)
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path?.lowercase().orEmpty()
+        if ((host == "google.com" || host.endsWith(".google.com")) &&
+            (path == "/search" || path == "/url")
+        ) {
+            val inner = uri.getQueryParameter("q")?.trim()
+                ?: uri.getQueryParameter("url")?.trim()
+            if (!inner.isNullOrBlank()) {
+                when {
+                    inner.startsWith("https://", true) || inner.startsWith("http://", true) -> return inner
+                    inner.matches(Regex("^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(/.*)?$")) -> return "https://$inner"
+                }
+            }
+        }
+        trimmed
+    }.getOrDefault(trimmed)
 }

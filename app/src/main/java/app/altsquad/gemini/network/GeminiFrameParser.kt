@@ -255,6 +255,7 @@ internal object GeminiFrameParser {
             taskSteps = parsedCandidate?.taskSteps.orEmpty(),
             browserUrl = parsedCandidate?.browserUrl,
             browserScreenshotUrl = parsedCandidate?.browserScreenshotUrl,
+            approvalCommand = parsedCandidate?.approvalCommand,
             isComplete = parsedCandidate?.isComplete == true
         )
     }
@@ -293,13 +294,30 @@ internal object GeminiFrameParser {
                 resolvedText = if (resolvedText.isBlank()) docReport else "$resolvedText\n\n$docReport"
             }
         }
-        val canvasArtifact = extractCanvasArtifact(
-            richContent = richContent,
-            candidate = candidate,
-            rawText = rawText,
-            cleanedText = resolvedText,
-            thoughts = thoughts
-        )
+        val approvalCommand = extractApprovalCommand(candidate, richContent, resolvedText)
+        if (approvalCommand != null) {
+            resolvedText = resolvedText
+                .replace(Regex("[0-9a-fA-F]{7,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"), "")
+                .replace(Regex("terminal_[a-zA-Z0-9_]+"), "")
+                .replace(EXCESS_NEWLINES_REGEX, "\n\n")
+                .trim()
+        }
+
+        val rawCanvasArtifact = if (approvalCommand != null) {
+            null
+        } else {
+            extractCanvasArtifact(
+                richContent = richContent,
+                candidate = candidate,
+                rawText = rawText,
+                cleanedText = resolvedText,
+                thoughts = thoughts
+            )
+        }
+        val canvasArtifact = rawCanvasArtifact?.takeUnless { art ->
+            art.title.startsWith("terminal_", ignoreCase = true) ||
+                art.content.trim().matches(Regex("^[0-9a-fA-F]{7,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+        }
 
         val audioCovers = videos.filter { it.isAudio }.mapNotNull { it.coverUrl }.toSet()
         val filteredImages = if (audioCovers.isEmpty()) {
@@ -318,6 +336,7 @@ internal object GeminiFrameParser {
             taskSteps = taskExtraction.steps,
             browserUrl = taskExtraction.browserUrl,
             browserScreenshotUrl = browserScreenshotUrl,
+            approvalCommand = approvalCommand,
             isComplete = isComplete
         )
     }
@@ -792,6 +811,90 @@ internal object GeminiFrameParser {
                 }
             }
         }
+    }
+
+    private fun extractApprovalCommand(
+        candidate: JsonArray,
+        richContent: JsonElement?,
+        cleanedText: String
+    ): String? {
+        var foundTerminalMarker = false
+        val commandCandidates = mutableListOf<String>()
+
+        fun walk(el: JsonElement, depth: Int) {
+            if (depth > 16) return
+            when (el) {
+                is JsonPrimitive -> {
+                    if (!el.isString) return
+                    val s = el.content.trim()
+                    if (s.startsWith("terminal_", ignoreCase = true) ||
+                        s.equals("execute_bash", ignoreCase = true) ||
+                        s.equals("run_command", ignoreCase = true) ||
+                        s.contains("Выполнить команду", ignoreCase = true) ||
+                        s.contains("Run command", ignoreCase = true)
+                    ) {
+                        foundTerminalMarker = true
+                    }
+                    if (s.length in 3..600 &&
+                        !s.startsWith("http://", true) &&
+                        !s.startsWith("https://", true) &&
+                        !s.startsWith("c_") &&
+                        !s.startsWith("r_") &&
+                        !s.startsWith("rc_") &&
+                        !s.matches(Regex("^[0-9a-fA-F-]{20,}$")) &&
+                        (s.contains(" && ") ||
+                            s.startsWith("cd ") ||
+                            s.startsWith("git ") ||
+                            s.startsWith("npm ") ||
+                            s.startsWith("python") ||
+                            s.startsWith("bash ") ||
+                            s.startsWith("sh ") ||
+                            s.startsWith("curl ") ||
+                            s.startsWith("ls ") ||
+                            s.startsWith("cat ") ||
+                            s.startsWith("mkdir ") ||
+                            s.startsWith("rm ") ||
+                            s.startsWith("chmod ") ||
+                            s.startsWith("pip ") ||
+                            s.startsWith("docker ") ||
+                            s.startsWith("./"))
+                    ) {
+                        commandCandidates.add(s)
+                    }
+                }
+                is JsonArray -> el.forEach { walk(it, depth + 1) }
+                is JsonObject -> {
+                    for ((k, v) in el) {
+                        val lk = k.lowercase()
+                        if ((lk == "command" || lk == "cmd" || lk == "shell_command") && v is JsonPrimitive && v.isString) {
+                            val cmd = v.content.trim()
+                            if (cmd.isNotBlank()) {
+                                foundTerminalMarker = true
+                                commandCandidates.add(0, cmd)
+                            }
+                        } else {
+                            walk(v, depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (richContent != null && richContent !is JsonNull) {
+            walk(richContent, 0)
+        }
+        walk(candidate, 0)
+
+        val lowerText = cleanedText.lowercase()
+        val hasConfirmPrompt = lowerText.contains("хотите продолжить это действие") ||
+            lowerText.contains("выполнить команду") ||
+            lowerText.contains("confirm") && lowerText.contains("command")
+
+        if (!foundTerminalMarker && !hasConfirmPrompt) {
+            return null
+        }
+        return commandCandidates.firstOrNull()?.takeIf { it.isNotBlank() }
+            ?: if (hasConfirmPrompt) "Подтвердите выполнение команды в терминале" else null
     }
 
     private fun extractCanvasArtifact(

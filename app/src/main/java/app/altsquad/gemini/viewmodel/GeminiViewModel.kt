@@ -120,7 +120,23 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         isLenient = true
     }
 
-    private val _uiState = MutableStateFlow(GeminiUiState())
+    private val _uiState = MutableStateFlow(
+        run {
+            val hasSession = cookieVault.hasSession()
+            val isGuest = cookieVault.isGuestMode()
+            val cachedSessions = runCatching {
+                localChatStore.loadSessions().sortedByDescending { it.updatedAt }
+            }.getOrDefault(emptyList())
+            GeminiUiState(
+                screen = if (hasSession || isGuest) AppScreen.CHAT else AppScreen.AUTH,
+                isGuestMode = isGuest,
+                savedAccounts = cookieVault.getSavedAccounts(),
+                activeAccountId = cookieVault.getActiveAccountId(),
+                sessions = cachedSessions,
+                activeSessionId = cachedSessions.firstOrNull()?.id
+            )
+        }
+    )
     val uiState: StateFlow<GeminiUiState> = _uiState.asStateFlow()
 
     private var streamingJob: Job? = null
@@ -284,6 +300,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             if (!isGuest) {
                 refreshUsageLimits()
                 syncChatsInternal()
+                if (_uiState.value.sessions.isEmpty() && cookieVault.hasSession()) {
+                    delay(1200)
+                    syncChatsInternal()
+                }
             } else {
                 _uiState.update {
                     it.copy(
@@ -834,14 +854,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             if (remoteCid != null && !_uiState.value.isGuestMode) {
                 val res = webClient.renameChat(remoteCid, trimmed)
                 if (res.isFailure) {
-                    updateSession(sessionId) { session ->
-                        session.copy(title = previousTitle)
-                    }
-                    showSnackbar(
-                        res.exceptionOrNull()?.message
-                            ?: "Не удалось переименовать чат на сервере"
-                    )
-                    return@launch
+                    showSnackbar("Название сохранено локально (сервер не принял переименование)")
                 }
             }
             persistSessions()
@@ -874,8 +887,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     val needWebSync = data.documents.isEmpty() && data.media.isEmpty()
                     state.copy(
                         sessions = taggedSessions,
-                        libraryDocuments = data.documents,
-                        libraryMedia = data.media,
+                        libraryDocuments = if (data.documents.isNotEmpty()) data.documents else state.libraryDocuments,
+                        libraryMedia = if (data.media.isNotEmpty()) data.media else state.libraryMedia,
                         isLoadingLibrary = false,
                         isLibraryWebViewSyncNeeded = needWebSync
                     )
@@ -1504,6 +1517,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                     taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else msg.taskSteps,
                                     browserUrl = chunk.browserUrl ?: msg.browserUrl,
                                     browserScreenshotUrl = chunk.browserScreenshotUrl ?: msg.browserScreenshotUrl,
+                                    approvalCommand = chunk.approvalCommand ?: msg.approvalCommand,
                                     rcid = chunk.rcid ?: msg.rcid,
                                     turnRid = chunk.rid ?: msg.turnRid,
                                     turnRcid = chunk.rcid ?: msg.turnRcid,
