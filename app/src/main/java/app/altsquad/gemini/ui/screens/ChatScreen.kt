@@ -168,7 +168,9 @@ import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.CanvasArtifact
 import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.ChatMessage
+import androidx.compose.material.icons.rounded.SubdirectoryArrowRight
 import app.altsquad.gemini.data.ChatSession
+import app.altsquad.gemini.data.ElicitationGroup
 import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.LibraryDocument
 import app.altsquad.gemini.data.LibraryMediaItem
@@ -1111,6 +1113,9 @@ fun ChatScreen(
                                             onOpenBrowser = { url -> activeBrowserUrl = url },
                                             onApprovalDecision = { allow ->
                                                 onSendMessage(if (allow) "Разрешить" else "Не разрешать")
+                                            },
+                                            onSelectElicitation = { query ->
+                                                onSendMessage(query)
                                             },
                                             onQuoteText = onQuoteText,
                                             onRegenerate = onRegenerateLast,
@@ -2073,6 +2078,7 @@ private fun AssistantMessageBlock(
     onOpenCanvas: (CanvasArtifact) -> Unit,
     onOpenBrowser: (String) -> Unit,
     onApprovalDecision: (Boolean) -> Unit,
+    onSelectElicitation: (String) -> Unit,
     onQuoteText: (String) -> Unit,
     onRegenerate: () -> Unit,
     onReplyToMessage: (ChatMessage) -> Unit,
@@ -2177,6 +2183,14 @@ private fun AssistantMessageBlock(
             )
         }
 
+        if (message.elicitationGroup != null && message.elicitationGroup.options.isNotEmpty()) {
+            ElicitationGroupCard(
+                group = message.elicitationGroup,
+                enabled = !message.isStreaming,
+                onSelect = onSelectElicitation
+            )
+        }
+
         if (!message.approvalCommand.isNullOrBlank()) {
             CommandApprovalCard(
                 command = message.approvalCommand,
@@ -2277,6 +2291,60 @@ private fun AssistantMessageBlock(
                     Icon(
                         imageVector = Icons.Rounded.Share,
                         contentDescription = "Поделиться",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ElicitationGroupCard(
+    group: ElicitationGroup,
+    enabled: Boolean,
+    onSelect: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (group.message.isNotBlank()) {
+            Text(
+                text = group.message,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Normal),
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(bottom = 2.dp)
+            )
+        }
+        group.options.forEach { option ->
+            Surface(
+                onClick = { if (enabled) onSelect(option.query) },
+                enabled = enabled,
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = option.label,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.SubdirectoryArrowRight,
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )

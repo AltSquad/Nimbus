@@ -1,6 +1,8 @@
 package app.altsquad.gemini.network
 
 import app.altsquad.gemini.data.CanvasArtifact
+import app.altsquad.gemini.data.ElicitationGroup
+import app.altsquad.gemini.data.ElicitationOption
 import app.altsquad.gemini.data.GeneratedImage
 import app.altsquad.gemini.data.GeneratedVideo
 import app.altsquad.gemini.data.TaskStep
@@ -256,6 +258,7 @@ internal object GeminiFrameParser {
             browserUrl = parsedCandidate?.browserUrl,
             browserScreenshotUrl = parsedCandidate?.browserScreenshotUrl,
             approvalCommand = parsedCandidate?.approvalCommand,
+            elicitationGroup = parsedCandidate?.elicitationGroup,
             isComplete = parsedCandidate?.isComplete == true
         )
     }
@@ -294,6 +297,9 @@ internal object GeminiFrameParser {
                 resolvedText = if (resolvedText.isBlank()) docReport else "$resolvedText\n\n$docReport"
             }
         }
+        val (textWithoutElicitations, elicitationGroup) = extractElicitationGroup(resolvedText)
+        resolvedText = textWithoutElicitations
+
         val approvalCommand = extractApprovalCommand(candidate, richContent, resolvedText)
         if (approvalCommand != null) {
             resolvedText = resolvedText
@@ -337,6 +343,7 @@ internal object GeminiFrameParser {
             browserUrl = taskExtraction.browserUrl,
             browserScreenshotUrl = browserScreenshotUrl,
             approvalCommand = approvalCommand,
+            elicitationGroup = elicitationGroup,
             isComplete = isComplete
         )
     }
@@ -811,6 +818,41 @@ internal object GeminiFrameParser {
                 }
             }
         }
+    }
+
+    private val ELICITATION_GROUP_REGEX = Regex(
+        "<ElicitationsGroup\\b([^>]*)>([\\s\\S]*?)</ElicitationsGroup>",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val ELICITATION_ITEM_REGEX = Regex(
+        "<Elicitation\\b([^>]*)/?>",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val ATTR_MESSAGE_REGEX = Regex("message\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_LABEL_REGEX = Regex("label\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_QUERY_REGEX = Regex("query\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+
+    private fun extractElicitationGroup(text: String): Pair<String, ElicitationGroup?> {
+        val match = ELICITATION_GROUP_REGEX.find(text) ?: return text to null
+        val groupAttrs = match.groupValues.getOrNull(1).orEmpty()
+        val innerBody = match.groupValues.getOrNull(2).orEmpty()
+        val message = ATTR_MESSAGE_REGEX.find(groupAttrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val options = ELICITATION_ITEM_REGEX.findAll(innerBody).mapNotNull { itemMatch ->
+            val attrs = itemMatch.groupValues.getOrNull(1).orEmpty()
+            val label = ATTR_LABEL_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val query = ATTR_QUERY_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (label.isNotEmpty() && query.isNotEmpty()) {
+                ElicitationOption(label = label, query = query)
+            } else {
+                null
+            }
+        }.toList()
+
+        val cleaned = ELICITATION_GROUP_REGEX.replace(text, "")
+            .replace(EXCESS_NEWLINES_REGEX, "\n\n")
+            .trim()
+        val group = if (options.isNotEmpty()) ElicitationGroup(message = message, options = options) else null
+        return cleaned to group
     }
 
     private fun extractApprovalCommand(

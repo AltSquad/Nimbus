@@ -109,6 +109,18 @@ data class GeminiNotebook(
 )
 
 @Serializable
+data class ElicitationOption(
+    val label: String,
+    val query: String
+)
+
+@Serializable
+data class ElicitationGroup(
+    val message: String = "",
+    val options: List<ElicitationOption> = emptyList()
+)
+
+@Serializable
 data class CanvasArtifact(
     val title: String,
     val language: String = "html",
@@ -136,7 +148,8 @@ data class ChatMessage(
     val taskSteps: List<TaskStep> = emptyList(),
     val browserUrl: String? = null,
     val browserScreenshotUrl: String? = null,
-    val approvalCommand: String? = null
+    val approvalCommand: String? = null,
+    val elicitationGroup: ElicitationGroup? = null
 )
 
 @Serializable

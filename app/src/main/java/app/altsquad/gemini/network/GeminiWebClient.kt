@@ -33,6 +33,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import android.webkit.CookieManager
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
@@ -117,6 +118,29 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     }.getOrNull()?.let { merged[name] = it }
                 }
             }
+            val webViewCookieStr = runCatching {
+                CookieManager.getInstance().getCookie(url.toString())
+            }.getOrNull()
+            if (!webViewCookieStr.isNullOrBlank()) {
+                for (pair in webViewCookieStr.split(';')) {
+                    val eqIdx = pair.indexOf('=')
+                    if (eqIdx > 0) {
+                        val name = pair.substring(0, eqIdx).trim()
+                        val value = pair.substring(eqIdx + 1).trim()
+                        if (name.isNotEmpty() && value.isNotEmpty() && !merged.containsKey(name)) {
+                            runCatching {
+                                Cookie.Builder()
+                                    .name(name)
+                                    .value(value)
+                                    .domain(host)
+                                    .path("/")
+                                    .secure()
+                                    .build()
+                            }.getOrNull()?.let { merged[name] = it }
+                        }
+                    }
+                }
+            }
             return merged.values.toList()
         }
     }
@@ -147,10 +171,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     private fun buildImageHopRequest(template: Request, targetUrl: HttpUrl): Request {
         val host = targetUrl.host.lowercase(Locale.US)
+        val path = targetUrl.encodedPath
         val isGoogleDomain = host == "google.com" || host.endsWith(".google.com")
         val isGoogleUserContent = host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")
-        val isRdSigned = targetUrl.encodedPath.startsWith("/rd-gg/") || targetUrl.encodedPath.startsWith("/rd-gg-dl/")
-        val cleanTarget = if (isRdSigned && targetUrl.queryParameter("alr") != null) {
+        val isUserContentDownload = host.contains("usercontent.google.com")
+        val isRdSignedUserContent = isGoogleUserContent && (path.startsWith("/rd-gg/") || path.startsWith("/rd-gg-dl/"))
+        val cleanTarget = if (isRdSignedUserContent && targetUrl.queryParameter("alr") != null) {
             targetUrl.newBuilder().removeAllQueryParameters("alr").build()
         } else {
             targetUrl
@@ -163,7 +189,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             .header("User-Agent", CHROME_ANDROID_UA)
             .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
             .header("Referer", GEMINI_REFERER)
-        if (isRdSigned) {
+        if (isRdSignedUserContent || (isGoogleUserContent && (path.startsWith("/gg/") || path.startsWith("/gg-dl/")))) {
             builder
                 .removeHeader("Origin")
                 .removeHeader("Sec-Fetch-Storage-Access")
@@ -171,22 +197,30 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 .header("Sec-Fetch-Mode", "no-cors")
                 .header("Sec-Fetch-Dest", "image")
                 .header("Sec-Fetch-Site", "cross-site")
-        } else if (isGoogleDomain) {
+        } else if (isUserContentDownload) {
             builder
+                .removeHeader("Origin")
+                .removeHeader("Sec-Fetch-Storage-Access")
                 .header("Accept", "*/*")
-                .header("Origin", GEMINI_ORIGIN)
-                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Mode", "no-cors")
                 .header("Sec-Fetch-Dest", "empty")
                 .header("Sec-Fetch-Site", "same-site")
+        } else if (isGoogleDomain) {
+            builder
+                .removeHeader("Origin")
                 .removeHeader("Sec-Fetch-Storage-Access")
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .header("Sec-Fetch-Mode", "no-cors")
+                .header("Sec-Fetch-Dest", "image")
+                .header("Sec-Fetch-Site", "same-site")
         } else if (isGoogleUserContent) {
             builder
-                .header("Accept", "*/*")
-                .header("Origin", GEMINI_ORIGIN)
-                .header("Sec-Fetch-Mode", "cors")
-                .header("Sec-Fetch-Dest", "empty")
+                .removeHeader("Origin")
+                .removeHeader("Sec-Fetch-Storage-Access")
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .header("Sec-Fetch-Mode", "no-cors")
+                .header("Sec-Fetch-Dest", "image")
                 .header("Sec-Fetch-Site", "cross-site")
-                .header("Sec-Fetch-Storage-Access", "active")
         } else {
             builder
                 .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
@@ -899,7 +933,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         parsed.taskSteps.isNotEmpty() ||
                         !parsed.taskStatus.isNullOrBlank() ||
                         !parsed.browserScreenshotUrl.isNullOrBlank() ||
-                        !parsed.approvalCommand.isNullOrBlank()
+                        !parsed.approvalCommand.isNullOrBlank() ||
+                        parsed.elicitationGroup != null
                     ) {
                         messages.add(
                             ChatMessage(
@@ -920,7 +955,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                 taskSteps = parsed.taskSteps,
                                 browserUrl = parsed.browserUrl,
                                 browserScreenshotUrl = parsed.browserScreenshotUrl,
-                                approvalCommand = parsed.approvalCommand
+                                approvalCommand = parsed.approvalCommand,
+                                elicitationGroup = parsed.elicitationGroup
                             )
                         )
                     }
@@ -1306,6 +1342,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     private fun fetchNotebookSessionTokens(): Triple<String, String?, String?> {
         val nlmClient = httpClient.newBuilder()
+            .cookieJar(imageCookieJar)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -1316,7 +1353,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         var body = ""
         var isAuthRedirect = false
 
-        for (hop in 0 until 8) {
+        for (hop in 0 until 10) {
             if (!visited.add(currentUrl.toString())) {
                 isAuthRedirect = true
                 break
@@ -1324,7 +1361,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val req = Request.Builder()
                 .url(currentUrl)
                 .get()
-                .header("User-Agent", DESKTOP_CHROME_UA)
+                .header("User-Agent", CHROME_ANDROID_UA)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
                 .build()
@@ -1335,11 +1372,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     val loc = resp.header("Location")?.trim()
                     val nextUrl = loc?.let { currentUrl.resolve(it) }
                     val nextStr = nextUrl?.toString().orEmpty()
-                    if (nextStr.contains("accounts.google.com/ServiceLogin", true) ||
-                        nextStr.contains("accounts.google.com/v3/signin", true) ||
+                    val isInteractiveLogin = nextStr.contains("accounts.google.com/v3/signin", true) ||
                         nextStr.contains("accounts.google.com/InteractiveLogin", true) ||
-                        nextUrl == null
-                    ) {
+                        nextStr.contains("accounts.google.com/AccountChooser", true) ||
+                        (nextStr.contains("accounts.google.com/ServiceLogin", true) && !nextStr.contains("passive=", true))
+                    if (isInteractiveLogin || nextUrl == null) {
                         isAuthRedirect = true
                         finalUrl = nextStr.ifBlank { finalUrl }
                         return@use
