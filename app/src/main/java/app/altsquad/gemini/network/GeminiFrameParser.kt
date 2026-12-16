@@ -42,13 +42,20 @@ internal object GeminiFrameParser {
     private val CARD_CONTENT_REGEX = Regex("^https?://googleusercontent\\.com/card_content/\\d+")
     private val PLACEHOLDER_URL_REGEX = Regex("https?://googleusercontent\\.com/(?:\\w+/)+\\d+\\n*")
     private const val XSSI_PREFIX = ")]}'"
+    private const val MAX_MULTILINE_BUFFER_CHARS = 2 * 1024 * 1024
 
     /**
-     * Reads the next length-prefixed Google `rt=c` JSON array frame from [reader].
-     * Each frame length N is measured in UTF-16 code units (JVM Char).
+     * Reads the next Google `rt=c` JSON array frame from [reader] line-by-line.
+     * Avoids fixed-char reads against byte/codepoint length prefixes that misalign on Cyrillic/UTF-8.
      * Returns null when EOF is reached.
      */
-    fun readNextFrame(reader: BufferedReader, state: FrameReaderState): JsonArray? {
+    fun readNextFrame(
+        reader: BufferedReader,
+        state: FrameReaderState,
+        onRawLine: ((String) -> Unit)? = null
+    ): JsonArray? {
+        val multilineBuffer = StringBuilder()
+
         while (true) {
             val line = reader.readLine() ?: return null
             val trimmed = line.trim()
@@ -60,34 +67,44 @@ internal object GeminiFrameParser {
             }
             state.strippedPrefix = true
 
-            val length = trimmed.toIntOrNull()
-            if (length != null && length > 0) {
-                val buffer = CharArray(length)
-                var totalRead = 0
-                while (totalRead < length) {
-                    val count = reader.read(buffer, totalRead, length - totalRead)
-                    if (count == -1) break
-                    totalRead += count
+            if (multilineBuffer.isEmpty()) {
+                // Skip pure numeric length-prefix lines (e.g. "284", "1412")
+                if (trimmed.all { it.isDigit() }) {
+                    continue
                 }
-                if (totalRead <= 0) return null
-                val rawFrame = String(buffer, 0, totalRead).trim()
-                if (rawFrame.isEmpty()) continue
-                val parsed = parseFrameArray(rawFrame)
-                if (parsed != null) return parsed
-            } else if (trimmed.startsWith("[")) {
-                val parsed = parseFrameArray(trimmed)
-                if (parsed != null) return parsed
+
+                onRawLine?.invoke(trimmed)
+
+                if (trimmed.startsWith("[")) {
+                    val parsed = parseFrameArray(trimmed)
+                    if (parsed != null) return parsed
+
+                    // Rare case: frame split across multiple lines
+                    multilineBuffer.append(trimmed)
+                }
+            } else {
+                multilineBuffer.append('\n').append(trimmed)
+                val candidate = multilineBuffer.toString()
+                val parsed = parseFrameArray(candidate)
+                if (parsed != null) {
+                    multilineBuffer.setLength(0)
+                    return parsed
+                }
+                if (multilineBuffer.length > MAX_MULTILINE_BUFFER_CHARS) {
+                    multilineBuffer.setLength(0)
+                }
             }
         }
     }
 
     suspend fun readFramesSuspending(
         reader: BufferedReader,
+        onRawLine: ((String) -> Unit)? = null,
         onFrame: suspend (JsonArray) -> Boolean
     ) {
         val state = FrameReaderState()
         while (true) {
-            val frame = readNextFrame(reader, state) ?: break
+            val frame = readNextFrame(reader, state, onRawLine) ?: break
             if (!onFrame(frame)) break
         }
     }
@@ -118,12 +135,20 @@ internal object GeminiFrameParser {
                     if (!payloadStr.isNullOrEmpty()) {
                         envelopes.add(ParsedEnvelope.WrbFrame(rpcId = rpcId, payloadJson = payloadStr))
                     } else {
+                        val errorContainer = part.getOrNull(5)
                         val errorCode = extractWrbErrorCode(part)
                         if (errorCode != null) {
                             envelopes.add(
                                 ParsedEnvelope.ErrorFrame(
                                     code = errorCode,
                                     message = errorMessageForCode(errorCode)
+                                )
+                            )
+                        } else if (errorContainer != null && errorContainer !is JsonNull) {
+                            envelopes.add(
+                                ParsedEnvelope.ErrorFrame(
+                                    code = null,
+                                    message = "Сервер Gemini отклонил запрос: ${errorContainer.toString().take(160)}"
                                 )
                             )
                         }
@@ -136,6 +161,7 @@ internal object GeminiFrameParser {
                         ?.arrAt(1)
                         ?.intAt(0)
                         ?: part.intAt(5)
+                        ?: findFirstInt(part.getOrNull(5))
                     envelopes.add(
                         ParsedEnvelope.ErrorFrame(
                             code = code,
@@ -292,6 +318,27 @@ internal object GeminiFrameParser {
         }
     }
 
+    private fun findFirstInt(element: JsonElement?): Int? {
+        return when (element) {
+            is JsonPrimitive -> element.intOrNull
+            is JsonArray -> {
+                for (child in element) {
+                    val found = findFirstInt(child)
+                    if (found != null) return found
+                }
+                null
+            }
+            is JsonObject -> {
+                for (child in element.values) {
+                    val found = findFirstInt(child)
+                    if (found != null) return found
+                }
+                null
+            }
+            else -> null
+        }
+    }
+
     private fun isValidImageUrl(url: String): Boolean {
         return url.startsWith("https://") || url.startsWith("http://")
     }
@@ -305,9 +352,10 @@ internal object GeminiFrameParser {
     }
 
     private fun extractWrbErrorCode(part: JsonArray): Int? {
-        val errorContainer = part.arrAt(5) ?: return null
+        val errorContainer = part.arrAt(5) ?: return part.intAt(5)
         return errorContainer.arrAt(2)?.arrAt(0)?.arrAt(1)?.intAt(0)
             ?: errorContainer.intAt(0)
+            ?: findFirstInt(errorContainer)
     }
 
     private fun parseFrameArray(raw: String): JsonArray? {

@@ -612,15 +612,23 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
         var lastEmittedChunk: StreamChunk? = null
         var emittedComplete = false
+        var emittedAnyContent = false
+        var frameCount = 0
+        var wrbCount = 0
+        var chunkCount = 0
+        val rawPreview = StringBuilder()
 
         try {
             call.execute().use { response ->
-                if (response.code == 401 || response.code == 403) {
+                val finalUrl = response.request.url.toString()
+                if (response.code == 401 || response.code == 403 ||
+                    finalUrl.contains("accounts.google.com", ignoreCase = true)
+                ) {
                     _isSessionReady.value = false
                     NetworkDebugLog.log(
                         tag = "StreamGenerate",
                         method = "POST",
-                        url = url,
+                        url = finalUrl,
                         statusCode = response.code,
                         requestSummary = "model=${activeModel.id}, cid=${cid ?: "new"}, temp=$isTemporaryChat",
                         error = "HTTP ${response.code}"
@@ -633,7 +641,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     NetworkDebugLog.log(
                         tag = "StreamGenerate",
                         method = "POST",
-                        url = url,
+                        url = finalUrl,
                         statusCode = response.code,
                         requestSummary = "model=${activeModel.id}, cid=${cid ?: "new"}, temp=$isTemporaryChat",
                         responseSnippet = errBody.take(512),
@@ -648,26 +656,40 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 NetworkDebugLog.log(
                     tag = "StreamGenerate",
                     method = "POST",
-                    url = url,
+                    url = finalUrl,
                     statusCode = response.code,
                     requestSummary = "model=${activeModel.id} (${activeModel.modelNumber}), cid=${cid ?: "new"}, files=${uploadedAttachments.size}, temp=$isTemporaryChat, feature=${featureMode ?: "none"}, thinking=${effectiveThinkingLevel ?: "default"}",
                     responseSnippet = "Streaming started"
                 )
 
                 BufferedReader(InputStreamReader(bodyStream, StandardCharsets.UTF_8)).use { br ->
-                    GeminiFrameParser.readFramesSuspending(br) { frameArray ->
+                    GeminiFrameParser.readFramesSuspending(
+                        reader = br,
+                        onRawLine = { line ->
+                            if (rawPreview.length < 900) {
+                                if (rawPreview.isNotEmpty()) rawPreview.append(" | ")
+                                rawPreview.append(line.take(450))
+                            }
+                        }
+                    ) { frameArray ->
                         currentCoroutineContext().ensureActive()
+                        frameCount++
                         val envelopes = GeminiFrameParser.extractEnvelopes(frameArray)
                         for (env in envelopes) {
                             currentCoroutineContext().ensureActive()
                             when (env) {
                                 is ParsedEnvelope.WrbFrame -> {
+                                    wrbCount++
                                     val chunk = GeminiFrameParser.parseStreamPayload(env.payloadJson)
                                     if (chunk != null) {
+                                        chunkCount++
                                         val tokenCid = chunk.cid ?: cid
                                         val tokenVal = chunk.contextToken
                                         if (!tokenCid.isNullOrBlank() && !tokenVal.isNullOrBlank()) {
                                             contextTokens[tokenCid] = tokenVal
+                                        }
+                                        if (chunk.text.isNotBlank() || chunk.generatedImages.isNotEmpty()) {
+                                            emittedAnyContent = true
                                         }
                                         lastEmittedChunk = chunk
                                         if (chunk.isComplete) {
@@ -680,9 +702,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                     NetworkDebugLog.log(
                                         tag = "StreamGenerate",
                                         method = "POST",
-                                        url = url,
+                                        url = finalUrl,
                                         statusCode = response.code,
                                         requestSummary = "model=${activeModel.id}, cid=${cid ?: "new"}",
+                                        responseSnippet = rawPreview.toString().take(512),
                                         error = "${env.message} (code=${env.code})"
                                     )
                                     if (env.code == 401 || env.code == 403 || env.code == 16) {
@@ -698,6 +721,21 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         }
                         true
                     }
+                }
+
+                NetworkDebugLog.log(
+                    tag = "StreamGenerate:Done",
+                    method = "POST",
+                    url = finalUrl,
+                    statusCode = response.code,
+                    requestSummary = "frames=$frameCount, wrb=$wrbCount, chunks=$chunkCount, textLen=${lastEmittedChunk?.text?.length ?: 0}",
+                    responseSnippet = rawPreview.toString().take(800)
+                )
+
+                if (!emittedAnyContent) {
+                    throw GeminiApiException(
+                        "Сервер вернул пустой ответ (фреймов: $frameCount, wrb: $wrbCount). Подробности в Сетевом логе."
+                    )
                 }
 
                 val finalChunk = lastEmittedChunk
@@ -992,7 +1030,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(JsonNull)
                 add(JsonNull)
                 add(JsonNull)
-                add(JsonPrimitive(model.hash))
+                add(if (model.hash.isNotBlank()) JsonPrimitive(model.hash) else JsonNull)
                 add(JsonNull)
                 add(JsonNull)
                 add(JsonPrimitive(if (isTemporaryChat) 1 else 0))
