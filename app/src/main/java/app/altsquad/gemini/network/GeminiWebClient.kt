@@ -328,6 +328,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val _accountEmail = MutableStateFlow<String?>(null)
     val accountEmail: StateFlow<String?> = _accountEmail.asStateFlow()
 
+    private val _accountAvatarUrl = MutableStateFlow<String?>(null)
+    val accountAvatarUrl: StateFlow<String?> = _accountAvatarUrl.asStateFlow()
+
     private val _isSessionReady = MutableStateFlow(false)
     val isSessionReady: StateFlow<Boolean> = _isSessionReady.asStateFlow()
 
@@ -466,6 +469,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 } else {
                     extractRegexGroup(REGEX_OPEP7C, body)?.takeIf { it.isNotBlank() }
                 }
+                val extractedAvatar = if (guestRequested) {
+                    null
+                } else {
+                    REGEX_AVATAR_URL.find(body)?.value
+                        ?.replace("\\u003d", "=")
+                        ?.replace("\\u0026", "&")
+                        ?.replace("\\/", "/")
+                        ?.takeIf { it.startsWith("https://") }
+                }
 
                 snlm0e = if (guestRequested) null else extractedAt
                 bl = extractedBl
@@ -476,6 +488,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 taskModeOnboarded = false
                 _isGuestSession.value = guestRequested
                 _accountEmail.value = extractedEmail
+                _accountAvatarUrl.value = extractedAvatar
                 if (guestRequested) {
                     _hasProSubscription.value = false
                     _supportsPersonalIntelligence.value = false
@@ -1966,6 +1979,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         contextTokens.clear()
         cookieJar.clear()
         _accountEmail.value = null
+        _accountAvatarUrl.value = null
         _isSessionReady.value = false
         _isGuestSession.value = false
         _hasProSubscription.value = false
@@ -2902,6 +2916,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private val REGEX_QKIAYE = Regex("\"qKIAYe\":\\s*\"(.*?)\"")
         private val REGEX_THYKHD = Regex("\"thykhd\":\\s*\"(.*?)\"", RegexOption.IGNORE_CASE)
         private val REGEX_OPEP7C = Regex("\"oPEP7c\":\\s*\"(.*?)\"")
+        private val REGEX_AVATAR_URL = Regex("https:(?:/|\\\\/){2}lh3\\.googleusercontent\\.com(?:/|\\\\/)(?:a|ogw)(?:/|\\\\/)[A-Za-z0-9_\\-=%\\\\u]+")
 
         val DEFAULT_FALLBACK_MODELS: List<DiscoveredModel> = listOf(
             DiscoveredModel(

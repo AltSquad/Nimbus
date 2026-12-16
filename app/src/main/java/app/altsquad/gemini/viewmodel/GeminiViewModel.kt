@@ -69,6 +69,7 @@ data class GeminiUiState(
     val isSessionReady: Boolean = false,
     val isGuestMode: Boolean = false,
     val accountEmail: String? = null,
+    val accountAvatarUrl: String? = null,
     val savedAccounts: List<SavedAccount> = emptyList(),
     val activeAccountId: String? = null,
     val sessions: List<ChatSession> = emptyList(),
@@ -174,6 +175,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         activeAccountId = cookieVault.getActiveAccountId()
                     )
                 }
+            }
+        }
+        viewModelScope.launch {
+            webClient.accountAvatarUrl.collect { avatarUrl ->
+                _uiState.update { it.copy(accountAvatarUrl = avatarUrl) }
             }
         }
         viewModelScope.launch {
