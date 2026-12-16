@@ -94,7 +94,24 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             // Keep .google.com session cookies isolated from googleusercontent.com,
             // but preserve any cookies explicitly issued by googleusercontent.com during redirect hops.
             if (host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")) {
-                return imageHostCookies[host]?.values?.toList().orEmpty()
+                val mergedUc = LinkedHashMap<String, Cookie>()
+                imageHostCookies[host]?.values?.forEach { mergedUc[it.name] = it }
+                val cmRaw = runCatching { CookieManager.getInstance().getCookie(url.toString()) }.getOrNull()
+                if (!cmRaw.isNullOrBlank()) {
+                    for (pair in cmRaw.split(';')) {
+                        val eqIdx = pair.indexOf('=')
+                        if (eqIdx > 0) {
+                            val name = pair.substring(0, eqIdx).trim()
+                            val value = pair.substring(eqIdx + 1).trim()
+                            if (name.isNotEmpty() && value.isNotEmpty() && !mergedUc.containsKey(name)) {
+                                runCatching {
+                                    Cookie.Builder().name(name).value(value).domain(host).path("/").secure().build()
+                                }.getOrNull()?.let { mergedUc[name] = it }
+                            }
+                        }
+                    }
+                }
+                return mergedUc.values.toList()
             }
             val baseCookies = cookieJar.loadForRequest(url)
             if (host != "google.com" && !host.endsWith(".google.com")) {
@@ -276,6 +293,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         }
                         lastResponse = resp
                         if (!resp.isSuccessful || contentType.startsWith("text/html")) {
+                            resolvedMediaUrls[original.url.toString()] = hopReq.url.toString()
                             NetworkDebugLog.log(
                                 tag = "ImageLoad",
                                 method = hopReq.method,
@@ -2043,15 +2061,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val items = mutableListOf<SavedInfoItem>()
             val seenIds = linkedSetOf<String>()
 
-            // 1. Try batchexecute RPCs on /saved-info
-            val listRpcs = listOf("p26vfd", "ESY5D")
-            for (rpc in listRpcs) {
-                val payload = if (rpc == "ESY5D") "[null,[202]]" else "[]"
-                val res = runCatching { executeBatchRpc(rpc, payload, sourcePath = "/saved-info") }.getOrNull()
-                if (res != null) {
-                    extractSavedInfoFromJson(res, items, seenIds)
-                    if (items.isNotEmpty()) return@runCatching items
+            val wvPage = GeminiWebMediaBridge.warmUpAndFetchHtml("https://gemini.google.com/saved-info?hl=$hl")
+            if (wvPage != null) {
+                val html = wvPage.second
+                val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
+                for (m in dataRegex.findAll(html)) {
+                    val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
+                    extractSavedInfoFromJson(el, items, seenIds)
                 }
+                if (items.isNotEmpty()) return@runCatching items
             }
 
             // 2. Fallback: fetch https://gemini.google.com/saved-info HTML & parse AF_initDataCallback
@@ -2179,6 +2197,38 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun fetchGeminiActivity(): Result<GeminiActivitySummary> = withContext(Dispatchers.IO) {
         runCatching {
+            val wvResult = GeminiWebMediaBridge.warmUpAndFetchHtml("https://myactivity.google.com/product/gemini?hl=ru")
+            if (wvResult != null) {
+                val finalUrl = wvResult.first.orEmpty()
+                val html = wvResult.second
+                if (finalUrl.contains("accounts.google.com/ServiceLogin", ignoreCase = true) ||
+                    finalUrl.contains("accounts.google.com/v3/signin", ignoreCase = true)
+                ) {
+                    return@runCatching GeminiActivitySummary(requiresWebAuth = true)
+                }
+                val isPaused = html.contains("Приостановлено", ignoreCase = true) ||
+                    html.contains("Paused", ignoreCase = true) ||
+                    html.contains("История приостановлена", ignoreCase = true)
+                val autoDelete = when {
+                    html.contains("3 мес", ignoreCase = true) -> "Автоудаление: 3 мес."
+                    html.contains("18 мес", ignoreCase = true) -> "Автоудаление: 18 мес."
+                    html.contains("36 мес", ignoreCase = true) -> "Автоудаление: 36 мес."
+                    else -> ""
+                }
+                val items = mutableListOf<GeminiActivityItem>()
+                val seen = linkedSetOf<String>()
+                val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
+                for (m in dataRegex.findAll(html)) {
+                    val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
+                    extractActivityItemsFromJson(el, items, seen)
+                }
+                return@runCatching GeminiActivitySummary(
+                    isTrackingEnabled = !isPaused,
+                    autoDeleteLabel = autoDelete,
+                    items = items.take(40),
+                    requiresWebAuth = false
+                )
+            }
             val client = buildMyActivityClient()
             val req = Request.Builder()
                 .url("https://myactivity.google.com/product/gemini?hl=ru")
@@ -2765,6 +2815,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     }
 
     companion object {
+        private val resolvedMediaUrls = ConcurrentHashMap<String, String>()
+        fun peekResolvedMediaUrl(originalUrl: String): String? = resolvedMediaUrls[originalUrl]
+
         private const val GEMINI_ORIGIN = "https://gemini.google.com"
         private const val GEMINI_REFERER = "https://gemini.google.com/"
         private const val ACCOUNTS_ORIGIN = "https://accounts.google.com"
