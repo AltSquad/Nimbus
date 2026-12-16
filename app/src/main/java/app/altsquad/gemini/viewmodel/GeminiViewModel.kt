@@ -53,6 +53,7 @@ data class GeminiUiState(
     val selectedModel: DiscoveredModel? = null,
     val pendingAttachments: List<ChatAttachment> = emptyList(),
     val isStreaming: Boolean = false,
+    val hasProSubscription: Boolean = false,
     val isTaskMode: Boolean = false,
     val isTemporaryChat: Boolean = false,
     val selectedToolMode: Int? = null,
@@ -105,6 +106,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             webClient.isSessionReady.collect { ready ->
                 _uiState.update { it.copy(isSessionReady = ready) }
+            }
+        }
+        viewModelScope.launch {
+            webClient.hasProSubscription.collect { hasPro ->
+                _uiState.update { state ->
+                    state.copy(
+                        hasProSubscription = hasPro,
+                        isTaskMode = if (hasPro) state.isTaskMode else false
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -317,7 +328,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTaskMode(enabled: Boolean) {
-        _uiState.update { it.copy(isTaskMode = enabled) }
+        _uiState.update { state ->
+            state.copy(isTaskMode = enabled && state.hasProSubscription)
+        }
     }
 
     fun toggleTemporaryChat() {
@@ -924,6 +937,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 canNavigateBackFromAuth = false,
                 isSessionReady = false,
                 accountEmail = null,
+                hasProSubscription = false,
+                isTaskMode = false,
                 isTemporaryChat = false,
                 temporarySession = null,
                 pendingAttachments = emptyList(),

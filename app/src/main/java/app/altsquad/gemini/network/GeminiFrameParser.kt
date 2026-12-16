@@ -286,8 +286,10 @@ internal object GeminiFrameParser {
         val generatedField = sparseField(richContent, arrayIndex = 7, objectKey = "8")
         parseGeneratedImages(generatedField, images, seenKeys)
 
-        // Recursive fallback scan over candidate[12] for any real googleusercontent image URLs
-        collectGoogleUserContentImages(richContent, images, seenKeys)
+        // Recursive fallback scan over candidate[12] only when structured fields found no images
+        if (images.isEmpty()) {
+            collectGoogleUserContentImages(richContent, images, seenKeys)
+        }
 
         return images
     }

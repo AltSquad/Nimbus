@@ -71,20 +71,56 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             }
             val merged = LinkedHashMap<String, Cookie>()
             for (cookie in baseCookies) {
-                merged[cookie.name] = cookie
+                val name = cookie.name
+                if (!name.equals("OSID", ignoreCase = true) &&
+                    !name.equals("__Secure-OSID", ignoreCase = true) &&
+                    !name.startsWith("__Host-", ignoreCase = true)
+                ) {
+                    merged[name] = cookie
+                }
             }
-            val googleCookies = cookieJar.loadForRequest(GEMINI_APP_URL.toHttpUrl())
-            for (cookie in googleCookies) {
-                if (!merged.containsKey(cookie.name)) {
+            for ((rawName, rawValue) in cookieVault.getAllCookies()) {
+                val name = rawName.trim()
+                val value = rawValue.trim()
+                if (name in GLOBAL_IMAGE_COOKIE_NAMES && value.isNotEmpty() && !merged.containsKey(name)) {
                     runCatching {
                         Cookie.Builder()
-                            .name(cookie.name)
-                            .value(cookie.value)
+                            .name(name)
+                            .value(value)
                             .domain(host)
                             .path("/")
                             .secure()
                             .build()
-                    }.getOrNull()?.let { merged[cookie.name] = it }
+                    }.getOrNull()?.let { merged[name] = it }
+                }
+            }
+            val webCookieHeader = runCatching {
+                android.webkit.CookieManager.getInstance().getCookie(url.toString())
+            }.getOrNull()
+            if (!webCookieHeader.isNullOrBlank()) {
+                for (segment in webCookieHeader.split(';')) {
+                    val pair = segment.trim()
+                    if (pair.isEmpty()) continue
+                    val eqIdx = pair.indexOf('=')
+                    if (eqIdx <= 0) continue
+                    val name = pair.substring(0, eqIdx).trim()
+                    val value = pair.substring(eqIdx + 1).trim()
+                    if (name.isEmpty() || value.isEmpty()) continue
+                    if (name.equals("OSID", ignoreCase = true) ||
+                        name.equals("__Secure-OSID", ignoreCase = true) ||
+                        name.startsWith("__Host-", ignoreCase = true)
+                    ) {
+                        continue
+                    }
+                    runCatching {
+                        Cookie.Builder()
+                            .name(name)
+                            .value(value)
+                            .domain(host)
+                            .path("/")
+                            .secure()
+                            .build()
+                    }.getOrNull()?.let { merged[name] = it }
                 }
             }
             return merged.values.toList()
@@ -98,7 +134,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             .followSslRedirects(true)
             .addInterceptor { chain ->
                 val original = chain.request()
-                val request = original.newBuilder()
+                val host = original.url.host.lowercase(Locale.US)
+                val isGoogleUserContent = host == "googleusercontent.com" ||
+                    host.endsWith(".googleusercontent.com")
+                val builder = original.newBuilder()
                     .removeHeader("Origin")
                     .removeHeader("X-Same-Domain")
                     .removeHeader("X-Requested-With")
@@ -106,8 +145,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     .header("User-Agent", CHROME_ANDROID_UA)
                     .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
                     .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
-                    .header("Referer", GEMINI_REFERER)
-                    .build()
+                    .header("Sec-Fetch-Dest", "image")
+                    .header("Sec-Fetch-Mode", "no-cors")
+                    .header("Sec-Fetch-Site", "cross-site")
+                if (isGoogleUserContent) {
+                    builder.removeHeader("Referer")
+                } else {
+                    builder.header("Referer", GEMINI_REFERER)
+                }
+                val request = builder.build()
                 try {
                     val response = chain.proceed(request)
                     if (!response.isSuccessful) {
@@ -147,6 +193,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     private val _availableModels = MutableStateFlow<List<DiscoveredModel>>(DEFAULT_FALLBACK_MODELS)
     val availableModels: StateFlow<List<DiscoveredModel>> = _availableModels.asStateFlow()
+
+    private val _hasProSubscription = MutableStateFlow(false)
+    val hasProSubscription: StateFlow<Boolean> = _hasProSubscription.asStateFlow()
 
     @Volatile
     private var snlm0e: String? = null
@@ -390,6 +439,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val payload = executeBatchRpc(RPC_DISCOVER_MODELS, "[1]")
             val root = payload as? JsonArray
             val rows = root?.arrAt(15)
+            val rootProFlag = (root?.flagAt(2) == true) || (root?.arrAt(1)?.flagAt(0) == true)
 
             if (rows != null && rows.isNotEmpty()) {
                 val parsed = mutableListOf<DiscoveredModel>()
@@ -434,10 +484,23 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 if (parsed.isNotEmpty()) {
                     _availableModels.value = parsed
                 }
+                val hasPaidModel = parsed.any { model ->
+                    model.tierCode == 2 || isProModelIndicator(model.displayName, model.description)
+                }
+                _hasProSubscription.value = rootProFlag || hasPaidModel
+            } else {
+                _hasProSubscription.value = rootProFlag
             }
 
             _availableModels.value
         }
+    }
+
+    private fun isProModelIndicator(displayName: String, description: String): Boolean {
+        val combined = "$displayName $description".lowercase(Locale.US)
+        return PRO_MODEL_REGEX.containsMatchIn(combined) ||
+            combined.contains("gemini 2.5 pro") ||
+            combined.contains("gemini 3")
     }
 
     suspend fun listChats(limit: Int = 25): Result<List<RemoteChatSummary>> = withContext(Dispatchers.IO) {
@@ -849,6 +912,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         cookieJar.clear()
         _accountEmail.value = null
         _isSessionReady.value = false
+        _hasProSubscription.value = false
         _availableModels.value = DEFAULT_FALLBACK_MODELS
     }
 
@@ -1218,6 +1282,24 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private val MEDIA_TYPE_JSON = "application/json; charset=utf-8".toMediaType()
         private const val ROTATE_COOKIES_BODY = "[000,\"-0000000000000000000\"]"
         private const val UPLOAD_TENANT_ID = "bard-storage"
+
+        private val GLOBAL_IMAGE_COOKIE_NAMES = setOf(
+            "__Secure-1PSID",
+            "__Secure-1PSIDTS",
+            "__Secure-1PSIDCC",
+            "__Secure-3PSID",
+            "__Secure-3PSIDTS",
+            "__Secure-3PSIDCC",
+            "SID",
+            "HSID",
+            "SSID",
+            "APISID",
+            "SAPISID",
+            "SIDCC",
+            "NID"
+        )
+
+        private val PRO_MODEL_REGEX = Regex("\\b(pro|advanced|ultra)\\b")
 
         private const val DEFAULT_HL = "en"
         private const val DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"

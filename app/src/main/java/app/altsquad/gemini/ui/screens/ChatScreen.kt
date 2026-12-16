@@ -1,7 +1,14 @@
 package app.altsquad.gemini.ui.screens
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -92,7 +99,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -419,6 +428,7 @@ fun ChatScreen(
                         onPickFiles = {
                             filePickerLauncher.launch(arrayOf("*/*"))
                         },
+                        hasProSubscription = uiState.hasProSubscription,
                         isTaskMode = uiState.isTaskMode,
                         onSetTaskMode = onSetTaskMode,
                         isTemporaryChat = uiState.isTemporaryChat,
@@ -793,11 +803,11 @@ private fun EmptyChatGreeting(
     isTemporaryChat: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val modeKey = when {
-        isTemporaryChat -> 2
-        isTaskMode -> 1
-        else -> 0
-    }
+    val badgeAlpha by animateFloatAsState(
+        targetValue = if (isTemporaryChat) 0.45f else 1f,
+        animationSpec = expressiveEffectsSpring(),
+        label = "empty_greeting_badge_alpha"
+    )
 
     Box(
         modifier = modifier
@@ -810,54 +820,34 @@ private fun EmptyChatGreeting(
             verticalArrangement = Arrangement.Center
         ) {
             Hero3DBadge(
-                modifier = Modifier.size(152.dp)
+                modifier = Modifier.size(152.dp),
+                primaryColor = MaterialTheme.colorScheme.primary,
+                secondaryColor = MaterialTheme.colorScheme.tertiary,
+                isMonochrome = isTemporaryChat,
+                badgeAlpha = badgeAlpha
             )
             Spacer(modifier = Modifier.height(16.dp))
-            AnimatedContent(
-                targetState = modeKey,
-                transitionSpec = {
-                    fadeIn(expressiveEffectsSpring()).togetherWith(fadeOut(expressiveEffectsSpring()))
-                },
-                label = "empty_greeting_transition"
-            ) { state ->
-                when (state) {
-                    2 -> {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Зашли просто так?",
-                                style = MaterialTheme.typography.headlineMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = TextAlign.Center
-                            )
-                            Text(
-                                text = "Временные чаты не сохраняются в истории.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
-
-                    1 -> {
-                        Text(
-                            text = "С чем я могу вам помочь?",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-
-                    else -> {
-                        Text(
-                            text = "Ваш ход",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = TextAlign.Center
-                        )
-                    }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "С чем я могу вам помочь?",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
+                )
+                AnimatedVisibility(
+                    visible = isTemporaryChat,
+                    enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+                    exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+                ) {
+                    Text(
+                        text = "Временные чаты не сохраняются в истории.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
         }
@@ -1142,31 +1132,14 @@ private fun GeneratedImagesGrid(
                             }
                         },
                         error = {
-                            Column(
+                            AuthenticatedWebImageFallback(
+                                url = img.url,
+                                onRetryCoil = { retryKey++ },
+                                onClick = { onImageClick(img) },
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.BrokenImage,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = "Ошибка загрузки",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center
-                                )
-                                TextButton(onClick = { retryKey++ }) {
-                                    Text("Повторить")
-                                }
-                            }
+                                    .clip(RoundedCornerShape(18.dp))
+                            )
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -1179,6 +1152,126 @@ private fun GeneratedImagesGrid(
                 if (rowImages.size == 1 && images.size > 1) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun AuthenticatedWebImageFallback(
+    url: String,
+    onRetryCoil: () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var isLoading by remember(url) { mutableStateOf(true) }
+    var hasWebError by remember(url) { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        contentAlignment = Alignment.Center
+    ) {
+        if (hasWebError) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BrokenImage,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Ошибка загрузки",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                TextButton(
+                    onClick = {
+                        hasWebError = false
+                        isLoading = true
+                        onRetryCoil()
+                    }
+                ) {
+                    Text("Повторить")
+                }
+            }
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                        isVerticalScrollBarEnabled = false
+                        isHorizontalScrollBarEnabled = false
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        settings.apply {
+                            javaScriptEnabled = false
+                            loadsImagesAutomatically = true
+                            loadWithOverviewMode = true
+                            useWideViewPort = true
+                            builtInZoomControls = false
+                            displayZoomControls = false
+                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        }
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                                isLoading = false
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: WebResourceError?
+                            ) {
+                                if (request?.isForMainFrame == true) {
+                                    isLoading = false
+                                    hasWebError = true
+                                }
+                            }
+
+                            override fun onReceivedHttpError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                errorResponse: android.webkit.WebResourceResponse?
+                            ) {
+                                if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 400) {
+                                    isLoading = false
+                                    hasWebError = true
+                                }
+                            }
+                        }
+                        loadUrl(url)
+                    }
+                },
+                update = { wv ->
+                    if (wv.url != url) {
+                        isLoading = true
+                        hasWebError = false
+                        wv.loadUrl(url)
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(onClick = onClick)
+            )
+
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(28.dp),
+                    strokeWidth = 2.5.dp
+                )
             }
         }
     }
@@ -1225,21 +1318,12 @@ private fun FullscreenImageDialog(
                     }
                 },
                 error = {
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "Не удалось загрузить изображение",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color.White
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        FilledTonalButton(onClick = { retryKey++ }) {
-                            Text("Повторить")
-                        }
-                    }
+                    AuthenticatedWebImageFallback(
+                        url = image.url,
+                        onRetryCoil = { retryKey++ },
+                        onClick = {},
+                        modifier = Modifier.fillMaxSize()
+                    )
                 },
                 modifier = Modifier
                     .fillMaxSize()
