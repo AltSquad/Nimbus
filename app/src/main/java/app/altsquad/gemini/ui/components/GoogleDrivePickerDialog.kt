@@ -9,13 +9,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -24,18 +21,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -53,6 +52,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+
+private const val DESKTOP_WEBVIEW_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 data class DetectedDriveFile(
     val fileId: String,
@@ -100,7 +102,7 @@ fun GoogleDrivePickerDialog(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var canGoBack by remember { mutableStateOf(false) }
-    var pageTitle by remember { mutableStateOf("Google Диск") }
+    var pageTitle by remember { mutableStateOf("Выбор файла") }
     var selectedFile by remember { mutableStateOf<DetectedDriveFile?>(null) }
 
     Dialog(
@@ -119,13 +121,13 @@ fun GoogleDrivePickerDialog(
                     title = {
                         Column {
                             Text(
-                                text = "Google Диск",
+                                text = "Выбор файла",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = selectedFile?.title ?: "Откройте файл, чтобы прикрепить его в чат",
+                                text = selectedFile?.title ?: "Google Диск",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -159,6 +161,43 @@ fun GoogleDrivePickerDialog(
                         containerColor = MaterialTheme.colorScheme.surface
                     )
                 )
+            },
+            bottomBar = {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                    ) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = onDismiss) {
+                                Text("Отмена")
+                            }
+                            Button(
+                                enabled = selectedFile != null,
+                                onClick = {
+                                    val f = selectedFile ?: return@Button
+                                    onAttachDriveFile(f.fileId, f.driveKind, f.title)
+                                    onDismiss()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.padding(start = 8.dp)
+                            ) {
+                                Text("Выбрать")
+                            }
+                        }
+                    }
+                }
             }
         ) { innerPadding ->
             Box(
@@ -171,14 +210,20 @@ fun GoogleDrivePickerDialog(
                     factory = { ctx ->
                         WebView(ctx).apply {
                             webViewRef = this
-                            CookieManager.getInstance().setAcceptCookie(true)
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            val cm = CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            cm.setAcceptThirdPartyCookies(this, true)
+                            cm.flush()
+
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.databaseEnabled = true
                             settings.useWideViewPort = true
                             settings.loadWithOverviewMode = true
+                            settings.userAgentString = DESKTOP_WEBVIEW_UA
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            settings.setSupportMultipleWindows(false)
+
                             webChromeClient = object : WebChromeClient() {
                                 override fun onReceivedTitle(view: WebView?, title: String?) {
                                     if (!title.isNullOrBlank()) {
@@ -192,7 +237,18 @@ fun GoogleDrivePickerDialog(
                                     view: WebView?,
                                     request: WebResourceRequest?
                                 ): Boolean {
-                                    detectDriveFile(request?.url?.toString(), view?.title)?.let {
+                                    val url = request?.url?.toString().orEmpty()
+                                    val lower = url.lowercase()
+                                    // Never bounce to native Google Drive app or Play Store
+                                    if (lower.startsWith("intent:") ||
+                                        lower.startsWith("market:") ||
+                                        lower.startsWith("vnd.") ||
+                                        lower.contains("play.google.com/store") ||
+                                        lower.contains("drive.google.com/drive/download")
+                                    ) {
+                                        return true
+                                    }
+                                    detectDriveFile(url, view?.title)?.let {
                                         selectedFile = it
                                     }
                                     return false
@@ -221,37 +277,6 @@ fun GoogleDrivePickerDialog(
                             .fillMaxWidth()
                             .align(Alignment.TopCenter)
                     )
-                }
-
-                AnimatedVisibility(
-                    visible = selectedFile != null,
-                    enter = fadeIn() + slideInVertically { it / 2 },
-                    exit = fadeOut() + slideOutVertically { it / 2 },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(16.dp)
-                ) {
-                    val f = selectedFile
-                    if (f != null) {
-                        ExtendedFloatingActionButton(
-                            onClick = {
-                                onAttachDriveFile(f.fileId, f.driveKind, f.title)
-                                onDismiss()
-                            },
-                            shape = RoundedCornerShape(24.dp),
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            icon = { Icon(Icons.Rounded.AttachFile, contentDescription = null) },
-                            text = {
-                                Text(
-                                    text = "Прикрепить: ${f.title.take(28)}",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        )
-                    }
                 }
             }
         }
@@ -314,10 +339,12 @@ fun LibraryWebViewExtractor(
         factory = { ctx ->
             WebView(ctx).apply {
                 webViewRef = this
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.userAgentString = DESKTOP_WEBVIEW_UA
                 addJavascriptInterface(
                     object {
                         @JavascriptInterface

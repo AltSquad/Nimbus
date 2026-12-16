@@ -43,6 +43,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.AddToDrive
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.Book
+import androidx.compose.material.icons.outlined.LibraryAdd
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
@@ -128,42 +140,42 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
         title = "Создавайте изображения",
         shortTitle = "Изображения",
         subtitle = "Генерируйте и редактируйте изображения",
-        icon = Icons.Rounded.AutoAwesome
+        icon = Icons.Outlined.AutoAwesome
     ),
     ComposerToolOption(
         code = 11,
         title = "Создание видео",
         shortTitle = "Видео",
         subtitle = "Воплощайте идеи в жизнь",
-        icon = Icons.Rounded.Movie
+        icon = Icons.Outlined.Movie
     ),
     ComposerToolOption(
         code = 21,
         title = "Создание музыки",
         shortTitle = "Музыка",
         subtitle = "Создавайте музыку",
-        icon = Icons.Rounded.MusicNote
+        icon = Icons.Outlined.MusicNote
     ),
     ComposerToolOption(
         code = 2,
         title = "Canvas",
         shortTitle = "Canvas",
         subtitle = "Пишите код или текст и создавайте презентации",
-        icon = Icons.Rounded.EditNote
+        icon = Icons.Outlined.LibraryAdd
     ),
     ComposerToolOption(
         code = 24,
         title = "Обучение",
         shortTitle = "Обучение",
         subtitle = "Получайте пошаговые инструкции",
-        icon = Icons.Rounded.School
+        icon = Icons.Outlined.AutoStories
     ),
     ComposerToolOption(
         code = 1,
         title = "Deep Research",
         shortTitle = "Deep Research",
         subtitle = "Получайте подробные отчёты",
-        icon = Icons.Rounded.TravelExplore
+        icon = Icons.Outlined.TravelExplore
     )
 )
 
@@ -889,23 +901,23 @@ fun NimbusAttachSheetContent(
     ) {
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            contentPadding = PaddingValues(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item {
                 AttachSquircleTile(
-                    icon = Icons.Rounded.AddPhotoAlternate,
+                    icon = Icons.Outlined.AddPhotoAlternate,
                     label = "Фото",
                     onClick = onPickPhotos,
-                    modifier = Modifier.width(106.dp).height(96.dp)
+                    modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
             item {
                 AttachSquircleTile(
-                    icon = Icons.Rounded.PhotoCamera,
+                    icon = Icons.Outlined.PhotoCamera,
                     label = "Открыть\nкамеру",
                     onClick = onTakePhoto,
-                    modifier = Modifier.width(106.dp).height(96.dp)
+                    modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
             item {
@@ -913,31 +925,31 @@ fun NimbusAttachSheetContent(
                     icon = Icons.Rounded.AttachFile,
                     label = "Файлы",
                     onClick = onPickFiles,
-                    modifier = Modifier.width(106.dp).height(96.dp)
+                    modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
             item {
                 AttachSquircleTile(
-                    icon = Icons.Rounded.AddToDrive,
+                    icon = Icons.Outlined.AddToDrive,
                     label = "Диск",
                     onClick = onPickDrive,
-                    modifier = Modifier.width(106.dp).height(96.dp)
+                    modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
             item {
                 AttachSquircleTile(
-                    icon = Icons.Rounded.AutoStories,
+                    icon = Icons.Outlined.Book,
                     label = "Блокноты",
                     onClick = onOpenNotebooks,
-                    modifier = Modifier.width(106.dp).height(96.dp)
+                    modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
             item {
                 AttachSquircleTile(
-                    icon = Icons.Rounded.Map,
+                    icon = Icons.Outlined.Map,
                     label = "Карта",
                     onClick = onOpenMaps,
-                    modifier = Modifier.width(106.dp).height(96.dp)
+                    modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
             item {
@@ -945,7 +957,7 @@ fun NimbusAttachSheetContent(
                     icon = Icons.Rounded.Code,
                     label = "Код",
                     onClick = onAttachCode,
-                    modifier = Modifier.width(106.dp).height(96.dp)
+                    modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
         }
@@ -1032,7 +1044,7 @@ fun NimbusAttachSheetContent(
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Person,
+                    imageVector = Icons.Outlined.PersonOutline,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp)
@@ -1083,12 +1095,11 @@ private fun AttachSquircleTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(28.dp)
     Surface(
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = modifier
-            .height(88.dp)
             .clip(shape)
             .clickable(onClick = onClick)
     ) {
@@ -1106,8 +1117,9 @@ private fun AttachSquircleTile(
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
             )
         }
     }
