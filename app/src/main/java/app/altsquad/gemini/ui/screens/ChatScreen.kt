@@ -5,7 +5,15 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,7 +23,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,38 +39,34 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AccountCircle
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditOff
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Lightbulb
-import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Translate
-import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
@@ -73,9 +76,9 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -87,15 +90,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeneratedImage
@@ -104,43 +112,16 @@ import app.altsquad.gemini.ui.components.GeminiComposer
 import app.altsquad.gemini.ui.components.GeminiSparkle
 import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.ThinkingCard
+import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.viewmodel.GeminiUiState
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.launch
 
-private data class PromptSuggestion(
-    val title: String,
-    val subtitle: String,
-    val prompt: String,
-    val icon: ImageVector
-)
-
-private val DEFAULT_SUGGESTIONS = listOf(
-    PromptSuggestion(
-        title = "Объясни сложную тему",
-        subtitle = "Просто и на примерах",
-        prompt = "Объясни простыми словами, как работают трансформеры в современных нейросетях, с понятной аналогией.",
-        icon = Icons.Rounded.Lightbulb
-    ),
-    PromptSuggestion(
-        title = "Помоги с кодом",
-        subtitle = "Kotlin и Jetpack Compose",
-        prompt = "Напиши чистый пример кастомного модификатора в Jetpack Compose для плавного эффекта нажатия с пружинной физикой.",
-        icon = Icons.Rounded.Code
-    ),
-    PromptSuggestion(
-        title = "Спланируй маршрут",
-        subtitle = "Идеи на выходные",
-        prompt = "Составь насыщенный план поездки на два дня с акцентом на архитектуру, уютные кофейни и прогулки.",
-        icon = Icons.Rounded.TravelExplore
-    ),
-    PromptSuggestion(
-        title = "Улучши текст",
-        subtitle = "Стиль и ясность",
-        prompt = "Помоги отредактировать деловое письмо, чтобы оно звучало уверенно, кратко и вежливо.",
-        icon = Icons.Rounded.Translate
-    )
+private val THINKING_LEVEL_OPTIONS = listOf(
+    1 to "Низкий",
+    4 to "Средний",
+    2 to "Высокий"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -153,6 +134,10 @@ fun ChatScreen(
     onDeleteChat: (String) -> Unit,
     onSyncChats: () -> Unit,
     onSelectModel: (DiscoveredModel) -> Unit,
+    onSetTaskMode: (Boolean) -> Unit,
+    onToggleTemporaryChat: () -> Unit,
+    onSetToolMode: (Int?) -> Unit,
+    onSetThinkingLevel: (Int?) -> Unit,
     onAddAttachments: (List<Uri>) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSendMessage: (String) -> Unit,
@@ -169,11 +154,19 @@ fun ChatScreen(
 
     var inputText by rememberSaveable { mutableStateOf("") }
     var drawerSearch by rememberSaveable { mutableStateOf("") }
-    var showModelSheet by remember { mutableStateOf(false) }
+    var showModelMenu by remember { mutableStateOf(false) }
     var chatPendingDelete by remember { mutableStateOf<ChatSession?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onAddAttachments(uris)
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
             onAddAttachments(uris)
@@ -226,35 +219,16 @@ fun ChatScreen(
         )
     }
 
-    if (showModelSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showModelSheet = false },
-            sheetState = sheetState,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-        ) {
-            ModelSelectorSheetContent(
-                models = uiState.availableModels,
-                selectedModel = uiState.selectedModel,
-                onSelect = { model ->
-                    onSelectModel(model)
-                    showModelSheet = false
-                }
-            )
-        }
-    }
-
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
             ChatNavigationDrawerContent(
                 sessions = uiState.sessions,
-                activeSessionId = uiState.activeSessionId,
+                activeSessionId = if (uiState.isTemporaryChat) null else uiState.activeSessionId,
                 searchQuery = drawerSearch,
                 onSearchChange = { drawerSearch = it },
                 isSyncing = uiState.isSyncingChats,
-                accountEmail = uiState.accountEmail,
+                onCloseDrawer = { scope.launch { drawerState.close() } },
                 onCreateNewChat = {
                     onCreateNewChat()
                     scope.launch { drawerState.close() }
@@ -278,102 +252,192 @@ fun ChatScreen(
             )
         }
     ) {
-        Scaffold(
-            topBar = {
-                CenterAlignedTopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Menu,
-                                contentDescription = "Меню чатов"
-                            )
-                        }
-                    },
-                    title = {
-                        ModelSelectorTopPill(
-                            modelName = uiState.selectedModel?.displayName ?: "Gemini",
-                            onClick = { showModelSheet = true }
-                        )
-                    },
-                    actions = {
-                        IconButton(onClick = onCreateNewChat) {
-                            Icon(
-                                imageVector = Icons.Rounded.EditNote,
-                                contentDescription = "Новый чат"
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
-                )
-            },
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                GeminiComposer(
-                    text = inputText,
-                    onTextChange = { inputText = it },
-                    attachments = uiState.pendingAttachments,
-                    onRemoveAttachment = onRemoveAttachment,
-                    onAttachClick = {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    currentModelName = uiState.selectedModel?.displayName ?: "По умолчанию",
-                    onModelClick = { showModelSheet = true },
-                    isStreaming = uiState.isStreaming,
-                    onSend = {
-                        val toSend = inputText
-                        inputText = ""
-                        onSendMessage(toSend)
-                    },
-                    onStop = onStopGeneration
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surface)
+        ) {
+            if (activeMessages.isEmpty()) {
+                AmbientBottomGlow(
+                    isTaskMode = uiState.isTaskMode,
+                    isTemporaryChat = uiState.isTemporaryChat,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
-        ) { innerPadding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                if (uiState.isInitializing) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
 
-                if (activeMessages.isEmpty()) {
-                    EmptyChatGreeting(
-                        onSuggestionClick = { suggestion ->
-                            onSendMessage(suggestion.prompt)
+            Scaffold(
+                containerColor = Color.Transparent,
+                topBar = {
+                    TopAppBar(
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                TwoLineMenuIcon(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         },
-                        modifier = Modifier.weight(1f)
-                    )
-                } else {
-                    val lastAssistantId = activeMessages.lastOrNull { !it.isUser }?.id
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
-                    ) {
-                        items(activeMessages, key = { it.id }) { message ->
-                            if (message.isUser) {
-                                UserMessageBubble(message = message)
-                            } else {
-                                AssistantMessageBlock(
-                                    message = message,
-                                    isLastAssistant = message.id == lastAssistantId,
-                                    showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
-                                    cookieHeader = cookieHeaderProvider(),
-                                    onRegenerate = onRegenerateLast,
-                                    onCopied = {
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar("Ответ скопирован")
-                                        }
+                        title = {
+                            Box {
+                                val shortName = uiState.selectedModel?.shortName?.trim().orEmpty()
+                                val showModelSuffix = shortName.isNotEmpty() &&
+                                    !shortName.equals("Gemini", ignoreCase = true)
+
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { showModelMenu = true }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Gemini",
+                                        style = MaterialTheme.typography.titleLarge.copy(
+                                            fontSize = 20.sp,
+                                            fontWeight = FontWeight.Medium
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                    if (showModelSuffix) {
+                                        Text(
+                                            text = " $shortName",
+                                            style = MaterialTheme.typography.titleLarge.copy(
+                                                fontSize = 20.sp,
+                                                fontWeight = FontWeight.Normal
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 140.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "Выбрать модель",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                ModelSelectorDropdownMenu(
+                                    expanded = showModelMenu,
+                                    onDismissRequest = { showModelMenu = false },
+                                    models = uiState.availableModels,
+                                    selectedModel = uiState.selectedModel,
+                                    thinkingLevelOverride = uiState.thinkingLevelOverride,
+                                    onSelectModel = { model ->
+                                        onSelectModel(model)
+                                        showModelMenu = false
+                                    },
+                                    onSelectThinkingLevel = { level ->
+                                        onSetThinkingLevel(level)
                                     }
                                 )
+                            }
+                        },
+                        actions = {
+                            IconButton(onClick = onToggleTemporaryChat) {
+                                Icon(
+                                    imageVector = if (uiState.isTemporaryChat) {
+                                        Icons.Rounded.Close
+                                    } else {
+                                        Icons.Rounded.EditOff
+                                    },
+                                    contentDescription = if (uiState.isTemporaryChat) {
+                                        "Закрыть временный чат"
+                                    } else {
+                                        "Временный чат"
+                                    },
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(2.dp))
+
+                            AccountAvatarButton(
+                                accountEmail = uiState.accountEmail,
+                                onClick = onOpenSettings,
+                                modifier = Modifier.padding(end = 12.dp)
+                            )
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent
+                        )
+                    )
+                },
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                bottomBar = {
+                    GeminiComposer(
+                        text = inputText,
+                        onTextChange = { inputText = it },
+                        attachments = uiState.pendingAttachments,
+                        onRemoveAttachment = onRemoveAttachment,
+                        onPickPhotos = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onPickFiles = {
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        isTaskMode = uiState.isTaskMode,
+                        onSetTaskMode = onSetTaskMode,
+                        isTemporaryChat = uiState.isTemporaryChat,
+                        selectedToolMode = uiState.selectedToolMode,
+                        onSelectToolMode = onSetToolMode,
+                        isStreaming = uiState.isStreaming,
+                        onSend = {
+                            val toSend = inputText
+                            inputText = ""
+                            onSendMessage(toSend)
+                        },
+                        onStop = onStopGeneration
+                    )
+                }
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    if (uiState.isInitializing) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    if (activeMessages.isEmpty()) {
+                        EmptyChatGreeting(
+                            isTaskMode = uiState.isTaskMode,
+                            isTemporaryChat = uiState.isTemporaryChat,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        val lastAssistantId = activeMessages.lastOrNull { !it.isUser }?.id
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(18.dp)
+                        ) {
+                            items(activeMessages, key = { it.id }) { message ->
+                                if (message.isUser) {
+                                    UserMessageBubble(message = message)
+                                } else {
+                                    AssistantMessageBlock(
+                                        message = message,
+                                        isLastAssistant = message.id == lastAssistantId,
+                                        showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
+                                        cookieHeader = cookieHeaderProvider(),
+                                        onRegenerate = onRegenerateLast,
+                                        onCopied = {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Ответ скопирован")
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -384,233 +448,375 @@ fun ChatScreen(
 }
 
 @Composable
-private fun ModelSelectorTopPill(
-    modelName: String,
-    onClick: () -> Unit
+private fun TwoLineMenuIcon(
+    color: Color,
+    modifier: Modifier = Modifier
 ) {
+    Canvas(modifier = modifier.size(22.dp)) {
+        val strokeWidth = 2.dp.toPx()
+        val insetX = 2.dp.toPx()
+        val y1 = size.height * 0.36f
+        val y2 = size.height * 0.64f
+        drawLine(
+            color = color,
+            start = Offset(insetX, y1),
+            end = Offset(size.width - insetX, y1),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = color,
+            start = Offset(insetX, y2),
+            end = Offset(size.width - insetX, y2),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun AccountAvatarButton(
+    accountEmail: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val initial = accountEmail?.trim()?.firstOrNull()?.uppercaseChar()
     Surface(
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(
-            width = 0.75.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-        ),
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = modifier
+            .size(34.dp)
+            .clip(CircleShape)
             .clickable(onClick = onClick)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            GeminiSparkle(size = 16.dp)
-            Column(horizontalAlignment = Alignment.Start) {
+        Box(contentAlignment = Alignment.Center) {
+            if (initial != null) {
                 Text(
-                    text = "Gemini",
+                    text = initial.toString(),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
-                Text(
-                    text = modelName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 160.dp)
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Person,
+                    contentDescription = "Настройки аккаунта",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(18.dp)
                 )
             }
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = "Выбрать модель",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
-            )
         }
     }
 }
 
 @Composable
-private fun ModelSelectorSheetContent(
+private fun ModelSelectorDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
     models: List<DiscoveredModel>,
     selectedModel: DiscoveredModel?,
-    onSelect: (DiscoveredModel) -> Unit
+    thinkingLevelOverride: Int?,
+    onSelectModel: (DiscoveredModel) -> Unit,
+    onSelectThinkingLevel: (Int?) -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Text(
-            text = "Выберите модель",
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-        )
+    var thinkingExpanded by remember(expanded) { mutableStateOf(thinkingLevelOverride != null) }
 
-        if (models.isEmpty()) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.widthIn(min = 256.dp, max = 304.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            if (models.isEmpty()) {
+                Text(
+                    text = "Список моделей загружается...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+            } else {
+                models.forEach { model ->
+                    val isSelected = model.id == selectedModel?.id
+                    val itemShape = RoundedCornerShape(16.dp)
+                    Surface(
+                        shape = itemShape,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+                        } else {
+                            Color.Transparent
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(itemShape)
+                            .clickable { onSelectModel(model) }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = model.displayName,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (model.description.isNotBlank()) {
+                                    Text(
+                                        text = model.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Выбрано",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
             Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = "Список моделей ещё загружается с gemini.google.com...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(16.dp)
-                )
-            }
-        } else {
-            models.forEach { model ->
-                val isSelected = model.id == selectedModel?.id
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = if (isSelected) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .clickable { onSelect(model) }
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { thinkingExpanded = !thinkingExpanded }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = model.displayName,
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (isSelected) {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                }
+                                text = "Уровень рассуждений",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
-                            if (model.description.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = model.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                )
-                            }
+                            val activeLabel = THINKING_LEVEL_OPTIONS
+                                .firstOrNull { it.first == thinkingLevelOverride }
+                                ?.second ?: "Авто"
+                            Text(
+                                text = activeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "Выбрано",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
+                        Icon(
+                            imageVector = if (thinkingExpanded) {
+                                Icons.Rounded.KeyboardArrowUp
+                            } else {
+                                Icons.Rounded.KeyboardArrowDown
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = thinkingExpanded,
+                        enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+                        exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            THINKING_LEVEL_OPTIONS.forEach { (code, label) ->
+                                val selected = thinkingLevelOverride == code
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainer
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            onSelectThinkingLevel(if (selected) null else code)
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                            ),
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun AmbientBottomGlow(
+    isTaskMode: Boolean,
+    isTemporaryChat: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val tertiaryColor = MaterialTheme.colorScheme.tertiary
+
+    val primaryAlpha by animateFloatAsState(
+        targetValue = when {
+            isTemporaryChat -> 0.06f
+            isTaskMode -> 0.32f
+            else -> 0.24f
+        },
+        animationSpec = expressiveEffectsSpring(),
+        label = "ambient_glow_primary_alpha"
+    )
+    val tertiaryAlpha by animateFloatAsState(
+        targetValue = when {
+            isTemporaryChat -> 0.02f
+            isTaskMode -> 0.18f
+            else -> 0.10f
+        },
+        animationSpec = expressiveEffectsSpring(),
+        label = "ambient_glow_tertiary_alpha"
+    )
+
+    Canvas(modifier = modifier) {
+        val center = Offset(x = size.width * 0.5f, y = size.height * 1.02f)
+        val radius = maxOf(size.width, size.height) * 0.72f
+        val glowBrush = Brush.radialGradient(
+            colorStops = arrayOf(
+                0.0f to primaryColor.copy(alpha = primaryAlpha),
+                0.45f to tertiaryColor.copy(alpha = tertiaryAlpha),
+                1.0f to Color.Transparent
+            ),
+            center = center,
+            radius = radius
+        )
+        drawRect(brush = glowBrush)
     }
 }
 
 @Composable
 private fun EmptyChatGreeting(
-    onSuggestionClick: (PromptSuggestion) -> Unit,
+    isTaskMode: Boolean,
+    isTemporaryChat: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val gradientBrush = Brush.linearGradient(
-        colors = listOf(
-            MaterialTheme.colorScheme.primary,
-            MaterialTheme.colorScheme.tertiary
-        )
-    )
+    val modeKey = when {
+        isTemporaryChat -> 2
+        isTaskMode -> 1
+        else -> 0
+    }
 
-    LazyColumn(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp),
+        contentAlignment = Alignment.Center
     ) {
-        item {
-            Spacer(modifier = Modifier.height(24.dp))
-            GeminiSparkle(size = 36.dp)
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = "Привет",
-                style = MaterialTheme.typography.displayMedium.copy(
-                    brush = gradientBrush,
-                    fontWeight = FontWeight.SemiBold
-                )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            GeminiSparkle(
+                size = 44.dp,
+                isAnimating = false
             )
-            Text(
-                text = "С чего начнём?",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(18.dp))
-        }
-
-        items(DEFAULT_SUGGESTIONS.chunked(2)) { pair ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                pair.forEach { item ->
-                    Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(
-                            width = 0.75.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(22.dp))
-                            .clickable { onSuggestionClick(item) }
-                    ) {
+            Spacer(modifier = Modifier.height(16.dp))
+            AnimatedContent(
+                targetState = modeKey,
+                transitionSpec = {
+                    fadeIn(expressiveEffectsSpring()).togetherWith(fadeOut(expressiveEffectsSpring()))
+                },
+                label = "empty_greeting_transition"
+            ) { state ->
+                when (state) {
+                    2 -> {
                         Column(
-                            modifier = Modifier.padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = item.icon,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
                             Text(
-                                text = item.title,
-                                style = MaterialTheme.typography.titleSmall,
+                                text = "Зашли просто так?",
+                                style = MaterialTheme.typography.headlineMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                                textAlign = TextAlign.Center
                             )
                             Text(
-                                text = item.subtitle,
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "Временные чаты не сохраняются в истории.",
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                                textAlign = TextAlign.Center
                             )
                         }
+                    }
+
+                    1 -> {
+                        Text(
+                            text = "С чем я могу вам помочь?",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    else -> {
+                        Text(
+                            text = "Ваш ход",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center
+                        )
                     }
                 }
             }
@@ -631,15 +837,43 @@ private fun UserMessageBubble(message: ChatMessage) {
                 reverseLayout = true
             ) {
                 items(message.attachments, key = { it.id }) { att ->
-                    AsyncImage(
-                        model = att.localUri,
-                        contentDescription = att.fileName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(120.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    )
+                    if (att.mimeType.startsWith("image/", ignoreCase = true)) {
+                        AsyncImage(
+                            model = att.localUri,
+                            contentDescription = att.fileName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(120.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                        )
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Description,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = att.fileName,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 180.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -867,7 +1101,7 @@ private fun ChatNavigationDrawerContent(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     isSyncing: Boolean,
-    accountEmail: String?,
+    onCloseDrawer: () -> Unit,
     onCreateNewChat: () -> Unit,
     onSyncChats: () -> Unit,
     onSelectChat: (String) -> Unit,
@@ -875,82 +1109,133 @@ private fun ChatNavigationDrawerContent(
     onOpenSettings: () -> Unit,
     onOpenDebugLog: () -> Unit
 ) {
+    var searchVisible by rememberSaveable { mutableStateOf(false) }
+
     val filtered = remember(sessions, searchQuery) {
         val q = searchQuery.trim()
         if (q.isEmpty()) sessions else sessions.filter { it.title.contains(q, ignoreCase = true) }
     }
-    val pinned = remember(filtered) { filtered.filter { it.isPinned } }
-    val recent = remember(filtered) { filtered.filterNot { it.isPinned } }
 
     ModalDrawerSheet(
         drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
-        modifier = Modifier.width(316.dp)
+        drawerShape = RoundedCornerShape(0.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
+        Box(
             modifier = Modifier
-                .fillMaxHeight()
+                .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
         ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchChange,
-                placeholder = { Text("Поиск чатов") },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                },
-                trailingIcon = if (searchQuery.isNotEmpty()) {
-                    {
-                        IconButton(onClick = { onSearchChange("") }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Очистить поиск",
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                } else null,
-                singleLine = true,
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp)
             ) {
-                FilledTonalButton(
-                    onClick = onCreateNewChat,
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier.weight(1f)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+                    Text(
+                        text = "Gemini",
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.Medium
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 6.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Новый чат")
+                    IconButton(
+                        onClick = {
+                            if (searchVisible) {
+                                onSearchChange("")
+                            }
+                            searchVisible = !searchVisible
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "Поиск чатов",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = onCloseDrawer) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Закрыть меню",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(CircleShape)
-                        .clickable(enabled = !isSyncing, onClick = onSyncChats)
+                AnimatedVisibility(
+                    visible = searchVisible,
+                    enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+                    exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchChange,
+                        placeholder = { Text("Поиск по чатам") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { onSearchChange("") }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Очистить поиск",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        } else null,
+                        singleLine = true,
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                    )
+                }
+
+                DrawerMenuItem(
+                    icon = Icons.Rounded.Settings,
+                    label = "Настройки",
+                    onClick = onOpenSettings
+                )
+                DrawerMenuItem(
+                    icon = Icons.Rounded.BugReport,
+                    label = "Сетевой лог",
+                    onClick = onOpenDebugLog
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, end = 2.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Все",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    IconButton(
+                        onClick = onSyncChats,
+                        enabled = !isSyncing,
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         if (isSyncing) {
                             CircularProgressIndicator(
                                 strokeWidth = 2.dp,
@@ -966,119 +1251,89 @@ private fun ChatNavigationDrawerContent(
                         }
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(14.dp))
-
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (pinned.isNotEmpty()) {
-                    item {
-                        Text(
-                            text = "Закреплённые",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
-                    items(pinned, key = { "pin_${it.id}" }) { session ->
-                        DrawerChatRow(
-                            session = session,
-                            isSelected = session.id == activeSessionId,
-                            onSelect = { onSelectChat(session.id) },
-                            onDelete = { onRequestDeleteChat(session) }
-                        )
-                    }
-                    item { Spacer(modifier = Modifier.height(8.dp)) }
-                }
-
-                if (recent.isNotEmpty()) {
-                    item {
-                        Text(
-                            text = "Недавние",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
-                    items(recent, key = { "rec_${it.id}" }) { session ->
-                        DrawerChatRow(
-                            session = session,
-                            isSelected = session.id == activeSessionId,
-                            onSelect = { onSelectChat(session.id) },
-                            onDelete = { onRequestDeleteChat(session) }
-                        )
-                    }
-                }
-
-                if (filtered.isEmpty()) {
-                    item {
-                        Text(
-                            text = if (searchQuery.isBlank()) "Нет сохранённых чатов" else "Ничего не найдено",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
-                        )
-                    }
-                }
-            }
-
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 8.dp),
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-            )
-
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(bottom = 92.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AccountCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Text(
-                        text = accountEmail ?: "Аккаунт Google",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (filtered.isEmpty()) {
+                        item {
+                            Text(
+                                text = if (searchQuery.isBlank()) "Нет сохранённых чатов" else "Ничего не найдено",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 18.dp)
+                            )
+                        }
+                    } else {
+                        items(filtered, key = { it.id }) { session ->
+                            DrawerChatRow(
+                                session = session,
+                                isSelected = session.id == activeSessionId,
+                                onSelect = { onSelectChat(session.id) },
+                                onDelete = { onRequestDeleteChat(session) }
+                            )
+                        }
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                DrawerFooterButton(
-                    icon = Icons.Rounded.Settings,
-                    label = "Настройки",
-                    onClick = onOpenSettings,
-                    modifier = Modifier.weight(1f)
-                )
-                DrawerFooterButton(
-                    icon = Icons.Rounded.BugReport,
-                    label = "Лог",
-                    onClick = onOpenDebugLog,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            ExtendedFloatingActionButton(
+                onClick = onCreateNewChat,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                shape = RoundedCornerShape(20.dp),
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Чат",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 20.dp, bottom = 20.dp)
+            )
         }
+    }
+}
+
+@Composable
+private fun DrawerMenuItem(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(18.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface
+        )
     }
 }
 
@@ -1089,13 +1344,13 @@ private fun DrawerChatRow(
     onSelect: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(18.dp)
     Surface(
         shape = shape,
         color = if (isSelected) {
             MaterialTheme.colorScheme.secondaryContainer
         } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
+            Color.Transparent
         },
         modifier = Modifier
             .fillMaxWidth()
@@ -1105,7 +1360,7 @@ private fun DrawerChatRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1119,7 +1374,7 @@ private fun DrawerChatRow(
             }
             Text(
                 text = session.title.ifBlank { "Новый чат" },
-                style = MaterialTheme.typography.bodyMedium.copy(
+                style = MaterialTheme.typography.bodyLarge.copy(
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
                 ),
                 color = if (isSelected) {
@@ -1133,7 +1388,7 @@ private fun DrawerChatRow(
             )
             IconButton(
                 onClick = onDelete,
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(34.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
@@ -1142,42 +1397,6 @@ private fun DrawerChatRow(
                     modifier = Modifier.size(18.dp)
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun DrawerFooterButton(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
-            )
         }
     }
 }

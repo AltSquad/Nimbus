@@ -1,13 +1,15 @@
 package app.altsquad.gemini.ui.components
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -33,23 +36,39 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,15 +77,59 @@ import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
 import coil.compose.AsyncImage
 
+private data class ComposerToolOption(
+    val code: Int,
+    val title: String,
+    val shortTitle: String,
+    val subtitle: String,
+    val icon: ImageVector
+)
+
+private val COMPOSER_TOOL_OPTIONS = listOf(
+    ComposerToolOption(
+        code = 14,
+        title = "Создавайте изображения",
+        shortTitle = "Изображения",
+        subtitle = "Генерируйте и редактируйте изображения",
+        icon = Icons.Rounded.AutoAwesome
+    ),
+    ComposerToolOption(
+        code = 2,
+        title = "Canvas",
+        shortTitle = "Canvas",
+        subtitle = "Пишите код или текст и создавайте документы",
+        icon = Icons.Rounded.EditNote
+    ),
+    ComposerToolOption(
+        code = 1,
+        title = "Deep Research",
+        shortTitle = "Deep Research",
+        subtitle = "Получайте подробные отчёты",
+        icon = Icons.Rounded.TravelExplore
+    ),
+    ComposerToolOption(
+        code = 24,
+        title = "Обучение",
+        shortTitle = "Обучение",
+        subtitle = "Получайте пошаговые инструкции",
+        icon = Icons.Rounded.School
+    )
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GeminiComposer(
     text: String,
     onTextChange: (String) -> Unit,
     attachments: List<ChatAttachment>,
     onRemoveAttachment: (String) -> Unit,
-    onAttachClick: () -> Unit,
-    currentModelName: String,
-    onModelClick: () -> Unit,
+    onPickPhotos: () -> Unit,
+    onPickFiles: () -> Unit,
+    isTaskMode: Boolean,
+    onSetTaskMode: (Boolean) -> Unit,
+    isTemporaryChat: Boolean,
+    selectedToolMode: Int?,
+    onSelectToolMode: (Int?) -> Unit,
     isStreaming: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -74,12 +137,17 @@ fun GeminiComposer(
 ) {
     val haptics = LocalHapticFeedback.current
     val canSend = text.isNotBlank() || attachments.isNotEmpty()
+    var showAttachSheet by remember { mutableStateOf(false) }
+
+    val activeTool = remember(selectedToolMode) {
+        COMPOSER_TOOL_OPTIONS.firstOrNull { it.code == selectedToolMode }
+    }
 
     val actionBgColor by animateColorAsState(
         targetValue = when {
             isStreaming -> MaterialTheme.colorScheme.primary
             canSend -> MaterialTheme.colorScheme.primary
-            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+            else -> MaterialTheme.colorScheme.primaryContainer
         },
         animationSpec = expressiveEffectsSpring(),
         label = "composer_action_bg"
@@ -88,39 +156,124 @@ fun GeminiComposer(
         targetValue = when {
             isStreaming -> MaterialTheme.colorScheme.onPrimary
             canSend -> MaterialTheme.colorScheme.onPrimary
-            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+            else -> MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
         },
         animationSpec = expressiveEffectsSpring(),
         label = "composer_action_fg"
     )
 
-    Box(
+    if (showAttachSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAttachSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            ComposerAttachSheetContent(
+                selectedToolMode = selectedToolMode,
+                onPickPhotos = {
+                    showAttachSheet = false
+                    onPickPhotos()
+                },
+                onPickFiles = {
+                    showAttachSheet = false
+                    onPickFiles()
+                },
+                onSelectTool = { code ->
+                    val next = if (selectedToolMode == code) null else code
+                    onSelectToolMode(next)
+                    showAttachSheet = false
+                }
+            )
+        }
+    }
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        AnimatedVisibility(
+            visible = !isTemporaryChat,
+            enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+            exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+        ) {
+            ModeSwitcherRow(
+                isTaskMode = isTaskMode,
+                onSetTaskMode = { task ->
+                    if (task != isTaskMode) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSetTaskMode(task)
+                    }
+                }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = activeTool != null,
+            enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+            exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+        ) {
+            if (activeTool != null) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = activeTool.icon,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = activeTool.shortTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable { onSelectToolMode(null) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Убрать инструмент",
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(32.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(
-                width = 0.75.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-            ),
-            tonalElevation = 2.dp
+            tonalElevation = 0.dp
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 if (attachments.isNotEmpty()) {
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 10.dp),
+                            .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(horizontal = 2.dp)
                     ) {
@@ -133,84 +286,53 @@ fun GeminiComposer(
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 36.dp, max = 140.dp)
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    if (text.isEmpty()) {
-                        Text(
-                            text = "Спросите Gemini...",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    BasicTextField(
-                        value = text,
-                        onValueChange = onTextChange,
-                        modifier = Modifier.fillMaxWidth(),
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        maxLines = 6,
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.Sentences
-                        )
-                    )
-                }
-
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     IconButton(
-                        onClick = onAttachClick,
-                        modifier = Modifier.size(38.dp)
+                        onClick = { showAttachSheet = true },
+                        modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Add,
-                            contentDescription = "Прикрепить фото",
+                            contentDescription = "Прикрепить или выбрать инструмент",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(24.dp)
                         )
                     }
 
-                    Spacer(modifier = Modifier.width(4.dp))
-
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .clickable(onClick = onModelClick)
+                            .weight(1f)
+                            .heightIn(min = 38.dp, max = 140.dp)
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.CenterStart
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
+                        if (text.isEmpty()) {
                             Text(
-                                text = currentModelName,
-                                style = MaterialTheme.typography.labelMedium,
+                                text = if (isTaskMode && !isTemporaryChat) "Опишите задачу" else "Спросить Gemini...",
+                                style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Выбрать модель",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
                         }
+                        BasicTextField(
+                            value = text,
+                            onValueChange = onTextChange,
+                            modifier = Modifier.fillMaxWidth(),
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            maxLines = 6,
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Sentences
+                            )
+                        )
                     }
-
-                    Spacer(modifier = Modifier.weight(1f))
 
                     Surface(
                         shape = CircleShape,
@@ -231,10 +353,15 @@ fun GeminiComposer(
                             AnimatedContent(
                                 targetState = isStreaming,
                                 transitionSpec = {
-                                    (fadeIn(expressiveEffectsSpring()) + scaleIn(expressiveFastSpatialSpring(), initialScale = 0.7f))
-                                        .togetherWith(
-                                            fadeOut(expressiveEffectsSpring()) + scaleOut(expressiveFastSpatialSpring(), targetScale = 0.7f)
+                                    (fadeIn(expressiveEffectsSpring()) + scaleIn(
+                                        expressiveFastSpatialSpring(),
+                                        initialScale = 0.7f
+                                    )).togetherWith(
+                                        fadeOut(expressiveEffectsSpring()) + scaleOut(
+                                            expressiveFastSpatialSpring(),
+                                            targetScale = 0.7f
                                         )
+                                    )
                                 },
                                 label = "composer_send_stop_morph"
                             ) { streaming ->
@@ -253,22 +380,259 @@ fun GeminiComposer(
 }
 
 @Composable
+private fun ModeSwitcherRow(
+    isTaskMode: Boolean,
+    onSetTaskMode: (Boolean) -> Unit
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ModePillItem(
+            label = "Чат",
+            selected = !isTaskMode,
+            onClick = { onSetTaskMode(false) }
+        )
+        ModePillItem(
+            label = "Задача",
+            selected = isTaskMode,
+            onClick = { onSetTaskMode(true) }
+        )
+    }
+}
+
+@Composable
+private fun ModePillItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            Color.Transparent
+        },
+        animationSpec = expressiveEffectsSpring(),
+        label = "mode_pill_bg"
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = expressiveEffectsSpring(),
+        label = "mode_pill_fg"
+    )
+
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = bgColor,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+            ),
+            color = textColor,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+        )
+    }
+}
+
+@Composable
+private fun ComposerAttachSheetContent(
+    selectedToolMode: Int?,
+    onPickPhotos: () -> Unit,
+    onPickFiles: () -> Unit,
+    onSelectTool: (Int) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 18.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            AttachSquircleTile(
+                icon = Icons.Rounded.PhotoLibrary,
+                label = "Фото",
+                onClick = onPickPhotos,
+                modifier = Modifier.weight(1f)
+            )
+            AttachSquircleTile(
+                icon = Icons.Rounded.AttachFile,
+                label = "Файлы",
+                onClick = onPickFiles,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            COMPOSER_TOOL_OPTIONS.forEach { tool ->
+                val isSelected = selectedToolMode == tool.code
+                val rowShape = RoundedCornerShape(18.dp)
+                Surface(
+                    shape = rowShape,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        Color.Transparent
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(rowShape)
+                        .clickable { onSelectTool(tool.code) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = tool.icon,
+                            contentDescription = null,
+                            tint = if (isSelected) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tool.title,
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            )
+                            Text(
+                                text = tool.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Выбрано",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun AttachSquircleTile(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(20.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        modifier = modifier
+            .height(88.dp)
+            .clip(shape)
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(24.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
 private fun AttachmentThumbnail(
     attachment: ChatAttachment,
     onRemove: () -> Unit
 ) {
+    val isImage = attachment.mimeType.startsWith("image/", ignoreCase = true)
     Box(
         modifier = Modifier.size(64.dp)
     ) {
-        AsyncImage(
-            model = attachment.localUri,
-            contentDescription = attachment.fileName,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-        )
+        if (isImage) {
+            AsyncImage(
+                model = attachment.localUri,
+                contentDescription = attachment.fileName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                    .padding(6.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Description,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = attachment.fileName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
