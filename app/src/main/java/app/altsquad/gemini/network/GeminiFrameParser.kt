@@ -62,6 +62,10 @@ internal object GeminiFrameParser {
         "<title>(.*?)</title>",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
+    private val MARKDOWN_HEADING_REGEX = Regex("(?m)^#{1,3}\\s+\\S+")
+    private val LH3_SQUARE_CROP_REGEX = Regex(
+        "=(?:w\\d+-h\\d+|s\\d+)(?:-[a-zA-Z0-9]+)*-c(?:-[a-zA-Z0-9]+)*$"
+    )
 
     private const val XSSI_PREFIX = ")]}'"
     private const val MAX_MULTILINE_BUFFER_CHARS = 2 * 1024 * 1024
@@ -261,8 +265,10 @@ internal object GeminiFrameParser {
         val images = extractImages(richContent)
         val canvasArtifact = extractCanvasArtifact(
             richContent = richContent,
+            candidate = candidate,
             rawText = rawText,
-            cleanedText = cleanedText
+            cleanedText = cleanedText,
+            thoughts = thoughts
         )
 
         return ParsedCandidate(
@@ -393,15 +399,53 @@ internal object GeminiFrameParser {
 
     private fun extractCanvasArtifact(
         richContent: JsonElement?,
+        candidate: JsonArray?,
         rawText: String,
-        cleanedText: String
+        cleanedText: String,
+        thoughts: String?
     ): CanvasArtifact? {
-        if (richContent != null && richContent !is JsonNull) {
-            findImmersiveArtifactInJson(richContent)?.let { return it }
-        }
-
         val hasImmersiveHint = IMMERSIVE_TAG_REGEX.containsMatchIn(rawText) ||
             IMMERSIVE_CHIP_REGEX.containsMatchIn(rawText)
+
+        val excludedTexts = buildSet {
+            if (!hasImmersiveHint) {
+                rawText.trim().takeIf { it.isNotEmpty() }?.let(::add)
+                cleanedText.trim().takeIf { it.isNotEmpty() }?.let(::add)
+            }
+            thoughts?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        }
+
+        if (richContent != null && richContent !is JsonNull) {
+            findImmersiveArtifactInJson(
+                element = richContent,
+                excludedTexts = excludedTexts,
+                allowMarkdownDocument = true
+            )?.let { return it }
+        }
+
+        if (candidate != null) {
+            val candidate23 = candidate.getOrNull(23)
+            if (candidate23 != null && candidate23 !is JsonNull) {
+                findImmersiveArtifactInJson(
+                    element = candidate23,
+                    excludedTexts = excludedTexts,
+                    allowMarkdownDocument = true
+                )?.let { return it }
+            }
+
+            for (index in candidate.indices) {
+                if (index == 0 || index == 1 || index == 12 || index == 22 || index == 23 || index == 37) {
+                    continue
+                }
+                val slot = candidate.getOrNull(index) ?: continue
+                if (slot is JsonNull) continue
+                findImmersiveArtifactInJson(
+                    element = slot,
+                    excludedTexts = excludedTexts,
+                    allowMarkdownDocument = hasImmersiveHint
+                )?.let { return it }
+            }
+        }
 
         var bestBlock: Pair<String, String>? = null
         for (match in CODE_FENCE_REGEX.findAll(cleanedText)) {
@@ -417,7 +461,7 @@ internal object GeminiFrameParser {
                     lang.equals("javascript", ignoreCase = true) ||
                     lang.equals("tsx", ignoreCase = true) ||
                     lang.equals("jsx", ignoreCase = true) ||
-                    code.contains("<!DOCTYPE html", ignoreCase = true) ||
+                    code.contains("<!doctype", ignoreCase = true) ||
                     code.contains("<html", ignoreCase = true) ||
                     code.contains("<svg", ignoreCase = true)
 
@@ -443,24 +487,31 @@ internal object GeminiFrameParser {
         return null
     }
 
-    private fun findImmersiveArtifactInJson(element: JsonElement): CanvasArtifact? {
+    private fun findImmersiveArtifactInJson(
+        element: JsonElement,
+        excludedTexts: Set<String>,
+        allowMarkdownDocument: Boolean
+    ): CanvasArtifact? {
         when (element) {
             is JsonArray -> {
-                // Check if this array directly contains a substantial HTML/SVG/code payload
+                val arrayHasImmersiveHint = allowMarkdownDocument || hasImmersiveNodeMarker(element)
                 var bestCode: String? = null
                 var candidateTitle: String? = null
                 var candidateLang: String? = null
 
                 for (child in element) {
                     val str = (child as? JsonPrimitive)?.contentOrNull ?: continue
-                    if (looksLikeCanvasPayload(str)) {
-                        if (bestCode == null || str.length > bestCode.length) {
-                            bestCode = str
+                    val trimmed = str.trim()
+                    if (trimmed.isEmpty() || trimmed in excludedTexts) continue
+
+                    if (looksLikeCanvasPayload(trimmed, allowMarkdownDocument = arrayHasImmersiveHint)) {
+                        if (bestCode == null || trimmed.length > bestCode.length) {
+                            bestCode = trimmed
                         }
-                    } else if (candidateLang == null && isKnownLanguageTag(str)) {
-                        candidateLang = str.lowercase()
-                    } else if (candidateTitle == null && looksLikeArtifactTitle(str)) {
-                        candidateTitle = str.trim()
+                    } else if (candidateLang == null && isKnownLanguageTag(trimmed)) {
+                        candidateLang = normalizeMimeOrLanguageTag(trimmed)
+                    } else if (candidateTitle == null && looksLikeArtifactTitle(trimmed)) {
+                        candidateTitle = trimmed
                     }
                 }
 
@@ -470,18 +521,34 @@ internal object GeminiFrameParser {
                     return CanvasArtifact(
                         title = title,
                         language = lang,
-                        content = bestCode.trim()
+                        content = bestCode
                     )
                 }
 
                 for (child in element) {
-                    val nested = findImmersiveArtifactInJson(child)
+                    val nested = findImmersiveArtifactInJson(
+                        element = child,
+                        excludedTexts = excludedTexts,
+                        allowMarkdownDocument = arrayHasImmersiveHint
+                    )
                     if (nested != null) return nested
                 }
             }
             is JsonObject -> {
+                val objectHasImmersiveHint = allowMarkdownDocument ||
+                    element.keys.any { key ->
+                        val lowerKey = key.lowercase()
+                        lowerKey.contains("immersive") ||
+                            lowerKey.contains("canvas") ||
+                            lowerKey.contains("artifact") ||
+                            lowerKey.contains("document")
+                    }
                 for (child in element.values) {
-                    val nested = findImmersiveArtifactInJson(child)
+                    val nested = findImmersiveArtifactInJson(
+                        element = child,
+                        excludedTexts = excludedTexts,
+                        allowMarkdownDocument = objectHasImmersiveHint
+                    )
                     if (nested != null) return nested
                 }
             }
@@ -490,24 +557,98 @@ internal object GeminiFrameParser {
         return null
     }
 
-    private fun looksLikeCanvasPayload(text: String): Boolean {
+    private fun hasImmersiveNodeMarker(array: JsonArray): Boolean {
+        for (child in array) {
+            val str = (child as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
+            val lower = str.lowercase()
+            if (isKnownLanguageTag(lower) || lower.contains("immersive_entry_chip")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun normalizeMimeOrLanguageTag(raw: String): String {
+        return when (raw.trim().lowercase()) {
+            "text/html" -> "html"
+            "text/markdown" -> "markdown"
+            "text/css" -> "css"
+            "text/javascript", "application/javascript" -> "javascript"
+            "image/svg+xml" -> "svg"
+            "text/x-python" -> "python"
+            else -> raw.trim().lowercase()
+        }
+    }
+
+    private fun looksLikeCanvasPayload(
+        text: String,
+        allowMarkdownDocument: Boolean = false
+    ): Boolean {
         val trimmed = text.trim()
-        if (trimmed.length < 180) return false
+        if (trimmed.length < 100) return false
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return false
-        if (trimmed.contains("<!DOCTYPE html", ignoreCase = true) ||
-            trimmed.contains("<html", ignoreCase = true) ||
-            (trimmed.contains("<svg", ignoreCase = true) && trimmed.contains("</svg>", ignoreCase = true))
+
+        if (trimmed.contains("<svg", ignoreCase = true) &&
+            trimmed.contains("</svg>", ignoreCase = true)
         ) {
             return true
         }
+
+        if (trimmed.length >= 120 && (
+                trimmed.contains("<!doctype", ignoreCase = true) ||
+                    trimmed.contains("<html", ignoreCase = true) ||
+                    (trimmed.contains("<div", ignoreCase = true) && trimmed.contains("</div>", ignoreCase = true)) ||
+                    (trimmed.contains("<style", ignoreCase = true) && trimmed.contains("</style>", ignoreCase = true)) ||
+                    (trimmed.contains("<script", ignoreCase = true) && trimmed.contains("</script>", ignoreCase = true))
+                )
+        ) {
+            return true
+        }
+
         val lineCount = trimmed.count { it == '\n' } + 1
+
+        val hasReactMarkers = trimmed.contains("export default") ||
+            trimmed.contains("import React") ||
+            trimmed.contains("function App")
+        if (trimmed.length >= 120 && lineCount >= 5 && hasReactMarkers) {
+            return true
+        }
+
+        val hasCssMarkers = trimmed.contains('{') &&
+            trimmed.contains('}') &&
+            (trimmed.contains("@media") ||
+                trimmed.contains(":root") ||
+                trimmed.contains("display:") ||
+                trimmed.contains("background:") ||
+                trimmed.contains("background-color:") ||
+                trimmed.contains("font-family:") ||
+                trimmed.contains("margin:") ||
+                trimmed.contains("padding:"))
+        if (trimmed.length >= 150 && lineCount >= 6 && hasCssMarkers) {
+            return true
+        }
+
         val hasCodeMarkers = trimmed.contains("function ") ||
             trimmed.contains("const ") ||
+            trimmed.contains("let ") ||
             trimmed.contains("class ") ||
             trimmed.contains("import ") ||
             trimmed.contains("def ") ||
+            trimmed.contains("if __name__") ||
             trimmed.contains("fun ")
-        return lineCount >= 8 && hasCodeMarkers
+        if (trimmed.length >= 150 && lineCount >= 6 && hasCodeMarkers) {
+            return true
+        }
+
+        if (allowMarkdownDocument &&
+            trimmed.length >= 250 &&
+            lineCount >= 5 &&
+            MARKDOWN_HEADING_REGEX.containsMatchIn(trimmed)
+        ) {
+            return true
+        }
+
+        return false
     }
 
     private fun isKnownLanguageTag(raw: String): Boolean {
@@ -515,7 +656,9 @@ internal object GeminiFrameParser {
         return lower in setOf(
             "html", "htm", "svg", "css", "js", "javascript", "ts", "typescript",
             "jsx", "tsx", "python", "py", "kotlin", "kt", "java", "json", "xml",
-            "markdown", "md", "sql", "bash", "sh", "cpp", "c", "rust", "go"
+            "markdown", "md", "sql", "bash", "sh", "cpp", "c", "rust", "go",
+            "text/html", "text/markdown", "text/css", "text/javascript",
+            "application/javascript", "image/svg+xml", "text/x-python"
         )
     }
 
@@ -532,7 +675,7 @@ internal object GeminiFrameParser {
     }
 
     private fun normalizeLanguage(rawLang: String, content: String): String {
-        val lower = rawLang.trim().lowercase()
+        val lower = normalizeMimeOrLanguageTag(rawLang)
         if (lower.isNotEmpty()) {
             return when (lower) {
                 "htm" -> "html"
@@ -546,11 +689,23 @@ internal object GeminiFrameParser {
         }
         val trimmed = content.trim()
         return when {
-            trimmed.contains("<!DOCTYPE html", ignoreCase = true) ||
-                trimmed.contains("<html", ignoreCase = true) -> "html"
+            trimmed.contains("<!doctype", ignoreCase = true) ||
+                trimmed.contains("<html", ignoreCase = true) ||
+                (trimmed.contains("<div", ignoreCase = true) && trimmed.contains("</div>", ignoreCase = true)) ||
+                (trimmed.contains("<style", ignoreCase = true) && trimmed.contains("</style>", ignoreCase = true)) ||
+                (trimmed.contains("<script", ignoreCase = true) && trimmed.contains("</script>", ignoreCase = true)) -> "html"
             trimmed.contains("<svg", ignoreCase = true) &&
                 trimmed.contains("</svg>", ignoreCase = true) -> "svg"
-            trimmed.contains("function ") || trimmed.contains("const ") -> "javascript"
+            trimmed.contains("import React") ||
+                trimmed.contains("function App") ||
+                (trimmed.contains("export default") && trimmed.contains("return (")) -> {
+                if (trimmed.contains(": React.") || trimmed.contains("interface ")) "tsx" else "jsx"
+            }
+            trimmed.contains("def ") || trimmed.contains("if __name__") -> "python"
+            trimmed.contains("function ") || trimmed.contains("const ") || trimmed.contains("let ") -> "javascript"
+            trimmed.contains('{') && trimmed.contains('}') &&
+                (trimmed.contains("@media") || trimmed.contains(":root") || trimmed.contains("display:")) -> "css"
+            MARKDOWN_HEADING_REGEX.containsMatchIn(trimmed) -> "markdown"
             else -> "html"
         }
     }
@@ -559,6 +714,16 @@ internal object GeminiFrameParser {
         val htmlTitle = HTML_TITLE_REGEX.find(content)?.groupValues?.getOrNull(1)?.trim()
         if (!htmlTitle.isNullOrBlank()) {
             return htmlTitle.take(80)
+        }
+        if (language == "markdown") {
+            val mdHeading = content.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("# ") || it.startsWith("## ") }
+                ?.trimStart('#')
+                ?.trim()
+            if (!mdHeading.isNullOrBlank()) {
+                return mdHeading.take(80)
+            }
         }
         return when (language) {
             "html" -> "Веб-страница Canvas"
@@ -632,12 +797,28 @@ internal object GeminiFrameParser {
     }
 
     private fun normalizeImageUrl(raw: String): String {
-        return raw.trim()
+        val cleaned = raw.trim()
             .replace("\\u003d", "=", ignoreCase = true)
             .replace("\\u0026", "&", ignoreCase = true)
             .replace("\\u002f", "/", ignoreCase = true)
             .replace("\\/", "/")
             .replace("&amp;", "&")
+
+        val lower = cleaned.lowercase()
+        if ((lower.startsWith("https://lh3.googleusercontent.com/") ||
+                lower.startsWith("http://lh3.googleusercontent.com/")) &&
+            !cleaned.contains('?')
+        ) {
+            val lastSlash = cleaned.lastIndexOf('/')
+            val eqIndex = if (lastSlash != -1) cleaned.indexOf('=', startIndex = lastSlash) else -1
+            if (eqIndex != -1) {
+                val params = cleaned.substring(eqIndex)
+                if (LH3_SQUARE_CROP_REGEX.containsMatchIn(params)) {
+                    return cleaned.substring(0, eqIndex) + "=s2048"
+                }
+            }
+        }
+        return cleaned
     }
 
     private fun imageDeduplicationKey(url: String): String {

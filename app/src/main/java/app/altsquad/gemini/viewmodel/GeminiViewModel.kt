@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.altsquad.gemini.data.AppSettings
+import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.ChatAttachment
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
@@ -820,6 +821,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 updateMessage(sessionId, assistantMessageId) { msg ->
                     msg.copy(isStreaming = false)
                 }
+                if (cookieVault.hasSession()) {
+                    refreshUsageLimits()
+                }
             } catch (_: CancellationException) {
                 updateMessage(sessionId, assistantMessageId) { msg ->
                     msg.copy(isStreaming = false)
@@ -1095,6 +1099,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setPersonalIntelligenceEnabled(enabled: Boolean) {
         updateSettings { it.copy(personalIntelligenceEnabled = enabled) }
+    }
+
+    fun setAvatarLimitRingMode(mode: AvatarLimitRingMode) {
+        updateSettings { it.copy(avatarLimitRingMode = mode) }
     }
 
     fun clearAllChats() {

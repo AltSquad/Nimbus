@@ -3,6 +3,7 @@ package app.altsquad.gemini.ui.screens
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -14,7 +15,13 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -23,6 +30,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -35,6 +44,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -93,6 +103,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,7 +119,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -121,7 +137,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.CanvasArtifact
+import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeneratedImage
@@ -142,6 +160,9 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private val THINKING_LEVEL_OPTIONS = listOf(
     1 to "Низкий",
@@ -405,11 +426,16 @@ fun ChatScreen(
 
                             Spacer(modifier = Modifier.width(2.dp))
 
-                            AccountAvatarButton(
-                                accountEmail = uiState.accountEmail,
-                                onClick = onOpenSettings,
-                                modifier = Modifier.padding(end = 12.dp)
-                            )
+                            WavyAvatarLimitRing(
+                                ringMode = uiState.settings.avatarLimitRingMode,
+                                usageLimits = uiState.realUsageLimits,
+                                modifier = Modifier.padding(end = 8.dp)
+                            ) {
+                                AccountAvatarButton(
+                                    accountEmail = uiState.accountEmail,
+                                    onClick = onOpenSettings
+                                )
+                            }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = Color.Transparent
@@ -532,6 +558,107 @@ private fun TwoLineMenuIcon(
 }
 
 @Composable
+private fun WavyAvatarLimitRing(
+    ringMode: AvatarLimitRingMode,
+    usageLimits: RealUsageLimits?,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val percentUsed = when (ringMode) {
+        AvatarLimitRingMode.CURRENT -> usageLimits?.currentWindow?.percentUsed
+        AvatarLimitRingMode.WEEKLY -> usageLimits?.weeklyWindow?.percentUsed
+        AvatarLimitRingMode.HIDDEN -> null
+    }?.coerceIn(0, 100)
+
+    val showRing = ringMode != AvatarLimitRingMode.HIDDEN && percentUsed != null
+    val targetProgress = if (showRing) (percentUsed!! / 100f) else 0f
+
+    val animatedProgress by animateFloatAsState(
+        targetValue = targetProgress,
+        animationSpec = expressiveEffectsSpring(),
+        label = "wavy_avatar_limit_progress"
+    )
+
+    val ringColor = when {
+        (percentUsed ?: 0) >= 90 -> MaterialTheme.colorScheme.error
+        (percentUsed ?: 0) >= 75 -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f)
+
+    var wavePhase = 0f
+    if (showRing && animatedProgress > 0.005f) {
+        val infiniteTransition = rememberInfiniteTransition(label = "wavy_avatar_limit_phase")
+        val animatedPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "wavy_avatar_phase_rad"
+        )
+        wavePhase = animatedPhase
+    }
+
+    val wavePath = remember { Path() }
+
+    Box(
+        modifier = modifier.size(44.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (showRing) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val trackStrokePx = 2.2.dp.toPx()
+                val activeStrokePx = 2.5.dp.toPx()
+                val waveAmpPx = 1.15.dp.toPx()
+                val baseRadius = (minOf(size.width, size.height) / 2f) -
+                    activeStrokePx / 2f - waveAmpPx - 0.5.dp.toPx()
+
+                if (baseRadius > 0f) {
+                    drawCircle(
+                        color = trackColor,
+                        radius = baseRadius,
+                        center = center,
+                        style = Stroke(width = trackStrokePx)
+                    )
+
+                    if (animatedProgress > 0.005f) {
+                        wavePath.reset()
+                        val sweepRad = animatedProgress.toDouble() * 2.0 * PI
+                        val steps = (180 * animatedProgress).toInt().coerceAtLeast(18)
+                        for (i in 0..steps) {
+                            val frac = i.toDouble() / steps.toDouble()
+                            val theta = -PI / 2.0 + frac * sweepRad
+                            val r = baseRadius + waveAmpPx * sin(12.0 * theta - wavePhase.toDouble()).toFloat()
+                            val x = center.x + r * cos(theta).toFloat()
+                            val y = center.y + r * sin(theta).toFloat()
+                            if (i == 0) {
+                                wavePath.moveTo(x, y)
+                            } else {
+                                wavePath.lineTo(x, y)
+                            }
+                        }
+                        drawPath(
+                            path = wavePath,
+                            color = ringColor,
+                            style = Stroke(
+                                width = activeStrokePx,
+                                cap = StrokeCap.Round,
+                                join = StrokeJoin.Round
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        content()
+    }
+}
+
+@Composable
 private fun AccountAvatarButton(
     accountEmail: String?,
     onClick: () -> Unit,
@@ -549,7 +676,7 @@ private fun AccountAvatarButton(
         shape = CircleShape,
         color = MaterialTheme.colorScheme.primaryContainer,
         modifier = modifier
-            .size(34.dp)
+            .size(32.dp)
             .scale(scale)
             .clip(CircleShape)
             .clickable(
@@ -1128,63 +1255,162 @@ private fun GeneratedImagesGrid(
     onImageClick: (GeneratedImage) -> Unit
 ) {
     val context = LocalContext.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        images.chunked(2).forEach { rowImages ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                rowImages.forEach { img ->
-                    var retryKey by remember(img.url) { mutableIntStateOf(0) }
-                    val request = remember(img.url, retryKey) {
-                        ImageRequest.Builder(context)
-                            .data(img.url)
-                            .setParameter("retry", retryKey)
-                            .crossfade(true)
-                            .build()
-                    }
-                    SubcomposeAsyncImage(
-                        model = request,
-                        imageLoader = imageLoader,
-                        contentDescription = img.alt.ifBlank { img.title.ifBlank { "Изображение Gemini" } },
-                        contentScale = ContentScale.Crop,
-                        loading = {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(28.dp),
-                                    strokeWidth = 2.5.dp
-                                )
-                            }
-                        },
-                        error = {
-                            AuthenticatedWebImageFallback(
-                                url = img.url,
-                                onRetryCoil = { retryKey++ },
-                                onClick = { onImageClick(img) },
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(RoundedCornerShape(18.dp))
-                            )
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                            .clickable { onImageClick(img) }
+    if (images.size == 1) {
+        val img = images.first()
+        var retryKey by remember(img.url) { mutableIntStateOf(0) }
+        var naturalRatio by remember(img.url) { mutableFloatStateOf(1f) }
+        val request = remember(img.url, retryKey) {
+            ImageRequest.Builder(context)
+                .data(img.url)
+                .setParameter("retry", retryKey)
+                .crossfade(true)
+                .build()
+        }
+        SubcomposeAsyncImage(
+            model = request,
+            imageLoader = imageLoader,
+            contentDescription = img.alt.ifBlank { img.title.ifBlank { "Изображение Gemini" } },
+            contentScale = ContentScale.Fit,
+            onSuccess = { state ->
+                val sz = state.painter.intrinsicSize
+                if (sz.width > 0f && sz.height > 0f) {
+                    naturalRatio = (sz.width / sz.height).coerceIn(0.45f, 2.4f)
+                }
+            },
+            loading = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GeminiOfficialSparkle(
+                        size = 28.dp,
+                        isAnimating = true
                     )
                 }
-                if (rowImages.size == 1 && images.size > 1) {
-                    Spacer(modifier = Modifier.weight(1f))
+            },
+            error = {
+                AuthenticatedWebImageFallback(
+                    url = img.url,
+                    onRetryCoil = { retryKey++ },
+                    onClick = { onImageClick(img) },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(18.dp))
+                )
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 140.dp, max = 440.dp)
+                .aspectRatio(naturalRatio, matchHeightConstraintsFirst = false)
+                .clip(RoundedCornerShape(18.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                .clickable { onImageClick(img) }
+        )
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            images.chunked(2).forEach { rowImages ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    rowImages.forEach { img ->
+                        var retryKey by remember(img.url) { mutableIntStateOf(0) }
+                        var naturalRatio by remember(img.url) { mutableFloatStateOf(1f) }
+                        val request = remember(img.url, retryKey) {
+                            ImageRequest.Builder(context)
+                                .data(img.url)
+                                .setParameter("retry", retryKey)
+                                .crossfade(true)
+                                .build()
+                        }
+                        SubcomposeAsyncImage(
+                            model = request,
+                            imageLoader = imageLoader,
+                            contentDescription = img.alt.ifBlank { img.title.ifBlank { "Изображение Gemini" } },
+                            contentScale = ContentScale.Fit,
+                            onSuccess = { state ->
+                                val sz = state.painter.intrinsicSize
+                                if (sz.width > 0f && sz.height > 0f) {
+                                    naturalRatio = (sz.width / sz.height).coerceIn(0.45f, 2.4f)
+                                }
+                            },
+                            loading = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    GeminiOfficialSparkle(
+                                        size = 28.dp,
+                                        isAnimating = true
+                                    )
+                                }
+                            },
+                            error = {
+                                AuthenticatedWebImageFallback(
+                                    url = img.url,
+                                    onRetryCoil = { retryKey++ },
+                                    onClick = { onImageClick(img) },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(18.dp))
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .aspectRatio(naturalRatio.coerceIn(0.65f, 1.85f))
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                .clickable { onImageClick(img) }
+                        )
+                    }
+                    if (rowImages.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
             }
         }
     }
+}
+
+private fun buildContainedImageHtml(url: String): String {
+    val escapedUrl = url
+        .replace("&", "&amp;")
+        .replace(""", "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>
+          html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+          }
+          img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+          }
+        </style>
+        </head>
+        <body><img src="$escapedUrl" alt="" /></body>
+        </html>
+    """.trimIndent()
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -1197,6 +1423,7 @@ private fun AuthenticatedWebImageFallback(
 ) {
     var isLoading by remember(url) { mutableStateOf(true) }
     var hasWebError by remember(url) { mutableStateOf(false) }
+    val containedHtml = remember(url) { buildContainedImageHtml(url) }
 
     Box(
         modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest),
@@ -1237,6 +1464,10 @@ private fun AuthenticatedWebImageFallback(
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
                         setBackgroundColor(android.graphics.Color.TRANSPARENT)
                         isVerticalScrollBarEnabled = false
                         isHorizontalScrollBarEnabled = false
@@ -1278,14 +1509,16 @@ private fun AuthenticatedWebImageFallback(
                                 }
                             }
                         }
-                        loadUrl(url)
+                        tag = url
+                        loadDataWithBaseURL("https://gemini.google.com/", containedHtml, "text/html", "UTF-8", null)
                     }
                 },
                 update = { wv ->
-                    if (wv.url != url) {
+                    if (wv.tag != url) {
+                        wv.tag = url
                         isLoading = true
                         hasWebError = false
-                        wv.loadUrl(url)
+                        wv.loadDataWithBaseURL("https://gemini.google.com/", containedHtml, "text/html", "UTF-8", null)
                     }
                 },
                 modifier = Modifier.fillMaxSize()
@@ -1298,9 +1531,9 @@ private fun AuthenticatedWebImageFallback(
             )
 
             if (isLoading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(28.dp),
-                    strokeWidth = 2.5.dp
+                GeminiOfficialSparkle(
+                    size = 28.dp,
+                    isAnimating = true
                 )
             }
         }
@@ -1315,6 +1548,9 @@ private fun FullscreenImageDialog(
 ) {
     val context = LocalContext.current
     var retryKey by remember(image.url) { mutableIntStateOf(0) }
+    var zoomScale by remember(image.url) { mutableFloatStateOf(1f) }
+    var panOffset by remember(image.url) { mutableStateOf(Offset.Zero) }
+
     val request = remember(image.url, retryKey) {
         ImageRequest.Builder(context)
             .data(image.url)
@@ -1325,7 +1561,10 @@ private fun FullscreenImageDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         Box(
             modifier = Modifier
@@ -1334,31 +1573,72 @@ private fun FullscreenImageDialog(
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            SubcomposeAsyncImage(
-                model = request,
-                imageLoader = imageLoader,
-                contentDescription = image.alt.ifBlank { image.title.ifBlank { "Изображение Gemini" } },
-                contentScale = ContentScale.Fit,
-                loading = {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(color = Color.White)
-                    }
-                },
-                error = {
-                    AuthenticatedWebImageFallback(
-                        url = image.url,
-                        onRetryCoil = { retryKey++ },
-                        onClick = {},
-                        modifier = Modifier.fillMaxSize()
-                    )
-                },
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 12.dp, vertical = 64.dp)
-            )
+                    .padding(horizontal = 8.dp, vertical = 56.dp)
+                    .pointerInput(image.url) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (zoomScale > 1.05f) {
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                } else {
+                                    zoomScale = 2.5f
+                                }
+                            }
+                        )
+                    }
+                    .pointerInput(image.url) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (zoomScale * zoom).coerceIn(1f, 5f)
+                            zoomScale = newScale
+                            panOffset = if (newScale <= 1.01f) {
+                                Offset.Zero
+                            } else {
+                                Offset(
+                                    x = panOffset.x + pan.x,
+                                    y = panOffset.y + pan.y
+                                )
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                SubcomposeAsyncImage(
+                    model = request,
+                    imageLoader = imageLoader,
+                    contentDescription = image.alt.ifBlank { image.title.ifBlank { "Изображение Gemini" } },
+                    contentScale = ContentScale.Fit,
+                    loading = {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            GeminiOfficialSparkle(
+                                size = 32.dp,
+                                isAnimating = true
+                            )
+                        }
+                    },
+                    error = {
+                        AuthenticatedWebImageFallback(
+                            url = image.url,
+                            onRetryCoil = { retryKey++ },
+                            onClick = {},
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = panOffset.x
+                            translationY = panOffset.y
+                        }
+                )
+            }
 
             Row(
                 modifier = Modifier
