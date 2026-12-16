@@ -579,30 +579,63 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         runCatching {
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
-            val cookies = cookieVault.getAllCookies()
-            if (cookies.isNotEmpty()) {
-                val googleOrigins = listOf(
-                    "https://google.com",
-                    "https://www.google.com",
-                    "https://accounts.google.com",
-                    "https://gemini.google.com",
-                    "https://drive.google.com",
-                    "https://docs.google.com",
-                    "https://notebooklm.google.com"
-                )
-                for (origin in googleOrigins) {
-                    for ((name, value) in cookies) {
-                        val isHostOnly = name.startsWith("__Host-", ignoreCase = true)
-                        val attr = if (isHostOnly) {
-                            "$name=$value; Path=/; Secure"
-                        } else {
-                            "$name=$value; Domain=.google.com; Path=/; Secure"
-                        }
-                        cm.setCookie(origin, attr)
-                    }
+
+            // 1. Purge poisoned wildcard/cross-host cookies left by earlier builds (fixes Google CookieMismatch).
+            val poisonedDotGoogleNames = listOf(
+                "OSID", "__Secure-OSID", "__Host-OSID",
+                "__Host-GAPS", "__Host-1PLSID", "__Host-3PLSID"
+            )
+            for (badName in poisonedDotGoogleNames) {
+                cm.setCookie("https://google.com", "$badName=; Domain=.google.com; Path=/; Max-Age=0; Secure")
+            }
+            val nonAccountOrigins = listOf(
+                "https://google.com",
+                "https://www.google.com",
+                "https://gemini.google.com",
+                "https://drive.google.com",
+                "https://docs.google.com",
+                "https://notebooklm.google.com"
+            )
+            for (origin in nonAccountOrigins) {
+                for (hostCookie in listOf("__Host-GAPS", "__Host-1PLSID", "__Host-3PLSID")) {
+                    cm.setCookie(origin, "$hostCookie=; Path=/; Max-Age=0; Secure")
                 }
-                for ((name, value) in cookies) {
-                    cm.setCookie("https://lh3.googleusercontent.com", "$name=$value; Path=/; Secure")
+            }
+            val cookies = cookieVault.getAllCookies()
+            for (name in cookies.keys) {
+                cm.setCookie("https://lh3.googleusercontent.com", "$name=; Path=/; Max-Age=0; Secure")
+            }
+
+            // 2. Sync only properly scoped cookies: domain-wide .google.com auth cookies vs host-only Gemini cookies.
+            if (cookies.isNotEmpty()) {
+                val domainGoogleAllowList = setOf(
+                    "SID", "HSID", "SSID", "APISID", "SAPISID",
+                    "__Secure-1PSID", "__Secure-3PSID",
+                    "__Secure-1PAPISID", "__Secure-3PAPISID",
+                    "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+                    "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+                    "SIDCC", "NID", "AEC", "SOCS", "SEARCH_SAMESITE", "1P_JAR"
+                )
+                val geminiHostOnly = setOf("OSID", "__Secure-OSID")
+
+                for ((rawName, rawValue) in cookies) {
+                    val name = rawName.trim()
+                    val value = rawValue.trim()
+                    if (name.isEmpty() || value.isEmpty()) continue
+                    when {
+                        name in domainGoogleAllowList -> {
+                            cm.setCookie(
+                                "https://google.com",
+                                "$name=$value; Domain=.google.com; Path=/; Secure"
+                            )
+                        }
+                        name in geminiHostOnly -> {
+                            cm.setCookie(
+                                "https://gemini.google.com",
+                                "$name=$value; Path=/; Secure"
+                            )
+                        }
+                    }
                 }
             }
             cm.flush()

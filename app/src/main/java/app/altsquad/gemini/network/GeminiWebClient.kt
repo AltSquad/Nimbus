@@ -121,19 +121,26 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             for (cookie in baseCookies) {
                 merged[cookie.name] = cookie
             }
-            for ((rawName, rawValue) in cookieVault.getAllCookies()) {
-                val name = rawName.trim()
-                val value = rawValue.trim()
-                if (name.isNotEmpty() && value.isNotEmpty() && !merged.containsKey(name)) {
-                    runCatching {
-                        Cookie.Builder()
-                            .name(name)
-                            .value(value)
-                            .domain(host)
-                            .path("/")
-                            .secure()
-                            .build()
-                    }.getOrNull()?.let { merged[name] = it }
+            val isGoogleDotCom = host == "google.com" || host.endsWith(".google.com")
+            if (isGoogleDotCom) {
+                for ((rawName, rawValue) in cookieVault.getAllCookies()) {
+                    val name = rawName.trim()
+                    val value = rawValue.trim()
+                    val isHostSpecific = name.startsWith("__Host-", ignoreCase = true) ||
+                        name.equals("OSID", ignoreCase = true) ||
+                        name.equals("__Secure-OSID", ignoreCase = true)
+                    if (isHostSpecific && host != "gemini.google.com") continue
+                    if (name.isNotEmpty() && value.isNotEmpty() && !merged.containsKey(name)) {
+                        runCatching {
+                            Cookie.Builder()
+                                .name(name)
+                                .value(value)
+                                .domain(host)
+                                .path("/")
+                                .secure()
+                                .build()
+                        }.getOrNull()?.let { merged[name] = it }
+                    }
                 }
             }
             val webViewCookieStr = runCatching {
