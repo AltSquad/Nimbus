@@ -683,7 +683,7 @@ private fun AccountSubPage(
                                 modifier = Modifier.size(38.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    val letter = acc.displayName.trim().firstOrNull()?.uppercaseChar()
+                                    val letter = acc.label.trim().firstOrNull()?.uppercaseChar()
                                     if (letter != null) {
                                         Text(
                                             text = letter.toString(),
@@ -706,7 +706,7 @@ private fun AccountSubPage(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = acc.displayName,
+                                    text = acc.label,
                                     style = MaterialTheme.typography.bodyLarge.copy(
                                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
                                     ),

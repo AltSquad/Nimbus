@@ -942,7 +942,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val req = Request.Builder()
             .url("https://notebooklm.google.com/")
             .get()
-            .header("User-Agent", CHROME_UA)
+            .header("User-Agent", CHROME_ANDROID_UA)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .build()
         val html = httpClient.newCall(req).execute().use { resp ->
@@ -1001,14 +1001,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val request = Request.Builder()
             .url(urlBuilder.build())
             .post(formBody)
-            .header("User-Agent", CHROME_UA)
+            .header("User-Agent", CHROME_ANDROID_UA)
             .header("Origin", "https://notebooklm.google.com")
             .header("Referer", "https://notebooklm.google.com/")
             .header("X-Same-Domain", "1")
             .build()
         val rawBody = httpClient.newCall(request).execute().use { resp ->
             val bodyStr = resp.body?.string().orEmpty()
-            NetworkDebugLog.record(
+            NetworkDebugLog.log(
                 tag = "NotebookRPC:$rpcId",
                 method = "POST",
                 url = request.url.toString(),
@@ -1923,7 +1923,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     private fun cleanModelTitle(raw: String): String {
         val stripped = raw.trim()
-            .replace(Regex("^Gemini\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^Gemini\\s+", RegexOption.IGNORE_CASE), "")
             .trim()
         return stripped.ifEmpty { raw.trim() }
     }
