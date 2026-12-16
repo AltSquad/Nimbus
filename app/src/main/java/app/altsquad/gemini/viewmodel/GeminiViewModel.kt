@@ -621,11 +621,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     stateSnapshot.sessions.firstOrNull { it.id == sessionId }
                 }
                 val selectedModel = stateSnapshot.selectedModel
-                val featureMode = stateSnapshot.selectedToolMode ?: if (stateSnapshot.isTaskMode) 40 else null
+                val featureMode = stateSnapshot.selectedToolMode
                 val thinkingLevelOverride = stateSnapshot.thinkingLevelOverride
+                val apiPrompt = if (stateSnapshot.isTaskMode) {
+                    "Выполни запрос в режиме задачи: структурируй ответ как чёткий пошаговый план с конкретными действиями и итоговым результатом.\n\nЗадача:\n$prompt"
+                } else {
+                    prompt
+                }
 
                 webClient.streamGenerate(
-                    prompt = prompt,
+                    prompt = apiPrompt,
                     cid = currentSession?.cid,
                     rid = currentSession?.rid,
                     rcid = currentSession?.rcid,

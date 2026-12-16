@@ -6,6 +6,8 @@ import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
+import android.speech.RecognitionService
+import android.speech.SpeechRecognizer
 import app.altsquad.gemini.MainActivity
 
 object AssistantConstants {
@@ -36,8 +38,29 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             putExtra(AssistantConstants.EXTRA_START_ASSISTANT, true)
         }
         runCatching {
-            context.startActivity(launchIntent)
+            startAssistantActivity(launchIntent)
+        }.onFailure {
+            runCatching {
+                context.startActivity(launchIntent)
+            }
         }
         hide()
     }
+}
+
+class GeminiRecognitionService : RecognitionService() {
+    override fun onStartListening(recognizerIntent: Intent?, listener: Callback?) {
+        runCatching {
+            listener?.readyForSpeech(Bundle.EMPTY)
+            listener?.error(SpeechRecognizer.ERROR_NO_MATCH)
+        }
+    }
+
+    override fun onStopListening(listener: Callback?) {
+        runCatching {
+            listener?.endOfSpeech()
+        }
+    }
+
+    override fun onCancel(listener: Callback?) = Unit
 }

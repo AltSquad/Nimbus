@@ -276,18 +276,18 @@ internal object GeminiFrameParser {
         if (richContent == null || richContent is JsonNull) return emptyList()
 
         val images = mutableListOf<GeneratedImage>()
-        val seenUrls = linkedSetOf<String>()
+        val seenKeys = linkedSetOf<String>()
 
         // Web images: sparse field 1 (array index 1 or JSPB sparse object key "2")
         val webField = sparseField(richContent, arrayIndex = 1, objectKey = "2")
-        parseWebImages(webField, images, seenUrls)
+        parseWebImages(webField, images, seenKeys)
 
         // Generated images: sparse field 7 (array index 7 or JSPB sparse object key "8")
         val generatedField = sparseField(richContent, arrayIndex = 7, objectKey = "8")
-        parseGeneratedImages(generatedField, images, seenUrls)
+        parseGeneratedImages(generatedField, images, seenKeys)
 
         // Recursive fallback scan over candidate[12] for any real googleusercontent image URLs
-        collectGoogleUserContentImages(richContent, images, seenUrls)
+        collectGoogleUserContentImages(richContent, images, seenKeys)
 
         return images
     }
@@ -295,14 +295,17 @@ internal object GeminiFrameParser {
     private fun parseWebImages(
         field: JsonElement?,
         out: MutableList<GeneratedImage>,
-        seenUrls: MutableSet<String>
+        seenKeys: MutableSet<String>
     ) {
         val list = field as? JsonArray ?: return
         for (entryEl in list) {
             val entry = entryEl as? JsonArray ?: continue
             val inner = entry.arrAt(0)
-            val url = inner?.strAt(0) ?: entry.strAt(0) ?: continue
-            if (!isDownloadableImageUrl(url) || !seenUrls.add(url)) continue
+            val rawUrl = inner?.strAt(0) ?: entry.strAt(0) ?: continue
+            val url = normalizeImageUrl(rawUrl)
+            if (!isDownloadableImageUrl(url)) continue
+            val dedupKey = imageDeduplicationKey(url)
+            if (!seenKeys.add(dedupKey)) continue
             val title = entry.arrAt(7)?.strAt(0)
                 ?: entry.strAt(1)
                 ?: ""
@@ -316,7 +319,7 @@ internal object GeminiFrameParser {
     private fun parseGeneratedImages(
         field: JsonElement?,
         out: MutableList<GeneratedImage>,
-        seenUrls: MutableSet<String>
+        seenKeys: MutableSet<String>
     ) {
         val root = field as? JsonArray ?: return
         val items = root.arrAt(0) ?: root
@@ -329,9 +332,12 @@ internal object GeminiFrameParser {
                 entry.arrAt(3)?.strAt(3),
                 findFirstGoogleImageUrl(entry),
                 findFirstImageUrl(entry)
-            )
-            val url = candidateUrls.firstOrNull { isDownloadableImageUrl(it) } ?: continue
-            if (!seenUrls.add(url)) continue
+            ).map { normalizeImageUrl(it) }
+            val url = candidateUrls.firstOrNull { isGoogleUserContentImageUrl(it) }
+                ?: candidateUrls.firstOrNull { isDownloadableImageUrl(it) }
+                ?: continue
+            val dedupKey = imageDeduplicationKey(url)
+            if (!seenKeys.add(dedupKey)) continue
 
             val alt = node0?.strAt(6)
                 ?: entry.arrAt(3)?.strAt(5)
@@ -347,23 +353,24 @@ internal object GeminiFrameParser {
     private fun collectGoogleUserContentImages(
         element: JsonElement,
         out: MutableList<GeneratedImage>,
-        seenUrls: MutableSet<String>
+        seenKeys: MutableSet<String>
     ) {
         when (element) {
             is JsonPrimitive -> {
-                val url = element.contentOrNull ?: return
-                if (isGoogleUserContentImageUrl(url) && seenUrls.add(url)) {
+                val rawUrl = element.contentOrNull ?: return
+                val url = normalizeImageUrl(rawUrl)
+                if (isGoogleUserContentImageUrl(url) && seenKeys.add(imageDeduplicationKey(url))) {
                     out.add(GeneratedImage(url = url, title = "", alt = ""))
                 }
             }
             is JsonArray -> {
                 for (child in element) {
-                    collectGoogleUserContentImages(child, out, seenUrls)
+                    collectGoogleUserContentImages(child, out, seenKeys)
                 }
             }
             is JsonObject -> {
                 for (child in element.values) {
-                    collectGoogleUserContentImages(child, out, seenUrls)
+                    collectGoogleUserContentImages(child, out, seenKeys)
                 }
             }
         }
@@ -609,6 +616,31 @@ internal object GeminiFrameParser {
         }
     }
 
+    private fun normalizeImageUrl(raw: String): String {
+        return raw.trim()
+            .replace("\\u003d", "=", ignoreCase = true)
+            .replace("\\u0026", "&", ignoreCase = true)
+            .replace("\\u002f", "/", ignoreCase = true)
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+    }
+
+    private fun imageDeduplicationKey(url: String): String {
+        val normalized = normalizeImageUrl(url)
+        val withoutQuery = normalized.substringBefore('?')
+        val lastSlash = withoutQuery.lastIndexOf('/')
+        val basePath = if (lastSlash != -1) {
+            val eqAfterSlash = withoutQuery.indexOf('=', startIndex = lastSlash)
+            if (eqAfterSlash != -1) withoutQuery.substring(0, eqAfterSlash) else withoutQuery
+        } else {
+            withoutQuery
+        }
+        return basePath
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removePrefix("lh3.")
+    }
+
     private fun isPlaceholderUrl(url: String): Boolean {
         val lower = url.lowercase()
         return lower.contains("/image_generation_content/") ||
@@ -619,17 +651,25 @@ internal object GeminiFrameParser {
     }
 
     private fun isDownloadableImageUrl(url: String): Boolean {
-        if (!url.startsWith("https://") && !url.startsWith("http://")) return false
-        if (isPlaceholderUrl(url)) return false
+        val normalized = normalizeImageUrl(url)
+        if (!normalized.startsWith("https://") && !normalized.startsWith("http://")) return false
+        if (isPlaceholderUrl(normalized)) return false
+        val lower = normalized.lowercase()
+        if (lower.contains("googleusercontent.com/")) {
+            return isGoogleUserContentImageUrl(normalized)
+        }
         return true
     }
 
     private fun isGoogleUserContentImageUrl(url: String): Boolean {
-        if (!isDownloadableImageUrl(url)) return false
-        val lower = url.lowercase()
-        return lower.contains("lh3.googleusercontent.com/") ||
-            lower.contains(".googleusercontent.com/") ||
-            lower.contains("://googleusercontent.com/")
+        val normalized = normalizeImageUrl(url)
+        if (!normalized.startsWith("https://") && !normalized.startsWith("http://")) return false
+        if (isPlaceholderUrl(normalized)) return false
+        val lower = normalized.lowercase()
+        return lower.startsWith("https://lh3.googleusercontent.com/") ||
+            lower.startsWith("http://lh3.googleusercontent.com/") ||
+            lower.contains("googleusercontent.com/gg-dl/") ||
+            lower.contains("googleusercontent.com/rd-gg-dl/")
     }
 
     private fun sparseField(container: JsonElement, arrayIndex: Int, objectKey: String): JsonElement? {
