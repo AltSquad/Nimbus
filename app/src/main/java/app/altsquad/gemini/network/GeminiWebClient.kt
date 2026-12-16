@@ -55,6 +55,18 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         .followSslRedirects(true)
         .build()
 
+    fun createAuthenticatedImageClient(): OkHttpClient {
+        return httpClient.newBuilder()
+            .addInterceptor { chain ->
+                val request = chain.request().newBuilder()
+                    .header("User-Agent", CHROME_ANDROID_UA)
+                    .header("Referer", GEMINI_REFERER)
+                    .build()
+                chain.proceed(request)
+            }
+            .build()
+    }
+
     private val json = GeminiFrameParser.json
 
     private val _accountEmail = MutableStateFlow<String?>(null)
@@ -435,7 +447,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val firstCandidate = candidates?.arrAt(0)
                 if (firstCandidate != null) {
                     val parsed = GeminiFrameParser.parseCandidate(firstCandidate)
-                    if (parsed.text.isNotEmpty() || parsed.generatedImages.isNotEmpty() || !parsed.thoughts.isNullOrEmpty()) {
+                    if (parsed.text.isNotEmpty() || parsed.generatedImages.isNotEmpty() || !parsed.thoughts.isNullOrEmpty() || parsed.canvasArtifact != null) {
                         messages.add(
                             ChatMessage(
                                 id = parsed.rcid ?: "${rid ?: "${cid}_$index"}_model",
@@ -443,6 +455,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                 text = parsed.text,
                                 thoughts = parsed.thoughts,
                                 generatedImages = parsed.generatedImages,
+                                canvasArtifact = parsed.canvasArtifact,
                                 timestamp = baseTimestamp + 1L,
                                 isStreaming = false,
                                 isError = false,
@@ -688,7 +701,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                         if (!tokenCid.isNullOrBlank() && !tokenVal.isNullOrBlank()) {
                                             contextTokens[tokenCid] = tokenVal
                                         }
-                                        if (chunk.text.isNotBlank() || chunk.generatedImages.isNotEmpty()) {
+                                        if (chunk.text.isNotBlank() || chunk.generatedImages.isNotEmpty() || chunk.canvasArtifact != null) {
                                             emittedAnyContent = true
                                         }
                                         lastEmittedChunk = chunk

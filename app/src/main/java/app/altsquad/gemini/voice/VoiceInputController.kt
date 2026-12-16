@@ -1,0 +1,214 @@
+package app.altsquad.gemini.voice
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
+
+class VoiceInputController(context: Context) {
+
+    private val appContext: Context = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isDestroyed: Boolean = false
+    private var sessionHandled: Boolean = false
+
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _partialText = MutableStateFlow("")
+    val partialText: StateFlow<String> = _partialText.asStateFlow()
+
+    private val _rmsLevel = MutableStateFlow(0f)
+    val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
+
+    fun startListening(
+        onFinalResult: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        runOnMain {
+            if (isDestroyed) return@runOnMain
+
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                _isListening.value = false
+                _rmsLevel.value = 0f
+                _partialText.value = ""
+                onError("Распознавание речи недоступно на этом устройстве")
+                return@runOnMain
+            }
+
+            releaseRecognizerInternal()
+            sessionHandled = false
+            _partialText.value = ""
+            _rmsLevel.value = 0f
+
+            val recognizer = runCatching {
+                SpeechRecognizer.createSpeechRecognizer(appContext)
+            }.getOrNull()
+
+            if (recognizer == null) {
+                _isListening.value = false
+                onError("Не удалось запустить распознавание речи")
+                return@runOnMain
+            }
+
+            speechRecognizer = recognizer
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    if (isDestroyed || sessionHandled) return
+                    _isListening.value = true
+                }
+
+                override fun onBeginningOfSpeech() {
+                    if (isDestroyed || sessionHandled) return
+                    _isListening.value = true
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (isDestroyed || sessionHandled) return
+                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                    _rmsLevel.value = normalized
+                }
+
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+                override fun onEndOfSpeech() {
+                    if (isDestroyed) return
+                    _rmsLevel.value = 0f
+                }
+
+                override fun onError(error: Int) {
+                    if (isDestroyed || sessionHandled) return
+                    sessionHandled = true
+                    _isListening.value = false
+                    _rmsLevel.value = 0f
+                    _partialText.value = ""
+                    onError(mapErrorMessage(error))
+                }
+
+                override fun onResults(results: Bundle?) {
+                    if (isDestroyed || sessionHandled) return
+                    sessionHandled = true
+                    _isListening.value = false
+                    _rmsLevel.value = 0f
+
+                    val recognized = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                        .ifBlank { _partialText.value.trim() }
+
+                    _partialText.value = ""
+                    if (recognized.isNotBlank()) {
+                        onFinalResult(recognized)
+                    } else {
+                        onError("Речь не распознана")
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    if (isDestroyed || sessionHandled) return
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (partial.isNotEmpty()) {
+                        _partialText.value = partial
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+
+            val started = runCatching {
+                _isListening.value = true
+                recognizer.startListening(intent)
+            }.isSuccess
+
+            if (!started) {
+                sessionHandled = true
+                _isListening.value = false
+                _rmsLevel.value = 0f
+                releaseRecognizerInternal()
+                onError("Не удалось начать запись голоса")
+            }
+        }
+    }
+
+    fun stopListening() {
+        runOnMain {
+            sessionHandled = true
+            _isListening.value = false
+            _rmsLevel.value = 0f
+            _partialText.value = ""
+            runCatching {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+            }
+        }
+    }
+
+    fun destroy() {
+        runOnMain {
+            isDestroyed = true
+            sessionHandled = true
+            _isListening.value = false
+            _rmsLevel.value = 0f
+            _partialText.value = ""
+            releaseRecognizerInternal()
+        }
+    }
+
+    private fun releaseRecognizerInternal() {
+        val current = speechRecognizer
+        speechRecognizer = null
+        if (current != null) {
+            runCatching { current.cancel() }
+            runCatching { current.destroy() }
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun mapErrorMessage(errorCode: Int): String {
+        return when (errorCode) {
+            SpeechRecognizer.ERROR_NO_MATCH -> "Речь не распознана"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Время ожидания речи истекло"
+            SpeechRecognizer.ERROR_AUDIO -> "Ошибка записи аудио"
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Нет соединения с сервисом распознавания"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Нет доступа к микрофону"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Распознавание речи занято"
+            SpeechRecognizer.ERROR_SERVER -> "Ошибка сервера распознавания речи"
+            SpeechRecognizer.ERROR_CLIENT -> "Ошибка клиента распознавания речи"
+            else -> "Не удалось распознать речь (код $errorCode)"
+        }
+    }
+}

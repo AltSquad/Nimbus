@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.rounded.EditOff
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
@@ -82,6 +84,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -104,19 +107,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import app.altsquad.gemini.data.CanvasArtifact
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeneratedImage
 import app.altsquad.gemini.network.DiscoveredModel
+import app.altsquad.gemini.ui.components.CanvasPreviewCard
+import app.altsquad.gemini.ui.components.CanvasViewerSheet
 import app.altsquad.gemini.ui.components.GeminiComposer
-import app.altsquad.gemini.ui.components.GeminiSparkle
+import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
+import app.altsquad.gemini.ui.components.Hero3DBadge
 import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.ThinkingCard
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.viewmodel.GeminiUiState
+import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 
 private val THINKING_LEVEL_OPTIONS = listOf(
     1 to "Низкий",
@@ -128,7 +140,7 @@ private val THINKING_LEVEL_OPTIONS = listOf(
 @Composable
 fun ChatScreen(
     uiState: GeminiUiState,
-    cookieHeaderProvider: () -> String,
+    authenticatedImageClient: OkHttpClient,
     onCreateNewChat: () -> Unit,
     onSelectChat: (String) -> Unit,
     onDeleteChat: (String) -> Unit,
@@ -143,6 +155,7 @@ fun ChatScreen(
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
     onRegenerateLast: () -> Unit,
+    onOpenLiveMode: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenDebugLog: () -> Unit,
     onSnackbarShown: () -> Unit
@@ -152,10 +165,20 @@ fun ChatScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
 
+    val context = LocalContext.current
+    val authenticatedImageLoader = remember(context, authenticatedImageClient) {
+        ImageLoader.Builder(context)
+            .okHttpClient { authenticatedImageClient }
+            .crossfade(true)
+            .build()
+    }
+
     var inputText by rememberSaveable { mutableStateOf("") }
     var drawerSearch by rememberSaveable { mutableStateOf("") }
     var showModelMenu by remember { mutableStateOf(false) }
     var chatPendingDelete by remember { mutableStateOf<ChatSession?>(null) }
+    var activeCanvasArtifact by remember { mutableStateOf<CanvasArtifact?>(null) }
+    var previewImage by remember { mutableStateOf<GeneratedImage?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
@@ -216,6 +239,21 @@ fun ChatScreen(
                     Text("Отмена")
                 }
             }
+        )
+    }
+
+    if (activeCanvasArtifact != null) {
+        CanvasViewerSheet(
+            artifact = activeCanvasArtifact!!,
+            onDismiss = { activeCanvasArtifact = null }
+        )
+    }
+
+    if (previewImage != null) {
+        FullscreenImageDialog(
+            image = previewImage!!,
+            imageLoader = authenticatedImageLoader,
+            onDismiss = { previewImage = null }
         )
     }
 
@@ -392,7 +430,8 @@ fun ChatScreen(
                             inputText = ""
                             onSendMessage(toSend)
                         },
-                        onStop = onStopGeneration
+                        onStop = onStopGeneration,
+                        onOpenLiveMode = onOpenLiveMode
                     )
                 }
             ) { innerPadding ->
@@ -429,7 +468,9 @@ fun ChatScreen(
                                         message = message,
                                         isLastAssistant = message.id == lastAssistantId,
                                         showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
-                                        cookieHeader = cookieHeaderProvider(),
+                                        imageLoader = authenticatedImageLoader,
+                                        onImageClick = { previewImage = it },
+                                        onOpenCanvas = { activeCanvasArtifact = it },
                                         onRegenerate = onRegenerateLast,
                                         onCopied = {
                                             scope.launch {
@@ -768,9 +809,8 @@ private fun EmptyChatGreeting(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            GeminiSparkle(
-                size = 44.dp,
-                isAnimating = false
+            Hero3DBadge(
+                modifier = Modifier.size(152.dp)
             )
             Spacer(modifier = Modifier.height(16.dp))
             AnimatedContent(
@@ -905,7 +945,9 @@ private fun AssistantMessageBlock(
     message: ChatMessage,
     isLastAssistant: Boolean,
     showThoughtsByDefault: Boolean,
-    cookieHeader: String,
+    imageLoader: ImageLoader,
+    onImageClick: (GeneratedImage) -> Unit,
+    onOpenCanvas: (CanvasArtifact) -> Unit,
     onRegenerate: () -> Unit,
     onCopied: () -> Unit
 ) {
@@ -920,8 +962,8 @@ private fun AssistantMessageBlock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            GeminiSparkle(
-                size = 22.dp,
+            GeminiOfficialSparkle(
+                size = 20.dp,
                 isAnimating = message.isStreaming
             )
             Text(
@@ -988,10 +1030,18 @@ private fun AssistantMessageBlock(
             MarkdownRenderer(content = message.text)
         }
 
+        if (message.canvasArtifact != null) {
+            CanvasPreviewCard(
+                artifact = message.canvasArtifact,
+                onOpen = { onOpenCanvas(message.canvasArtifact) }
+            )
+        }
+
         if (message.generatedImages.isNotEmpty()) {
             GeneratedImagesGrid(
                 images = message.generatedImages,
-                cookieHeader = cookieHeader
+                imageLoader = imageLoader,
+                onImageClick = onImageClick
             )
         }
 
@@ -1054,7 +1104,8 @@ private fun AssistantMessageBlock(
 @Composable
 private fun GeneratedImagesGrid(
     images: List<GeneratedImage>,
-    cookieHeader: String
+    imageLoader: ImageLoader,
+    onImageClick: (GeneratedImage) -> Unit
 ) {
     val context = LocalContext.current
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1064,30 +1115,184 @@ private fun GeneratedImagesGrid(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 rowImages.forEach { img ->
-                    val request = remember(img.url, cookieHeader) {
+                    var retryKey by remember(img.url) { mutableIntStateOf(0) }
+                    val request = remember(img.url, retryKey) {
                         ImageRequest.Builder(context)
                             .data(img.url)
-                            .apply {
-                                if (cookieHeader.isNotBlank()) {
-                                    addHeader("Cookie", cookieHeader)
-                                }
-                            }
+                            .setParameter("retry", retryKey)
                             .crossfade(true)
                             .build()
                     }
-                    AsyncImage(
+                    SubcomposeAsyncImage(
                         model = request,
+                        imageLoader = imageLoader,
                         contentDescription = img.alt.ifBlank { img.title.ifBlank { "Изображение Gemini" } },
                         contentScale = ContentScale.Crop,
+                        loading = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    strokeWidth = 2.5.dp
+                                )
+                            }
+                        },
+                        error = {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.BrokenImage,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Ошибка загрузки",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                                TextButton(onClick = { retryKey++ }) {
+                                    Text("Повторить")
+                                }
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .aspectRatio(1f)
                             .clip(RoundedCornerShape(18.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .clickable { onImageClick(img) }
                     )
                 }
                 if (rowImages.size == 1 && images.size > 1) {
                     Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullscreenImageDialog(
+    image: GeneratedImage,
+    imageLoader: ImageLoader,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var retryKey by remember(image.url) { mutableIntStateOf(0) }
+    val request = remember(image.url, retryKey) {
+        ImageRequest.Builder(context)
+            .data(image.url)
+            .setParameter("retry", retryKey)
+            .crossfade(true)
+            .build()
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            SubcomposeAsyncImage(
+                model = request,
+                imageLoader = imageLoader,
+                contentDescription = image.alt.ifBlank { image.title.ifBlank { "Изображение Gemini" } },
+                contentScale = ContentScale.Fit,
+                loading = {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = Color.White)
+                    }
+                },
+                error = {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "Не удалось загрузить изображение",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FilledTonalButton(onClick = { retryKey++ }) {
+                            Text("Повторить")
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 64.dp)
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть",
+                        tint = Color.White
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(
+                        onClick = {
+                            runCatching {
+                                val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse(image.url))
+                                context.startActivity(openIntent)
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInNew,
+                            contentDescription = "Открыть ссылку",
+                            tint = Color.White
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, image.url)
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "Поделиться ссылкой"))
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Поделиться",
+                            tint = Color.White
+                        )
+                    }
                 }
             }
         }

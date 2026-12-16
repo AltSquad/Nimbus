@@ -1,8 +1,13 @@
 package app.altsquad.gemini.ui.components
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -26,7 +31,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -42,6 +46,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Stop
@@ -55,6 +61,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,20 +71,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import app.altsquad.gemini.data.ChatAttachment
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
+import app.altsquad.gemini.voice.VoiceInputController
 import coil.compose.AsyncImage
+
+private enum class ComposerActionMode {
+    LIVE,
+    SEND,
+    STOP
+}
 
 private data class ComposerToolOption(
     val code: Int,
@@ -133,33 +152,116 @@ fun GeminiComposer(
     isStreaming: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    onOpenLiveMode: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val canSend = text.isNotBlank() || attachments.isNotEmpty()
     var showAttachSheet by remember { mutableStateOf(false) }
+
+    val voiceController = remember(context) { VoiceInputController(context) }
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.destroy() }
+    }
+
+    val isListening by voiceController.isListening.collectAsState()
+    val partialText by voiceController.partialText.collectAsState()
+    val rmsLevel by voiceController.rmsLevel.collectAsState()
+    var textBeforeVoice by remember { mutableStateOf("") }
+
+    LaunchedEffect(isListening, partialText) {
+        if (isListening && partialText.isNotBlank()) {
+            val combined = if (textBeforeVoice.isBlank()) {
+                partialText
+            } else {
+                "${textBeforeVoice.trimEnd()} $partialText"
+            }
+            onTextChange(combined)
+        }
+    }
+
+    val startVoiceRecognition: () -> Unit = {
+        textBeforeVoice = text
+        voiceController.startListening(
+            onFinalResult = { spoken ->
+                val cleaned = spoken.trim()
+                if (cleaned.isNotEmpty()) {
+                    val combined = if (textBeforeVoice.isBlank()) {
+                        cleaned
+                    } else {
+                        "${textBeforeVoice.trimEnd()} $cleaned"
+                    }
+                    onTextChange(combined)
+                }
+            },
+            onError = { /* VoiceInputController resets listening state */ }
+        )
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startVoiceRecognition()
+        }
+    }
 
     val activeTool = remember(selectedToolMode) {
         COMPOSER_TOOL_OPTIONS.firstOrNull { it.code == selectedToolMode }
     }
 
+    val actionMode = when {
+        isStreaming -> ComposerActionMode.STOP
+        canSend -> ComposerActionMode.SEND
+        else -> ComposerActionMode.LIVE
+    }
+
     val actionBgColor by animateColorAsState(
-        targetValue = when {
-            isStreaming -> MaterialTheme.colorScheme.primary
-            canSend -> MaterialTheme.colorScheme.primary
-            else -> MaterialTheme.colorScheme.primaryContainer
+        targetValue = when (actionMode) {
+            ComposerActionMode.STOP -> MaterialTheme.colorScheme.primary
+            ComposerActionMode.SEND -> MaterialTheme.colorScheme.primary
+            ComposerActionMode.LIVE -> MaterialTheme.colorScheme.primaryContainer
         },
         animationSpec = expressiveEffectsSpring(),
         label = "composer_action_bg"
     )
     val actionContentColor by animateColorAsState(
-        targetValue = when {
-            isStreaming -> MaterialTheme.colorScheme.onPrimary
-            canSend -> MaterialTheme.colorScheme.onPrimary
-            else -> MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
+        targetValue = when (actionMode) {
+            ComposerActionMode.STOP -> MaterialTheme.colorScheme.onPrimary
+            ComposerActionMode.SEND -> MaterialTheme.colorScheme.onPrimary
+            ComposerActionMode.LIVE -> MaterialTheme.colorScheme.onPrimaryContainer
         },
         animationSpec = expressiveEffectsSpring(),
         label = "composer_action_fg"
+    )
+
+    val micBgColor by animateColorAsState(
+        targetValue = if (isListening) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            Color.Transparent
+        },
+        animationSpec = expressiveEffectsSpring(),
+        label = "composer_mic_bg"
+    )
+    val micContentColor by animateColorAsState(
+        targetValue = if (isListening) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = expressiveEffectsSpring(),
+        label = "composer_mic_fg"
+    )
+    val micScale by animateFloatAsState(
+        targetValue = if (isListening) {
+            1.04f + (rmsLevel.coerceIn(0f, 10f) * 0.018f)
+        } else {
+            1f
+        },
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "composer_mic_scale"
     )
 
     if (showAttachSheet) {
@@ -312,9 +414,17 @@ fun GeminiComposer(
                     ) {
                         if (text.isEmpty()) {
                             Text(
-                                text = if (isTaskMode && !isTemporaryChat) "Опишите задачу" else "Спросить Gemini...",
+                                text = when {
+                                    isListening -> "Слушаю..."
+                                    isTaskMode && !isTemporaryChat -> "Опишите задачу"
+                                    else -> "Спросить Gemini..."
+                                },
                                 style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (isListening) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -336,14 +446,61 @@ fun GeminiComposer(
 
                     Surface(
                         shape = CircleShape,
+                        color = micBgColor,
+                        contentColor = micContentColor,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .scale(micScale)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (isListening) {
+                                    voiceController.stopListening()
+                                } else {
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        startVoiceRecognition()
+                                    } else {
+                                        recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            }
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = if (isListening) "Остановить голосовой ввод" else "Голосовой ввод",
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = CircleShape,
                         color = actionBgColor,
                         contentColor = actionContentColor,
                         modifier = Modifier
                             .size(40.dp)
                             .clip(CircleShape)
-                            .clickable(enabled = isStreaming || canSend) {
+                            .clickable {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (isStreaming) onStop() else onSend()
+                                when (actionMode) {
+                                    ComposerActionMode.STOP -> onStop()
+                                    ComposerActionMode.SEND -> {
+                                        if (isListening) voiceController.stopListening()
+                                        onSend()
+                                    }
+                                    ComposerActionMode.LIVE -> {
+                                        if (isListening) voiceController.stopListening()
+                                        onOpenLiveMode()
+                                    }
+                                }
                             }
                     ) {
                         Box(
@@ -351,7 +508,7 @@ fun GeminiComposer(
                             contentAlignment = Alignment.Center
                         ) {
                             AnimatedContent(
-                                targetState = isStreaming,
+                                targetState = actionMode,
                                 transitionSpec = {
                                     (fadeIn(expressiveEffectsSpring()) + scaleIn(
                                         expressiveFastSpatialSpring(),
@@ -363,11 +520,16 @@ fun GeminiComposer(
                                         )
                                     )
                                 },
-                                label = "composer_send_stop_morph"
-                            ) { streaming ->
+                                label = "composer_action_morph"
+                            ) { mode ->
+                                val (icon, desc) = when (mode) {
+                                    ComposerActionMode.STOP -> Icons.Rounded.Stop to "Остановить генерацию"
+                                    ComposerActionMode.SEND -> Icons.Rounded.ArrowUpward to "Отправить"
+                                    ComposerActionMode.LIVE -> Icons.Rounded.GraphicEq to "Режим Live"
+                                }
                                 Icon(
-                                    imageVector = if (streaming) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
-                                    contentDescription = if (streaming) "Остановить генерацию" else "Отправить",
+                                    imageVector = icon,
+                                    contentDescription = desc,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
