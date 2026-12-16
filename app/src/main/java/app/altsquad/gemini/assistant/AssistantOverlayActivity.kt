@@ -79,7 +79,7 @@ import androidx.core.content.ContextCompat
 import app.altsquad.gemini.MainActivity
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.ui.components.NimbusAttachSheetContent
-import app.altsquad.gemini.ui.components.NimbusCleanDragHandle
+import kotlinx.coroutines.runBlocking
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.voice.VoiceInputController
@@ -109,7 +109,7 @@ class AssistantOverlayActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val settings = LocalChatStore(applicationContext).loadSettings()
+        val settings = runBlocking { LocalChatStore(applicationContext).loadSettings() }
 
         setContent {
             GeminiTheme(
@@ -167,7 +167,6 @@ private fun AssistantOverlayScreen(
     val voiceController = remember(context) { VoiceInputController(context) }
     val isListening by voiceController.isListening.collectAsState()
     val partialText by voiceController.partialText.collectAsState()
-    val finalText by voiceController.finalText.collectAsState()
 
     DisposableEffect(voiceController) {
         onDispose { voiceController.destroy() }
@@ -179,19 +178,25 @@ private fun AssistantOverlayScreen(
         }
     }
 
-    LaunchedEffect(finalText) {
-        if (finalText.isNotBlank()) {
-            inputText = finalText
-            voiceController.consumeFinalText()
-            onLaunchMain(finalText, selectedToolMode, null, false)
-        }
+    val startVoiceCapture: () -> Unit = {
+        voiceController.startListening(
+            onFinalResult = { spoken ->
+                val trimmed = spoken.trim()
+                if (trimmed.isNotEmpty()) {
+                    inputText = trimmed
+                    onLaunchMain(trimmed, selectedToolMode, null, false)
+                }
+            },
+            onError = { _ -> },
+            languageTag = voiceLanguage
+        )
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            voiceController.startListening(voiceLanguage)
+            startVoiceCapture()
         }
     }
 
@@ -217,7 +222,16 @@ private fun AssistantOverlayScreen(
             sheetState = sheetState,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            dragHandle = { NimbusCleanDragHandle() }
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 12.dp, bottom = 6.dp)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f))
+                )
+            }
         ) {
             NimbusAttachSheetContent(
                 selectedToolMode = selectedToolMode,
@@ -497,7 +511,7 @@ private fun AssistantOverlayScreen(
                                             Manifest.permission.RECORD_AUDIO
                                         ) == PackageManager.PERMISSION_GRANTED
                                         if (granted) {
-                                            voiceController.startListening(voiceLanguage)
+                                            startVoiceCapture()
                                         } else {
                                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                         }
