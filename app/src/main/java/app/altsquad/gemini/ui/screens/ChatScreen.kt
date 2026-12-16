@@ -1,6 +1,24 @@
 package app.altsquad.gemini.ui.screens
 
 import android.annotation.SuppressLint
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.compose.animation.animateContentSize
+import app.altsquad.gemini.network.GeminiWebMediaBridge
+import coil.compose.AsyncImagePainter
+import coil.compose.SubcomposeAsyncImageContent
+import coil.decode.DataSource
+import coil.decode.ImageSource
+import coil.fetch.FetchResult
+import coil.fetch.Fetcher
+import coil.fetch.SourceResult
+import coil.request.Options
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import okio.Buffer
+import java.io.File
+import java.io.FileOutputStream
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -311,8 +329,12 @@ fun ChatScreen(
 
     val context = LocalContext.current
     val authenticatedImageLoader = remember(context, authenticatedImageClient) {
+        GeminiWebMediaBridge.init(context.applicationContext)
         ImageLoader.Builder(context)
             .okHttpClient { authenticatedImageClient }
+            .components {
+                add(GeminiGoogleImageFetcherFactory(authenticatedImageClient))
+            }
             .crossfade(true)
             .build()
     }
@@ -334,6 +356,7 @@ fun ChatScreen(
     var chatPendingDelete by remember { mutableStateOf<ChatSession?>(null) }
     var activeCanvasArtifact by remember { mutableStateOf<CanvasArtifact?>(null) }
     var previewImage by remember { mutableStateOf<GeneratedImage?>(null) }
+    var previewVideo by remember { mutableStateOf<GeneratedVideo?>(null) }
 
     LaunchedEffect(uiState.editingMessage?.id) {
         val editing = uiState.editingMessage
@@ -549,6 +572,14 @@ fun ChatScreen(
         )
     }
 
+    previewVideo?.let { vid ->
+        VideoPlayerDialog(
+            video = vid,
+            httpClient = authenticatedImageClient,
+            onDismiss = { previewVideo = null }
+        )
+    }
+
     if (previewImage != null) {
         FullscreenImageDialog(
             image = previewImage!!,
@@ -683,7 +714,7 @@ fun ChatScreen(
             },
             onVideoClick = { video ->
                 showLibrarySheet = false
-                activeBrowserUrl = video.url
+                previewVideo = video
             },
             onStartCreateVideo = {
                 showLibrarySheet = false
@@ -717,7 +748,7 @@ fun ChatScreen(
             },
             onVideoClick = { video ->
                 showVideosSheet = false
-                activeBrowserUrl = video.url
+                previewVideo = video
             },
             onStartCreateVideo = {
                 showVideosSheet = false
@@ -2044,23 +2075,75 @@ private fun UserMessageBubble(
                             }
                         }
                     }
+                    var isExpanded by remember(message.id) { mutableStateOf(false) }
+                    var canCollapse by remember(message.id) { mutableStateOf(false) }
                     Text(
                         text = message.text,
-                        style = MaterialTheme.typography.bodyLarge
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = if (isExpanded) Int.MAX_VALUE else 5,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { layoutResult ->
+                            if (layoutResult.hasVisualOverflow) {
+                                canCollapse = true
+                            }
+                        },
+                        modifier = Modifier.animateContentSize()
                     )
+                    if (canCollapse) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { isExpanded = !isExpanded }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isExpanded) "Свернуть" else "Показать полностью",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
                 }
             }
 
-            IconButton(
-                onClick = onEdit,
-                modifier = Modifier.size(28.dp)
+            val clipboard = LocalClipboardManager.current
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Edit,
-                    contentDescription = "Редактировать сообщение",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-                    modifier = Modifier.size(16.dp)
-                )
+                IconButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(message.text))
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = "Копировать сообщение",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Редактировать сообщение",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
     }
@@ -4406,9 +4489,11 @@ private fun MediaLibrarySheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 rowImgs.forEach { img ->
-                                    AsyncImage(
+                                    var retryNonce by remember(img.url) { mutableIntStateOf(0) }
+                                    SubcomposeAsyncImage(
                                         model = ImageRequest.Builder(LocalContext.current)
                                             .data(img.url)
+                                            .setParameter("retry", retryNonce, memoryCacheKey = null)
                                             .crossfade(true)
                                             .build(),
                                         imageLoader = imageLoader,
@@ -4419,8 +4504,43 @@ private fun MediaLibrarySheet(
                                             .aspectRatio(1f)
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                            .clickable { onImageClick(img) }
-                                    )
+                                    ) {
+                                        when (painter.state) {
+                                            is AsyncImagePainter.State.Loading -> {
+                                                Box(
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(22.dp),
+                                                        strokeWidth = 2.dp
+                                                    )
+                                                }
+                                            }
+                                            is AsyncImagePainter.State.Error -> {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .clickable { retryNonce++ },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Refresh,
+                                                        contentDescription = "Повторить загрузку",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(24.dp)
+                                                    )
+                                                }
+                                            }
+                                            else -> {
+                                                SubcomposeAsyncImageContent(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .clickable { onImageClick(img) }
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                                 repeat(3 - rowImgs.size) {
                                     Spacer(modifier = Modifier.weight(1f))
@@ -4431,6 +4551,147 @@ private fun MediaLibrarySheet(
                 }
             }
             Spacer(modifier = Modifier.height(6.dp))
+        }
+    }
+}
+
+private class GeminiGoogleImageFetcherFactory(
+    private val httpClient: okhttp3.OkHttpClient
+) : Fetcher.Factory<Uri> {
+    override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
+        val scheme = data.scheme?.lowercase() ?: return null
+        val host = data.host?.lowercase() ?: return null
+        if (scheme != "https" && scheme != "http") return null
+        if (!host.contains("googleusercontent.com") && !host.contains("google.com")) return null
+        return Fetcher {
+            val url = data.toString()
+            val okBytes: Pair<ByteArray, String?>? = withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(url)
+                        .get()
+                        .header("Referer", "https://gemini.google.com/")
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val ct = resp.header("Content-Type")
+                        if (resp.isSuccessful && ct?.startsWith("text/html", ignoreCase = true) != true) {
+                            val bytes = resp.body?.bytes()
+                            if (bytes != null && bytes.isNotEmpty()) bytes to ct else null
+                        } else {
+                            null
+                        }
+                    }
+                }.getOrNull()
+            }
+            val resolved = okBytes ?: GeminiWebMediaBridge.fetchBytes(url)
+                ?: throw IllegalStateException("Failed to fetch authenticated media: $url")
+            SourceResult(
+                source = ImageSource(Buffer().write(resolved.first), options.context),
+                mimeType = resolved.second,
+                dataSource = DataSource.NETWORK
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideoPlayerDialog(
+    video: GeneratedVideo,
+    httpClient: okhttp3.OkHttpClient,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var localVideoFile by remember(video.url) { mutableStateOf<File?>(null) }
+    var errorMsg by remember(video.url) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(video.url) {
+        errorMsg = null
+        val file = withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "video_cache").apply { mkdirs() }
+            val out = File(dir, "vid_${video.url.hashCode()}.mp4")
+            if (out.exists() && out.length() > 4096L) return@withContext out
+            val ok = runCatching {
+                val req = Request.Builder()
+                    .url(video.url)
+                    .get()
+                    .header("Referer", "https://gemini.google.com/")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val ct = resp.header("Content-Type").orEmpty()
+                    if (ct.startsWith("text/html", ignoreCase = true)) return@use false
+                    val body = resp.body ?: return@use false
+                    body.byteStream().use { inp ->
+                        FileOutputStream(out).use { fos -> inp.copyTo(fos) }
+                    }
+                    out.length() > 4096L
+                }
+            }.getOrDefault(false)
+            if (ok) return@withContext out
+            if (GeminiWebMediaBridge.downloadToFile(video.url, out) && out.length() > 4096L) {
+                return@withContext out
+            }
+            null
+        }
+        if (file != null) {
+            localVideoFile = file
+        } else {
+            errorMsg = "Не удалось загрузить видео"
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            val readyFile = localVideoFile
+            if (readyFile != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val controller = MediaController(ctx)
+                            controller.setAnchorView(this)
+                            setMediaController(controller)
+                            setVideoPath(readyFile.absolutePath)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = false
+                                start()
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else if (errorMsg != null) {
+                Text(
+                    text = errorMsg ?: "",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            } else {
+                CircularProgressIndicator(color = Color.White)
+            }
+
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(16.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.5f))
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Закрыть",
+                    tint = Color.White
+                )
+            }
         }
     }
 }

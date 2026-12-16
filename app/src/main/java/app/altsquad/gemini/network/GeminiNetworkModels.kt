@@ -68,3 +68,23 @@ internal data class ParsedCandidate(
     val controlToken: String? = null,
     val isAsyncTaskRunning: Boolean = false
 )
+
+data class SavedInfoItem(
+    val id: String,
+    val text: String,
+    val isEnabled: Boolean = true
+)
+
+data class GeminiActivityItem(
+    val id: String,
+    val title: String,
+    val subtitle: String = "",
+    val timeLabel: String = ""
+)
+
+data class GeminiActivitySummary(
+    val isTrackingEnabled: Boolean = true,
+    val autoDeleteLabel: String = "",
+    val items: List<GeminiActivityItem> = emptyList(),
+    val requiresWebAuth: Boolean = false
+)

@@ -709,8 +709,106 @@ internal object GeminiFrameParser {
         text = IMMERSIVE_CHIP_REGEX.replace(text, "")
         text = PLACEHOLDER_URL_REGEX.replace(text, "")
         text = Regex("https?://googleusercontent\\.com/generated_music_content/\\d+").replace(text, "")
+        text = text
+            .replace("\\[", "[")
+            .replace("\\]", "]")
+            .replace("\\(", "(")
+            .replace("\\)", ")")
+        text = collapseDuplicateLinks(text)
         text = EXCESS_NEWLINES_REGEX.replace(text, "\n\n")
         return text.trim()
+    }
+
+    private fun findBalancedParenEnd(text: String, openParenIdx: Int): Int {
+        var depth = 1
+        var p = openParenIdx + 1
+        while (p < text.length) {
+            when (text[p]) {
+                '\n', '\r' -> return -1
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) return p
+                }
+            }
+            p++
+        }
+        return -1
+    }
+
+    private fun collapseDuplicateLinks(text: String): String {
+        if (!text.contains('[')) return text
+        val out = StringBuilder(text.length)
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            if (text[i] == '[') {
+                val closeBracket = text.indexOf(']', i + 1)
+                if (closeBracket != -1 && closeBracket + 1 < n) {
+                    val label = text.substring(i + 1, closeBracket)
+                    var afterBracket = closeBracket + 1
+                    while (afterBracket < n && (text[afterBracket] == ' ' || text[afterBracket] == '\t')) {
+                        afterBracket++
+                    }
+                    var matchedUrl: String? = null
+                    var endIdx = -1
+
+                    if (afterBracket < n && text[afterBracket] == '(') {
+                        val closeParen = findBalancedParenEnd(text, afterBracket)
+                        if (closeParen != -1) {
+                            val candidate = text.substring(afterBracket + 1, closeParen).trim()
+                            if (candidate.startsWith("http://", ignoreCase = true) ||
+                                candidate.startsWith("https://", ignoreCase = true)
+                            ) {
+                                matchedUrl = candidate
+                                endIdx = closeParen + 1
+                            }
+                        }
+                    } else if (afterBracket < n && text[afterBracket] == '[') {
+                        val closeBracket2 = text.indexOf(']', afterBracket + 1)
+                        if (closeBracket2 != -1) {
+                            val candidate = text.substring(afterBracket + 1, closeBracket2).trim()
+                            if (candidate.startsWith("http://", ignoreCase = true) ||
+                                candidate.startsWith("https://", ignoreCase = true)
+                            ) {
+                                matchedUrl = candidate
+                                endIdx = closeBracket2 + 1
+                            }
+                        }
+                    }
+
+                    if (matchedUrl != null && endIdx != -1) {
+                        var nextIdx = endIdx
+                        while (true) {
+                            var look = nextIdx
+                            while (look < n && (text[look] == ' ' || text[look] == '\t')) {
+                                look++
+                            }
+                            if (look < n && text[look] == '(') {
+                                val dupEnd = findBalancedParenEnd(text, look)
+                                if (dupEnd != -1 && text.substring(look + 1, dupEnd).trim() == matchedUrl) {
+                                    nextIdx = dupEnd + 1
+                                    continue
+                                }
+                            } else if (look < n && text[look] == '[') {
+                                val dupEnd = text.indexOf(']', look + 1)
+                                if (dupEnd != -1 && text.substring(look + 1, dupEnd).trim() == matchedUrl) {
+                                    nextIdx = dupEnd + 1
+                                    continue
+                                }
+                            }
+                            break
+                        }
+                        out.append('[').append(label).append("](").append(matchedUrl).append(')')
+                        i = nextIdx
+                        continue
+                    }
+                }
+            }
+            out.append(text[i])
+            i++
+        }
+        return out.toString()
     }
 
     fun extractImages(richContent: JsonElement?): List<GeneratedImage> {
@@ -821,38 +919,113 @@ internal object GeminiFrameParser {
     }
 
     private val ELICITATION_GROUP_REGEX = Regex(
-        "<ElicitationsGroup\\b([^>]*)>([\\s\\S]*?)</ElicitationsGroup>",
+        "<ElicitationsGroup\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>([\\s\\S]*?)</ElicitationsGroup>",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val ELICITATION_UNCLOSED_REGEX = Regex(
+        "<ElicitationsGroup[\\s\\S]*$",
         setOf(RegexOption.IGNORE_CASE)
     )
     private val ELICITATION_ITEM_REGEX = Regex(
-        "<Elicitation\\b([^>]*)/?>",
+        "<Elicitation\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)/?>",
         setOf(RegexOption.IGNORE_CASE)
     )
-    private val ATTR_MESSAGE_REGEX = Regex("message\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE)
-    private val ATTR_LABEL_REGEX = Regex("label\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE)
-    private val ATTR_QUERY_REGEX = Regex("query\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+
+    private fun decodeElicitationEscapes(text: String): String {
+        return text
+            .replace("\\u003c", "<", ignoreCase = true)
+            .replace("\\u003e", ">", ignoreCase = true)
+            .replace("&lt;", "<", ignoreCase = true)
+            .replace("&gt;", ">", ignoreCase = true)
+            .replace("&quot;", "\"", ignoreCase = true)
+            .replace("&#39;", "'")
+            .replace("&apos;", "'", ignoreCase = true)
+            .replace("&amp;", "&", ignoreCase = true)
+    }
+
+    private fun extractXmlAttribute(attrs: String, vararg names: String): String? {
+        for (name in names) {
+            val regex = Regex(
+                "\\b${Regex.escape(name)}\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')",
+                RegexOption.IGNORE_CASE
+            )
+            val match = regex.find(attrs) ?: continue
+            val value = (match.groups[1]?.value ?: match.groups[2]?.value)?.trim()
+            if (!value.isNullOrEmpty()) return value
+        }
+        return null
+    }
 
     private fun extractElicitationGroup(text: String): Pair<String, ElicitationGroup?> {
-        val match = ELICITATION_GROUP_REGEX.find(text) ?: return text to null
-        val groupAttrs = match.groupValues.getOrNull(1).orEmpty()
-        val innerBody = match.groupValues.getOrNull(2).orEmpty()
-        val message = ATTR_MESSAGE_REGEX.find(groupAttrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-        val options = ELICITATION_ITEM_REGEX.findAll(innerBody).mapNotNull { itemMatch ->
-            val attrs = itemMatch.groupValues.getOrNull(1).orEmpty()
-            val label = ATTR_LABEL_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            val query = ATTR_QUERY_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            if (label.isNotEmpty() && query.isNotEmpty()) {
-                ElicitationOption(label = label, query = query)
-            } else {
-                null
-            }
-        }.toList()
+        if (!text.contains("ElicitationsGroup", ignoreCase = true)) {
+            return text to null
+        }
+        val decoded = decodeElicitationEscapes(text)
+        val match = ELICITATION_GROUP_REGEX.find(decoded)
+        val group = if (match != null) {
+            val groupAttrs = match.groupValues.getOrNull(1).orEmpty()
+            val innerBody = match.groupValues.getOrNull(2).orEmpty()
+            val message = extractXmlAttribute(groupAttrs, "message").orEmpty()
+            val options = ELICITATION_ITEM_REGEX.findAll(innerBody).mapNotNull { itemMatch ->
+                val attrs = itemMatch.groupValues.getOrNull(1).orEmpty()
+                val label = extractXmlAttribute(attrs, "label").orEmpty()
+                val query = extractXmlAttribute(attrs, "query", "prompt", "text", "value")
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: label
+                if (label.isNotEmpty() && query.isNotEmpty()) {
+                    ElicitationOption(label = label, query = query)
+                } else {
+                    null
+                }
+            }.toList()
+            if (options.isNotEmpty()) ElicitationGroup(message = message, options = options) else null
+        } else {
+            null
+        }
 
-        val cleaned = ELICITATION_GROUP_REGEX.replace(text, "")
+        val cleaned = ELICITATION_GROUP_REGEX.replace(decoded, "")
+            .let { ELICITATION_UNCLOSED_REGEX.replace(it, "") }
             .replace(EXCESS_NEWLINES_REGEX, "\n\n")
             .trim()
-        val group = if (options.isNotEmpty()) ElicitationGroup(message = message, options = options) else null
         return cleaned to group
+    }
+
+    private val PRIMARY_COMMAND_KEYS = setOf(
+        "command", "cmd", "shell_command", "bash", "shell", "exec"
+    )
+    private val SECONDARY_COMMAND_KEYS = setOf(
+        "script", "code", "input", "args"
+    )
+    private val SHELL_OPERATOR_TOKENS = listOf(
+        "&&", "||", " | ", " > ", " >> ", "$(", " --", "./", "/usr/", "/bin/"
+    )
+
+    private fun looksLikeShellCommand(s: String): Boolean {
+        val trimmed = s.trim()
+        if (trimmed.length !in 2..1200) return false
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("c_") ||
+            trimmed.startsWith("r_") ||
+            trimmed.startsWith("rc_") ||
+            trimmed.startsWith("{") ||
+            trimmed.startsWith("[") ||
+            trimmed.matches(Regex("^[0-9a-fA-F-]{20,}$"))
+        ) {
+            return false
+        }
+        if (SHELL_OPERATOR_TOKENS.any { trimmed.contains(it) }) {
+            return true
+        }
+        if (trimmed.contains('\n') && !trimmed.contains("<ElicitationsGroup", ignoreCase = true)) {
+            val firstLine = trimmed.lineSequence().firstOrNull()?.trim().orEmpty()
+            if (firstLine.startsWith("#!") ||
+                firstLine.contains(' ') && firstLine.all { it.code < 128 }
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun extractApprovalCommand(
@@ -863,8 +1036,8 @@ internal object GeminiFrameParser {
         var foundTerminalMarker = false
         val commandCandidates = mutableListOf<String>()
 
-        fun walk(el: JsonElement, depth: Int) {
-            if (depth > 16) return
+        fun walk(el: JsonElement, depth: Int, skipCandidateTextSlots: Boolean = false) {
+            if (depth > 20) return
             when (el) {
                 is JsonPrimitive -> {
                     if (!el.isString) return
@@ -877,42 +1050,68 @@ internal object GeminiFrameParser {
                     ) {
                         foundTerminalMarker = true
                     }
-                    if (s.length in 3..600 &&
-                        !s.startsWith("http://", true) &&
-                        !s.startsWith("https://", true) &&
-                        !s.startsWith("c_") &&
-                        !s.startsWith("r_") &&
-                        !s.startsWith("rc_") &&
-                        !s.matches(Regex("^[0-9a-fA-F-]{20,}$")) &&
-                        (s.contains(" && ") ||
-                            s.startsWith("cd ") ||
-                            s.startsWith("git ") ||
-                            s.startsWith("npm ") ||
-                            s.startsWith("python") ||
-                            s.startsWith("bash ") ||
-                            s.startsWith("sh ") ||
-                            s.startsWith("curl ") ||
-                            s.startsWith("ls ") ||
-                            s.startsWith("cat ") ||
-                            s.startsWith("mkdir ") ||
-                            s.startsWith("rm ") ||
-                            s.startsWith("chmod ") ||
-                            s.startsWith("pip ") ||
-                            s.startsWith("docker ") ||
-                            s.startsWith("./"))
+                    if ((s.startsWith("{") && s.endsWith("}")) ||
+                        (s.startsWith("[") && s.endsWith("]"))
                     ) {
+                        val nested = runCatching { json.parseToJsonElement(s) }.getOrNull()
+                        if (nested != null) {
+                            walk(nested, depth + 1)
+                            return
+                        }
+                    }
+                    if (looksLikeShellCommand(s)) {
                         commandCandidates.add(s)
                     }
                 }
-                is JsonArray -> el.forEach { walk(it, depth + 1) }
+                is JsonArray -> {
+                    el.forEachIndexed { idx, child ->
+                        if (skipCandidateTextSlots && (idx == 1 || idx == 37)) {
+                            return@forEachIndexed
+                        }
+                        walk(child, depth + 1)
+                    }
+                }
                 is JsonObject -> {
                     for ((k, v) in el) {
                         val lk = k.lowercase()
-                        if ((lk == "command" || lk == "cmd" || lk == "shell_command") && v is JsonPrimitive && v.isString) {
-                            val cmd = v.content.trim()
-                            if (cmd.isNotBlank()) {
-                                foundTerminalMarker = true
-                                commandCandidates.add(0, cmd)
+                        if (lk in PRIMARY_COMMAND_KEYS || lk in SECONDARY_COMMAND_KEYS) {
+                            when (v) {
+                                is JsonPrimitive -> if (v.isString) {
+                                    val raw = v.content.trim()
+                                    if ((raw.startsWith("{") && raw.endsWith("}")) ||
+                                        (raw.startsWith("[") && raw.endsWith("]"))
+                                    ) {
+                                        val nested = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+                                        if (nested != null) {
+                                            walk(nested, depth + 1)
+                                            continue
+                                        }
+                                    }
+                                    if (raw.isNotBlank() &&
+                                        !raw.startsWith("http://", ignoreCase = true) &&
+                                        !raw.startsWith("https://", ignoreCase = true)
+                                    ) {
+                                        if (lk in PRIMARY_COMMAND_KEYS) {
+                                            foundTerminalMarker = true
+                                            commandCandidates.add(0, raw)
+                                        } else {
+                                            commandCandidates.add(raw)
+                                        }
+                                    }
+                                }
+                                is JsonArray -> {
+                                    if (lk == "args") {
+                                        val joined = v.mapNotNull { item ->
+                                            (item as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                                                ?.takeIf { it.isNotEmpty() }
+                                        }.joinToString(" ")
+                                        if (joined.isNotBlank()) {
+                                            commandCandidates.add(joined)
+                                        }
+                                    }
+                                    walk(v, depth + 1)
+                                }
+                                is JsonObject -> walk(v, depth + 1)
                             }
                         } else {
                             walk(v, depth + 1)
@@ -925,18 +1124,33 @@ internal object GeminiFrameParser {
         if (richContent != null && richContent !is JsonNull) {
             walk(richContent, 0)
         }
-        walk(candidate, 0)
+        walk(candidate, 0, skipCandidateTextSlots = true)
 
         val lowerText = cleanedText.lowercase()
         val hasConfirmPrompt = lowerText.contains("хотите продолжить это действие") ||
             lowerText.contains("выполнить команду") ||
-            lowerText.contains("confirm") && lowerText.contains("command")
+            (lowerText.contains("confirm") && lowerText.contains("command"))
 
         if (!foundTerminalMarker && !hasConfirmPrompt) {
             return null
         }
-        return commandCandidates.firstOrNull()?.takeIf { it.isNotBlank() }
-            ?: if (hasConfirmPrompt) "Подтвердите выполнение команды в терминале" else null
+
+        val structured = commandCandidates.firstOrNull()?.takeIf { it.isNotBlank() }
+        if (structured != null) {
+            return structured
+        }
+
+        val fencedMatch = CODE_FENCE_REGEX.findAll(cleanedText).firstOrNull { match ->
+            val lang = match.groupValues.getOrNull(1)?.trim()?.lowercase().orEmpty()
+            lang.isEmpty() || lang == "bash" || lang == "sh" || lang == "shell" || lang == "zsh"
+        } ?: CODE_FENCE_REGEX.find(cleanedText)
+
+        val fencedCommand = fencedMatch?.groupValues?.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
+        if (fencedCommand != null) {
+            return fencedCommand
+        }
+
+        return if (hasConfirmPrompt) "Подтвердите выполнение команды в терминале" else null
     }
 
     private fun extractCanvasArtifact(

@@ -130,6 +130,8 @@ private enum class SettingsPage(val title: String) {
     APPEARANCE("Внешний вид"),
     MODELS_REASONING("Модели и рассуждения"),
     PERSONALIZATION("Персонализация и инструкции"),
+    SAVED_INFO("Информация о вас"),
+    GEMINI_ACTIVITY("История действий Gemini"),
     VOICE_ASSISTANT("Голосовой ввод и ассистент"),
     HISTORY_BACKUP("История и резервные копии"),
     NETWORK_DIAGNOSTICS("Сеть и диагностика")
@@ -220,7 +222,10 @@ fun SettingsScreen(
     var currentPage by rememberSaveable { mutableStateOf(SettingsPage.MAIN) }
 
     BackHandler(enabled = currentPage != SettingsPage.MAIN) {
-        currentPage = SettingsPage.MAIN
+        currentPage = when (currentPage) {
+            SettingsPage.SAVED_INFO, SettingsPage.GEMINI_ACTIVITY -> SettingsPage.PERSONALIZATION
+            else -> SettingsPage.MAIN
+        }
     }
 
     Scaffold(
@@ -246,10 +251,13 @@ fun SettingsScreen(
                 navigationIcon = {
                     IconButton(
                         onClick = {
-                            if (currentPage == SettingsPage.MAIN) {
-                                onBack()
-                            } else {
-                                currentPage = SettingsPage.MAIN
+                            currentPage = when (currentPage) {
+                                SettingsPage.MAIN -> {
+                                    onBack()
+                                    SettingsPage.MAIN
+                                }
+                                SettingsPage.SAVED_INFO, SettingsPage.GEMINI_ACTIVITY -> SettingsPage.PERSONALIZATION
+                                else -> SettingsPage.MAIN
                             }
                         }
                     ) {
@@ -352,7 +360,33 @@ fun SettingsScreen(
                     settings = uiState.settings,
                     onTogglePersonalIntelligence = { enabled ->
                         viewModel.setPersonalIntelligenceEnabled(enabled)
+                    },
+                    onOpenSavedInfo = {
+                        viewModel.loadSavedInfo()
+                        currentPage = SettingsPage.SAVED_INFO
+                    },
+                    onOpenGeminiActivity = {
+                        viewModel.loadGeminiActivity()
+                        currentPage = SettingsPage.GEMINI_ACTIVITY
                     }
+                )
+
+                SettingsPage.SAVED_INFO -> SavedInfoSubPage(
+                    items = uiState.savedInfoItems,
+                    isLoading = uiState.isLoadingSavedInfo,
+                    error = uiState.savedInfoError,
+                    onRefresh = { viewModel.loadSavedInfo() },
+                    onAdd = { text -> viewModel.addSavedInfo(text) },
+                    onDelete = { id -> viewModel.deleteSavedInfo(id) }
+                )
+
+                SettingsPage.GEMINI_ACTIVITY -> GeminiActivitySubPage(
+                    summary = uiState.geminiActivitySummary,
+                    isLoading = uiState.isLoadingGeminiActivity,
+                    error = uiState.geminiActivityError,
+                    onRefresh = { viewModel.loadGeminiActivity() },
+                    onToggleTracking = { enabled -> viewModel.setGeminiActivityEnabled(enabled) },
+                    onReauth = { viewModel.navigateTo(AppScreen.AUTH) }
                 )
 
                 SettingsPage.VOICE_ASSISTANT -> VoiceAssistantSubPage(
@@ -1297,10 +1331,10 @@ private fun ModelsReasoningSubPage(
 @Composable
 private fun PersonalizationSubPage(
     settings: AppSettings,
-    onTogglePersonalIntelligence: (Boolean) -> Unit
+    onTogglePersonalIntelligence: (Boolean) -> Unit,
+    onOpenSavedInfo: () -> Unit,
+    onOpenGeminiActivity: () -> Unit
 ) {
-    val context = LocalContext.current
-
     SettingsScrollColumn {
         SettingsGroup(title = "Персонализация") {
             SettingsToggleCard(
@@ -1317,44 +1351,270 @@ private fun PersonalizationSubPage(
                 position = SegmentedPosition.FIRST,
                 icon = Icons.Rounded.AutoAwesome,
                 title = "Информация о вас (Saved Info)",
-                subtitle = "Инструкции хранятся на серверах Google",
-                trailing = {
-                    Icon(
-                        imageVector = Icons.Rounded.OpenInNew,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                },
-                onClick = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse("https://gemini.google.com/saved-info"))
-                        )
-                    }
-                }
+                subtitle = "Просмотр и редактирование инструкций для Gemini",
+                onClick = onOpenSavedInfo
             )
             SettingsActionCard(
                 position = SegmentedPosition.LAST,
                 icon = Icons.Rounded.History,
                 title = "История действий Gemini",
-                subtitle = "Управление историей и конфиденциальностью",
-                trailing = {
-                    Icon(
-                        imageVector = Icons.Rounded.OpenInNew,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
+                subtitle = "Управление записью истории и активностью",
+                onClick = onOpenGeminiActivity
+            )
+        }
+    }
+}
+
+@Composable
+private fun SavedInfoSubPage(
+    items: List<app.altsquad.gemini.network.SavedInfoItem>,
+    isLoading: Boolean,
+    error: String?,
+    onRefresh: () -> Unit,
+    onAdd: (String) -> Unit,
+    onDelete: (String) -> Unit
+) {
+    var draft by rememberSaveable { mutableStateOf("") }
+
+    SettingsScrollColumn {
+        SettingsGroup(title = "Новая инструкция") {
+            SegmentedCard(position = SegmentedPosition.SINGLE) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Что Gemini должен помнить о вас") },
+                        placeholder = { Text("Например: Отвечай кратко и на русском языке") },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(16.dp)
                     )
-                },
-                onClick = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse("https://myactivity.google.com/product/gemini"))
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(onClick = onRefresh, enabled = !isLoading) {
+                            Text("Обновить")
+                        }
+                        Button(
+                            onClick = {
+                                val trimmed = draft.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    onAdd(trimmed)
+                                    draft = ""
+                                }
+                            },
+                            enabled = !isLoading && draft.isNotBlank()
+                        ) {
+                            Text("Добавить")
+                        }
                     }
                 }
+            }
+        }
+
+        if (isLoading) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+            }
+        }
+
+        if (!error.isNullOrBlank()) {
+            SettingsGroup(title = "Статус") {
+                SegmentedCard(position = SegmentedPosition.SINGLE) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        }
+
+        SettingsGroup(title = "Сохранённые инструкции (${items.size})") {
+            if (items.isEmpty() && !isLoading) {
+                SegmentedCard(position = SegmentedPosition.SINGLE) {
+                    Text(
+                        text = "Сохранённых инструкций пока нет",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            } else {
+                items.forEachIndexed { index, item ->
+                    val pos = when {
+                        items.size == 1 -> SegmentedPosition.SINGLE
+                        index == 0 -> SegmentedPosition.FIRST
+                        index == items.lastIndex -> SegmentedPosition.LAST
+                        else -> SegmentedPosition.MIDDLE
+                    }
+                    SegmentedCard(position = pos) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = item.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onDelete(item.id) },
+                                enabled = !isLoading
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Удалить инструкцию",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GeminiActivitySubPage(
+    summary: app.altsquad.gemini.network.GeminiActivitySummary?,
+    isLoading: Boolean,
+    error: String?,
+    onRefresh: () -> Unit,
+    onToggleTracking: (Boolean) -> Unit,
+    onReauth: () -> Unit
+) {
+    SettingsScrollColumn {
+        if (isLoading) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+            }
+        }
+
+        if (summary?.requiresWebAuth == true) {
+            SettingsGroup(title = "Требуется авторизация") {
+                SegmentedCard(position = SegmentedPosition.SINGLE) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Google запросил повторное подтверждение аккаунта для просмотра истории действий.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Button(onClick = onReauth) {
+                            Text("Войти заново")
+                        }
+                    }
+                }
+            }
+        }
+
+        SettingsGroup(title = "Сохранение истории") {
+            SettingsToggleCard(
+                position = SegmentedPosition.FIRST,
+                title = "История приложений Gemini",
+                subtitle = summary?.autoDeleteLabel?.ifBlank { "Сохранять историю запросов в аккаунте Google" }
+                    ?: "Сохранять историю запросов в аккаунте Google",
+                checked = summary?.isTrackingEnabled ?: true,
+                onCheckedChange = onToggleTracking
             )
+            SettingsActionCard(
+                position = SegmentedPosition.LAST,
+                icon = Icons.Rounded.Refresh,
+                title = "Обновить список действий",
+                subtitle = "Загрузить свежие данные из Google Активности",
+                onClick = onRefresh
+            )
+        }
+
+        if (!error.isNullOrBlank()) {
+            SettingsGroup(title = "Ошибка") {
+                SegmentedCard(position = SegmentedPosition.SINGLE) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        }
+
+        val items = summary?.items.orEmpty()
+        SettingsGroup(title = "Недавние действия (${items.size})") {
+            if (items.isEmpty() && !isLoading) {
+                SegmentedCard(position = SegmentedPosition.SINGLE) {
+                    Text(
+                        text = "Записей активности не найдено",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            } else {
+                items.forEachIndexed { index, item ->
+                    val pos = when {
+                        items.size == 1 -> SegmentedPosition.SINGLE
+                        index == 0 -> SegmentedPosition.FIRST
+                        index == items.lastIndex -> SegmentedPosition.LAST
+                        else -> SegmentedPosition.MIDDLE
+                    }
+                    SegmentedCard(position = pos) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val meta = listOf(item.subtitle, item.timeLabel)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" · ")
+                            if (meta.isNotBlank()) {
+                                Text(
+                                    text = meta,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
