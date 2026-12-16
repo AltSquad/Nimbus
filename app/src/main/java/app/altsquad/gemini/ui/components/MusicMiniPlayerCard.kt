@@ -76,8 +76,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.altsquad.gemini.data.GeneratedVideo
+import app.altsquad.gemini.network.GeminiWebMediaBridge
 import coil.ImageLoader
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -127,30 +129,65 @@ private suspend fun fetchAuthenticatedAudioToCache(
     if (outFile.exists() && outFile.length() > 4096L) {
         return@withContext outFile
     }
+    val tmp = File(dir, "tmp_${sha1Short(track.url)}$ext")
     val req = Request.Builder()
         .url(track.url)
         .get()
         .header("Referer", "https://gemini.google.com/")
         .build()
-    client.newCall(req).execute().use { resp ->
-        if (!resp.isSuccessful) {
-            throw IllegalStateException("HTTP ${resp.code}")
-        }
-        val body = resp.body ?: throw IllegalStateException("Empty audio body")
-        val tmp = File(dir, "tmp_${sha1Short(track.url)}$ext")
-        body.byteStream().use { input ->
-            FileOutputStream(tmp).use { output ->
-                input.copyTo(output)
+    var okHttpSuccess = false
+    var lastError: Throwable? = null
+    try {
+        client.newCall(req).execute().use { resp ->
+            val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+            if (resp.isSuccessful && !contentType.startsWith("text/html")) {
+                val body = resp.body
+                if (body != null) {
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    if (tmp.length() >= 1024L) {
+                        okHttpSuccess = true
+                    } else {
+                        tmp.delete()
+                        lastError = IllegalStateException("Audio file too small")
+                    }
+                } else {
+                    lastError = IllegalStateException("Empty audio body")
+                }
+            } else {
+                lastError = IllegalStateException(
+                    if (!resp.isSuccessful) "HTTP ${resp.code}" else "Unexpected HTML response"
+                )
             }
         }
-        if (tmp.length() < 1024L) {
-            tmp.delete()
-            throw IllegalStateException("Audio file too small")
-        }
-        if (outFile.exists()) outFile.delete()
-        tmp.renameTo(outFile)
-        outFile
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        tmp.delete()
+        lastError = t
     }
+
+    if (!okHttpSuccess) {
+        tmp.delete()
+        val bridgeOk = GeminiWebMediaBridge.downloadToFile(track.url, tmp)
+        if (!bridgeOk || tmp.length() < 1024L) {
+            tmp.delete()
+            throw (lastError ?: IllegalStateException("WebView audio download failed"))
+        }
+    }
+
+    if (tmp.length() < 1024L) {
+        tmp.delete()
+        throw IllegalStateException("Audio file too small")
+    }
+    if (outFile.exists()) outFile.delete()
+    if (!tmp.renameTo(outFile)) {
+        tmp.copyTo(outFile, overwrite = true)
+        tmp.delete()
+    }
+    outFile
 }
 
 @Composable
@@ -184,6 +221,10 @@ fun MusicMiniPlayerCard(
                 .trim()
                 .replaceFirstChar { it.uppercase() }
                 .ifBlank { "Сгенерированный трек" }
+    }
+
+    LaunchedEffect(context) {
+        GeminiWebMediaBridge.init(context)
     }
 
     // Check if already cached to show file size immediately
@@ -251,6 +292,7 @@ fun MusicMiniPlayerCard(
             isLoadingAudio = true
             loadError = null
             try {
+                GeminiWebMediaBridge.init(context)
                 val cached = localFile ?: fetchAuthenticatedAudioToCache(httpClient, context.cacheDir, track).also {
                     localFile = it
                     fileSizeBytes = it.length()
@@ -263,6 +305,15 @@ fun MusicMiniPlayerCard(
                             .build()
                     )
                     setDataSource(cached.absolutePath)
+                    setOnErrorListener { player, what, extra ->
+                        runCatching { player.release() }
+                        if (playerRef === player) {
+                            playerRef = null
+                        }
+                        isPlaying = false
+                        loadError = "Ошибка воспроизведения ($what/$extra). Нажмите для повтора"
+                        true
+                    }
                     setOnCompletionListener {
                         isPlaying = false
                         positionMs = 0
@@ -275,7 +326,16 @@ fun MusicMiniPlayerCard(
                 durationMs = mp.duration.coerceAtLeast(durationMs)
                 isPlaying = true
             } catch (e: Exception) {
-                loadError = "Ошибка загрузки (${e.message ?: "сеть"})"
+                if (e is CancellationException) throw e
+                runCatching { playerRef?.release() }
+                playerRef = null
+                isPlaying = false
+                if (localFile != null) {
+                    runCatching { localFile?.delete() }
+                    localFile = null
+                    fileSizeBytes = 0L
+                }
+                loadError = "Ошибка загрузки (${e.message ?: "сеть"}). Нажмите для повтора"
             } finally {
                 isLoadingAudio = false
             }
@@ -285,6 +345,7 @@ fun MusicMiniPlayerCard(
     fun saveToDownloads() {
         scope.launch {
             try {
+                GeminiWebMediaBridge.init(context)
                 val cached = localFile ?: fetchAuthenticatedAudioToCache(httpClient, context.cacheDir, track).also {
                     localFile = it
                     fileSizeBytes = it.length()
@@ -449,7 +510,12 @@ fun MusicMiniPlayerCard(
                     ),
                     color = if (loadError != null) MaterialTheme.colorScheme.error else contentColor.copy(alpha = 0.85f),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = if (loadError != null) {
+                        Modifier.clickable { prepareAndPlay() }
+                    } else {
+                        Modifier
+                    }
                 )
             }
 

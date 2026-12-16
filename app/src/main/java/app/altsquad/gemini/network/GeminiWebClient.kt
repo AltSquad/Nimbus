@@ -946,7 +946,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                 generatedVideos = parsed.generatedVideos,
                                 canvasArtifact = parsed.canvasArtifact,
                                 timestamp = baseTimestamp + 1L,
-                                isStreaming = !parsed.isComplete,
+                                isStreaming = false,
                                 isError = false,
                                 rcid = parsed.rcid,
                                 turnRid = rid,
@@ -1108,16 +1108,29 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 for (url in foundMediaUrls) {
                     val normalizedKey = url.substringBefore('?').substringBefore('=')
                     if (!seenMediaUrls.add(normalizedKey)) continue
-                    val isVid = url.contains("video", ignoreCase = true) ||
-                        url.contains("usercontent.google.com/download", ignoreCase = true) ||
-                        foundStrings.any { it.equals("video/mp4", ignoreCase = true) }
+                    val isAudio = url.contains(".mp3", ignoreCase = true) ||
+                        url.contains(".wav", ignoreCase = true) ||
+                        url.contains(".m4a", ignoreCase = true) ||
+                        url.contains("audio", ignoreCase = true)
+                    val isImageHost = url.contains("lh3.googleusercontent.com", ignoreCase = true) ||
+                        url.contains("work.fife.usercontent.google.com", ignoreCase = true)
+                    val isVid = !isAudio && !isImageHost && (
+                        url.contains("video", ignoreCase = true) ||
+                            url.contains(".mp4", ignoreCase = true) ||
+                            url.contains("usercontent.google.com/download", ignoreCase = true)
+                        )
+                    val mime = when {
+                        isAudio -> "audio/mpeg"
+                        isVid -> "video/mp4"
+                        else -> "image/jpeg"
+                    }
                     media.add(
                         LibraryMediaItem(
                             url = url,
                             title = bestTitle,
                             conversationId = cid,
                             isVideo = isVid,
-                            mimeType = if (isVid) "video/mp4" else "image/jpeg"
+                            mimeType = mime
                         )
                     )
                 }
@@ -2021,6 +2034,282 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             if (direct222.intOrNull == 1 || direct222.contentOrNull == "true") return true
         }
         return false
+    }
+
+    suspend fun fetchSavedInfo(): Result<List<SavedInfoItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSessionReady()
+            val items = mutableListOf<SavedInfoItem>()
+            val seenIds = linkedSetOf<String>()
+
+            // 1. Try batchexecute RPCs on /saved-info
+            val listRpcs = listOf("p26vfd", "ESY5D")
+            for (rpc in listRpcs) {
+                val payload = if (rpc == "ESY5D") "[null,[202]]" else "[]"
+                val res = runCatching { executeBatchRpc(rpc, payload, sourcePath = "/saved-info") }.getOrNull()
+                if (res != null) {
+                    extractSavedInfoFromJson(res, items, seenIds)
+                    if (items.isNotEmpty()) return@runCatching items
+                }
+            }
+
+            // 2. Fallback: fetch https://gemini.google.com/saved-info HTML & parse AF_initDataCallback
+            val req = Request.Builder()
+                .url("https://gemini.google.com/saved-info?hl=$hl")
+                .get()
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .header("Referer", GEMINI_REFERER)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val html = resp.body?.string().orEmpty()
+                if (resp.isSuccessful && html.isNotEmpty()) {
+                    val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
+                    for (m in dataRegex.findAll(html)) {
+                        val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
+                        extractSavedInfoFromJson(el, items, seenIds)
+                    }
+                }
+            }
+            items
+        }
+    }
+
+    private fun extractSavedInfoFromJson(
+        el: JsonElement,
+        out: MutableList<SavedInfoItem>,
+        seen: MutableSet<String>
+    ) {
+        fun walk(node: JsonElement, depth: Int) {
+            if (depth > 10) return
+            when (node) {
+                is JsonArray -> {
+                    val first = (node.getOrNull(0) as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    val second = (node.getOrNull(1) as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    if (first != null && second != null &&
+                        first.length in 6..80 &&
+                        !first.startsWith("http") &&
+                        !first.contains(" ") &&
+                        second.length in 2..1000 &&
+                        !second.startsWith("http") &&
+                        !second.startsWith("AF_")
+                    ) {
+                        val enabled = (node.getOrNull(2) as? JsonPrimitive)?.booleanOrNull ?: true
+                        if (seen.add(first)) {
+                            out.add(SavedInfoItem(id = first, text = second, isEnabled = enabled))
+                        }
+                    } else {
+                        node.forEach { walk(it, depth + 1) }
+                    }
+                }
+                is JsonObject -> node.values.forEach { walk(it, depth + 1) }
+                else -> Unit
+            }
+        }
+        walk(el, 0)
+    }
+
+    suspend fun addSavedInfo(text: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = text.trim()
+            require(clean.isNotEmpty()) { "Текст инструкции не может быть пустым" }
+            val payloads = listOf(
+                "A2m82b" to json.encodeToString(buildJsonArray { add(JsonPrimitive(clean)) }),
+                "q393zc" to json.encodeToString(buildJsonArray { add(JsonPrimitive(clean)); add(JsonPrimitive(true)) })
+            )
+            var lastErr: Exception? = null
+            for ((rpc, payload) in payloads) {
+                try {
+                    executeBatchRpc(rpc, payload, sourcePath = "/saved-info")
+                    return@runCatching Unit
+                } catch (e: Exception) {
+                    lastErr = e
+                }
+            }
+            throw (lastErr ?: GeminiApiException("Не удалось добавить инструкцию"))
+        }
+    }
+
+    suspend fun deleteSavedInfo(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(id)) })
+            val rpcs = listOf("y861Nd", "GzXR5e")
+            var lastErr: Exception? = null
+            for (rpc in rpcs) {
+                try {
+                    executeBatchRpc(rpc, payload, sourcePath = "/saved-info")
+                    return@runCatching Unit
+                } catch (e: Exception) {
+                    lastErr = e
+                }
+            }
+            throw (lastErr ?: GeminiApiException("Не удалось удалить инструкцию"))
+        }
+    }
+
+    private fun buildMyActivityClient(): OkHttpClient {
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+        val activityJar = object : CookieJar {
+            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                cookieJar.saveFromResponse(url, cookies)
+            }
+            override fun loadForRequest(url: HttpUrl): List<Cookie> {
+                val merged = LinkedHashMap<String, Cookie>()
+                cookieJar.loadForRequest(url).forEach { merged[it.name] = it }
+                val raw = runCatching { cm?.getCookie(url.toString()) }.getOrNull().orEmpty()
+                if (raw.isNotBlank()) {
+                    for (part in raw.split(";")) {
+                        val eq = part.indexOf('=')
+                        if (eq > 0) {
+                            val n = part.substring(0, eq).trim()
+                            val v = part.substring(eq + 1).trim()
+                            if (n.isNotEmpty() && v.isNotEmpty() && !merged.containsKey(n)) {
+                                runCatching {
+                                    Cookie.Builder().name(n).value(v).domain(url.host).path("/").secure().build()
+                                }.getOrNull()?.let { merged[n] = it }
+                            }
+                        }
+                    }
+                }
+                return merged.values.toList()
+            }
+        }
+        return httpClient.newBuilder().cookieJar(activityJar).build()
+    }
+
+    suspend fun fetchGeminiActivity(): Result<GeminiActivitySummary> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = buildMyActivityClient()
+            val req = Request.Builder()
+                .url("https://myactivity.google.com/product/gemini?hl=ru")
+                .get()
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val finalUrl = resp.request.url.toString()
+                val html = resp.body?.string().orEmpty()
+                if (finalUrl.contains("accounts.google.com/ServiceLogin", ignoreCase = true) ||
+                    finalUrl.contains("accounts.google.com/v3/signin", ignoreCase = true)
+                ) {
+                    return@runCatching GeminiActivitySummary(requiresWebAuth = true)
+                }
+                val isPaused = html.contains("Приостановлено", ignoreCase = true) ||
+                    html.contains("Paused", ignoreCase = true) ||
+                    html.contains("История приостановлена", ignoreCase = true)
+                val autoDelete = when {
+                    html.contains("3 мес", ignoreCase = true) -> "Автоудаление: 3 мес."
+                    html.contains("18 мес", ignoreCase = true) -> "Автоудаление: 18 мес."
+                    html.contains("36 мес", ignoreCase = true) -> "Автоудаление: 36 мес."
+                    else -> ""
+                }
+                val items = mutableListOf<GeminiActivityItem>()
+                val seen = linkedSetOf<String>()
+                val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
+                for (m in dataRegex.findAll(html)) {
+                    val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
+                    extractActivityItemsFromJson(el, items, seen)
+                }
+                GeminiActivitySummary(
+                    isTrackingEnabled = !isPaused,
+                    autoDeleteLabel = autoDelete,
+                    items = items.take(40),
+                    requiresWebAuth = false
+                )
+            }
+        }
+    }
+
+    private fun extractActivityItemsFromJson(
+        el: JsonElement,
+        out: MutableList<GeminiActivityItem>,
+        seen: MutableSet<String>
+    ) {
+        fun walk(node: JsonElement, depth: Int) {
+            if (depth > 10) return
+            when (node) {
+                is JsonArray -> {
+                    val strings = node.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim() }
+                    val title = strings.firstOrNull { s ->
+                        s.length in 3..180 &&
+                            !s.startsWith("http") &&
+                            !s.startsWith("AF_") &&
+                            !s.contains("googleusercontent") &&
+                            (s.contains(" ") || s.length > 8)
+                    }
+                    val timeHint = strings.firstOrNull { s ->
+                        s.length in 4..40 && (s.contains(":") || s.contains("202") || s.contains("сегодня", true) || s.contains("вчера", true))
+                    }.orEmpty()
+                    if (title != null && seen.add(title)) {
+                        out.add(
+                            GeminiActivityItem(
+                                id = "act_${title.hashCode()}",
+                                title = title,
+                                subtitle = "Приложения Gemini",
+                                timeLabel = timeHint
+                            )
+                        )
+                    } else {
+                        node.forEach { walk(it, depth + 1) }
+                    }
+                }
+                is JsonObject -> node.values.forEach { walk(it, depth + 1) }
+                else -> Unit
+            }
+        }
+        walk(el, 0)
+    }
+
+    suspend fun setGeminiActivityEnabled(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = buildMyActivityClient()
+            val pageReq = Request.Builder()
+                .url("https://myactivity.google.com/product/gemini?hl=ru")
+                .get()
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .build()
+            val html = client.newCall(pageReq).execute().use { it.body?.string().orEmpty() }
+            val at = extractRegexGroup(REGEX_SNLM0E, html)
+                ?: throw GeminiAuthException("Требуется повторная авторизация для изменения настроек активности")
+            val fSidAct = extractRegexGroup(REGEX_FDRFJE, html)
+            val blAct = extractRegexGroup(REGEX_CFB2H, html)
+
+            val urlBuilder = "https://myactivity.google.com/_/FootprintsMyactivityUi/data/batchexecute".toHttpUrl().newBuilder()
+                .addQueryParameter("rpcids", "y3VFHd")
+                .addQueryParameter("source-path", "/product/gemini")
+                .addQueryParameter("hl", "ru")
+                .addQueryParameter("_reqid", nextReqId().toString())
+                .addQueryParameter("rt", "c")
+            blAct?.takeIf { it.isNotBlank() }?.let { urlBuilder.addQueryParameter("bl", it) }
+            fSidAct?.takeIf { it.isNotBlank() }?.let { urlBuilder.addQueryParameter("f.sid", it) }
+
+            val inner = if (enabled) "[1,null,true]" else "[1,null,false]"
+            val fReq = json.encodeToString(
+                buildJsonArray {
+                    add(buildJsonArray {
+                        add(buildJsonArray {
+                            add(JsonPrimitive("y3VFHd"))
+                            add(JsonPrimitive(inner))
+                            add(JsonNull)
+                            add(JsonPrimitive("generic"))
+                        })
+                    })
+                }
+            )
+            val form = FormBody.Builder().add("f.req", fReq).add("at", at).build()
+            val postReq = Request.Builder()
+                .url(urlBuilder.build().toString())
+                .post(form)
+                .header("Content-Type", CONTENT_TYPE_FORM)
+                .header("Origin", "https://myactivity.google.com")
+                .header("Referer", "https://myactivity.google.com/product/gemini")
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .header("X-Same-Domain", "1")
+                .build()
+            client.newCall(postReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw GeminiApiException("HTTP ${resp.code}", resp.code)
+            }
+            Unit
+        }
     }
 
     private suspend fun executeBatchRpc(
