@@ -349,24 +349,6 @@ fun ChatScreen(
             onAddAttachments(uris)
         }
     }
-    val drivePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val data = result.data ?: return@rememberLauncherForActivityResult
-        val collected = buildList {
-            val clip = data.clipData
-            if (clip != null) {
-                for (i in 0 until clip.itemCount) {
-                    clip.getItemAt(i)?.uri?.let(::add)
-                }
-            } else {
-                data.data?.let(::add)
-            }
-        }
-        if (collected.isNotEmpty()) {
-            onAddAttachments(collected)
-        }
-    }
 
     val drivePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
