@@ -65,6 +65,21 @@ import androidx.compose.ui.window.DialogProperties
 import app.altsquad.gemini.data.CanvasArtifact
 import kotlinx.coroutines.delay
 
+private fun cleanCanvasCode(raw: String): String {
+    var result = raw.trim()
+    val leadingFence = Regex("""^```[a-zA-Z0-9_+-]*[ \t]*\r?\n""")
+    result = leadingFence.replaceFirst(result, "")
+    val trailingFence = Regex("""\r?\n```[ \t]*$""")
+    result = trailingFence.replaceFirst(result, "")
+    if (result.startsWith("```")) {
+        result = result.removePrefix("```").trimStart('\r', '\n')
+    }
+    if (result.endsWith("```")) {
+        result = result.removeSuffix("```").trimEnd('\r', '\n')
+    }
+    return result.trimEnd()
+}
+
 @Composable
 fun CanvasPreviewCard(
     artifact: CanvasArtifact,
@@ -159,6 +174,17 @@ fun CanvasViewerSheet(
     onDismiss: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
+    val cleanCode = remember(artifact.content) { cleanCanvasCode(artifact.content) }
+    val lang = artifact.language.trim().lowercase()
+    val trimmedClean = cleanCode.trim()
+    val isWebRenderable = lang == "html" ||
+        lang == "htm" ||
+        lang == "svg" ||
+        trimmedClean.startsWith("<!DOCTYPE", ignoreCase = true) ||
+        trimmedClean.startsWith("<html", ignoreCase = true) ||
+        trimmedClean.startsWith("<svg", ignoreCase = true)
+    val hasPreview = isWebRenderable || lang == "markdown" || lang == "md"
+
     var selectedTab by remember(artifact) { mutableIntStateOf(0) }
     var reloadNonce by remember(artifact) { mutableIntStateOf(0) }
     var copied by remember { mutableStateOf(false) }
@@ -209,17 +235,19 @@ fun CanvasViewerSheet(
                         )
                     }
 
-                    IconButton(
-                        onClick = {
-                            selectedTab = 0
-                            reloadNonce++
+                    if (hasPreview) {
+                        IconButton(
+                            onClick = {
+                                selectedTab = 0
+                                reloadNonce++
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Перезагрузить Canvas",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Перезагрузить Canvas",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
 
                     IconButton(onClick = onDismiss) {
@@ -231,28 +259,30 @@ fun CanvasViewerSheet(
                     }
                 }
 
-                val tabs = listOf(
-                    "Предпросмотр" to Icons.Rounded.Visibility,
-                    "Код" to Icons.Rounded.Code
-                )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    tabs.forEachIndexed { index, (label, icon) ->
-                        SegmentedButton(
-                            selected = selectedTab == index,
-                            onClick = { selectedTab = index },
-                            shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
-                            icon = {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
+                if (hasPreview) {
+                    val tabs = listOf(
+                        "Предпросмотр" to Icons.Rounded.Visibility,
+                        "Код" to Icons.Rounded.Code
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        tabs.forEachIndexed { index, (label, icon) ->
+                            SegmentedButton(
+                                selected = selectedTab == index,
+                                onClick = { selectedTab = index },
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
+                                icon = {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelLarge
                                 )
                             }
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelLarge
-                            )
                         }
                     }
                 }
@@ -262,18 +292,20 @@ fun CanvasViewerSheet(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    if (selectedTab == 0) {
+                    if (hasPreview && selectedTab == 0) {
                         CanvasPreviewTab(
-                            artifact = artifact,
+                            content = cleanCode,
+                            lang = lang,
+                            isWebRenderable = isWebRenderable,
                             reloadNonce = reloadNonce,
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
                         CanvasCodeTab(
-                            content = artifact.content,
+                            content = cleanCode,
                             copied = copied,
                             onCopy = {
-                                clipboardManager.setText(AnnotatedString(artifact.content))
+                                clipboardManager.setText(AnnotatedString(cleanCode))
                                 copied = true
                             },
                             modifier = Modifier.fillMaxSize()
@@ -373,19 +405,12 @@ private fun buildResponsiveCanvasHtml(raw: String, lang: String): String {
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun CanvasPreviewTab(
-    artifact: CanvasArtifact,
+    content: String,
+    lang: String,
+    isWebRenderable: Boolean,
     reloadNonce: Int,
     modifier: Modifier = Modifier
 ) {
-    val lang = artifact.language.lowercase()
-    val trimmed = artifact.content.trim()
-    val isWebRenderable = lang == "html" ||
-        lang == "htm" ||
-        lang == "svg" ||
-        trimmed.startsWith("<!DOCTYPE", ignoreCase = true) ||
-        trimmed.startsWith("<html", ignoreCase = true) ||
-        trimmed.startsWith("<svg", ignoreCase = true)
-
     val containerShape = RoundedCornerShape(20.dp)
     Surface(
         shape = containerShape,
@@ -393,8 +418,8 @@ private fun CanvasPreviewTab(
         modifier = modifier.clip(containerShape)
     ) {
         if (isWebRenderable) {
-            val htmlData = remember(artifact.content, lang) {
-                buildResponsiveCanvasHtml(artifact.content, lang)
+            val htmlData = remember(content, lang) {
+                buildResponsiveCanvasHtml(content, lang)
             }
             val loadKey = "$reloadNonce:${htmlData.hashCode()}:${htmlData.length}"
 
@@ -434,25 +459,7 @@ private fun CanvasPreviewTab(
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp)
             ) {
-                MarkdownRenderer(content = artifact.content)
-            }
-        } else {
-            SelectionContainer {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(16.dp)
-                ) {
-                    Text(
-                        text = artifact.content,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 20.sp
-                        ),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+                MarkdownRenderer(content = content)
             }
         }
     }

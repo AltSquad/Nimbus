@@ -158,7 +158,13 @@ class MainActivity : ComponentActivity() {
                                     onRegenerateLast = viewModel::regenerateLast,
                                     onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                                     onOpenDebugLog = { viewModel.navigateTo(AppScreen.DEBUG) },
-                                    onSnackbarShown = viewModel::clearSnackbar
+                                    onSnackbarShown = viewModel::clearSnackbar,
+                                    onTogglePinChat = viewModel::togglePinChat,
+                                    onRenameChat = viewModel::renameChat,
+                                    onReplyToMessage = viewModel::startReplyTo,
+                                    onCancelReply = viewModel::cancelReply,
+                                    onEditUserMessage = viewModel::startEditUserMessage,
+                                    onCancelEditUserMessage = viewModel::cancelEditUserMessage
                                 )
                             }
 

@@ -58,6 +58,8 @@ internal object GeminiFrameParser {
     private val CODE_FENCE_REGEX = Regex(
         "```([a-zA-Z0-9_+\\-#.]*)\\s*\\n([\\s\\S]*?)\\n```"
     )
+    private val LEADING_CODE_FENCE_REGEX = Regex("^```[a-zA-Z0-9_+\\-#.]*\\s*\\r?\\n")
+    private val TRAILING_CODE_FENCE_REGEX = Regex("\\r?\\n```\\s*$")
     private val HTML_TITLE_REGEX = Regex(
         "<title>(.*?)</title>",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
@@ -475,12 +477,13 @@ internal object GeminiFrameParser {
 
         if (bestBlock != null) {
             val (rawLang, code) = bestBlock
-            val normalizedLang = normalizeLanguage(rawLang, code)
-            val title = inferCanvasTitle(code, normalizedLang)
+            val cleanCode = stripOuterCodeFences(code)
+            val normalizedLang = normalizeLanguage(rawLang, cleanCode)
+            val title = inferCanvasTitle(cleanCode, normalizedLang)
             return CanvasArtifact(
                 title = title,
                 language = normalizedLang,
-                content = code
+                content = cleanCode
             )
         }
 
@@ -516,12 +519,21 @@ internal object GeminiFrameParser {
                 }
 
                 if (bestCode != null) {
-                    val lang = normalizeLanguage(candidateLang.orEmpty(), bestCode)
-                    val title = candidateTitle ?: inferCanvasTitle(bestCode, lang)
+                    val fenceLang = if (candidateLang == null) {
+                        LEADING_CODE_FENCE_REGEX.find(bestCode.trim())?.value
+                            ?.removePrefix("```")
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+                    val cleanCode = stripOuterCodeFences(bestCode)
+                    val lang = normalizeLanguage(candidateLang ?: fenceLang.orEmpty(), cleanCode)
+                    val title = candidateTitle ?: inferCanvasTitle(cleanCode, lang)
                     return CanvasArtifact(
                         title = title,
                         language = lang,
-                        content = bestCode
+                        content = cleanCode
                     )
                 }
 
@@ -555,6 +567,26 @@ internal object GeminiFrameParser {
             else -> Unit
         }
         return null
+    }
+
+    fun stripOuterCodeFences(raw: String): String {
+        var text = raw.trim()
+        if (!text.startsWith("```")) return text
+        val strippedStart = LEADING_CODE_FENCE_REGEX.replaceFirst(text, "")
+        text = if (strippedStart != text) {
+            strippedStart
+        } else {
+            text.removePrefix("```").trimStart()
+        }
+        val strippedEnd = TRAILING_CODE_FENCE_REGEX.replaceFirst(text, "")
+        text = if (strippedEnd != text) {
+            strippedEnd
+        } else if (text.endsWith("```")) {
+            text.removeSuffix("```").trimEnd()
+        } else {
+            text
+        }
+        return text.trim()
     }
 
     private fun hasImmersiveNodeMarker(array: JsonArray): Boolean {

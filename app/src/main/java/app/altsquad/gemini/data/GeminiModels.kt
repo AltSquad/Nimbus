@@ -83,7 +83,10 @@ data class ChatMessage(
     val timestamp: Long = System.currentTimeMillis(),
     val isStreaming: Boolean = false,
     val isError: Boolean = false,
-    val rcid: String? = null
+    val rcid: String? = null,
+    val turnRid: String? = null,
+    val turnRcid: String? = null,
+    val quotedText: String? = null
 )
 
 @Serializable
@@ -95,6 +98,8 @@ data class ChatSession(
     val rcid: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
     val messages: List<ChatMessage> = emptyList(),
+    val isTaskMode: Boolean = false,
+    val hasUnreadUpdate: Boolean = false,
     val isPinned: Boolean = false
 )
 

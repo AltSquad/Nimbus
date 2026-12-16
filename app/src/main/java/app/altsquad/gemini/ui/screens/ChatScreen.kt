@@ -28,8 +28,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -40,7 +42,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -68,6 +72,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditOff
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.OpenInNew
@@ -88,6 +93,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
@@ -100,6 +106,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -127,8 +134,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -191,7 +200,13 @@ fun ChatScreen(
     onRegenerateLast: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenDebugLog: () -> Unit,
-    onSnackbarShown: () -> Unit
+    onSnackbarShown: () -> Unit,
+    onTogglePinChat: (String) -> Unit = {},
+    onRenameChat: (String, String) -> Unit = { _, _ -> },
+    onReplyToMessage: (ChatMessage) -> Unit = {},
+    onCancelReply: () -> Unit = {},
+    onEditUserMessage: (ChatMessage) -> Unit = {},
+    onCancelEditUserMessage: () -> Unit = {}
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -209,9 +224,19 @@ fun ChatScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     var drawerSearch by rememberSaveable { mutableStateOf("") }
     var showModelMenu by remember { mutableStateOf(false) }
+    var contextMenuSession by remember { mutableStateOf<ChatSession?>(null) }
+    var chatPendingRename by remember { mutableStateOf<ChatSession?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
     var chatPendingDelete by remember { mutableStateOf<ChatSession?>(null) }
     var activeCanvasArtifact by remember { mutableStateOf<CanvasArtifact?>(null) }
     var previewImage by remember { mutableStateOf<GeneratedImage?>(null) }
+
+    LaunchedEffect(uiState.editingMessage?.id) {
+        val editing = uiState.editingMessage
+        if (editing != null) {
+            inputText = editing.text
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
@@ -247,6 +272,119 @@ fun ChatScreen(
                 listState.animateScrollToItem(targetIndex)
             }
         }
+    }
+
+    if (contextMenuSession != null) {
+        val target = contextMenuSession!!
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { contextMenuSession = null },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                DrawerContextMenuRow(
+                    icon = Icons.Rounded.Share,
+                    label = "Поделиться чатом",
+                    onClick = {
+                        contextMenuSession = null
+                        val formatted = if (target.messages.isNotEmpty()) {
+                            buildString {
+                                appendLine(target.title.ifBlank { "Чат Gemini" })
+                                appendLine()
+                                target.messages.forEach { msg ->
+                                    if (msg.text.isNotBlank()) {
+                                        val author = if (msg.isUser) "Вы" else "Gemini"
+                                        appendLine("$author:")
+                                        appendLine(msg.text.trim())
+                                        appendLine()
+                                    }
+                                }
+                            }.trim()
+                        } else {
+                            target.title.ifBlank { "Чат Gemini" }
+                        }
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, target.title.ifBlank { "Чат Gemini" })
+                            putExtra(Intent.EXTRA_TEXT, formatted)
+                        }
+                        context.startActivity(Intent.createChooser(shareIntent, "Поделиться чатом"))
+                    }
+                )
+                DrawerContextMenuRow(
+                    icon = Icons.Rounded.PushPin,
+                    label = if (target.isPinned) "Открепить" else "Закрепить",
+                    onClick = {
+                        contextMenuSession = null
+                        onTogglePinChat(target.id)
+                    }
+                )
+                DrawerContextMenuRow(
+                    icon = Icons.Rounded.Edit,
+                    label = "Переименовать",
+                    onClick = {
+                        contextMenuSession = null
+                        renameDraft = target.title
+                        chatPendingRename = target
+                    }
+                )
+                DrawerContextMenuRow(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = "Удалить",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = {
+                        contextMenuSession = null
+                        chatPendingDelete = target
+                    }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+    }
+
+    if (chatPendingRename != null) {
+        val target = chatPendingRename!!
+        AlertDialog(
+            onDismissRequest = { chatPendingRename = null },
+            title = { Text("Переименовать чат") },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    placeholder = { Text("Название чата") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameDraft.trim().isNotEmpty(),
+                    onClick = {
+                        val nextTitle = renameDraft.trim()
+                        chatPendingRename = null
+                        if (nextTitle.isNotEmpty()) {
+                            onRenameChat(target.id, nextTitle)
+                        }
+                    }
+                ) {
+                    Text("Сохранить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { chatPendingRename = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
     }
 
     if (chatPendingDelete != null) {
@@ -309,8 +447,8 @@ fun ChatScreen(
                     onSelectChat(id)
                     scope.launch { drawerState.close() }
                 },
-                onRequestDeleteChat = { session ->
-                    chatPendingDelete = session
+                onLongClickChat = { session ->
+                    contextMenuSession = session
                 },
                 onOpenSettings = {
                     scope.launch { drawerState.close() }
@@ -471,7 +609,15 @@ fun ChatScreen(
                         },
                         onStop = onStopGeneration,
                         voiceLanguage = uiState.settings.voiceLanguage,
-                        voiceAutoSend = uiState.settings.voiceAutoSend
+                        voiceAutoSend = uiState.settings.voiceAutoSend,
+                        showModeSwitcher = activeMessages.isEmpty(),
+                        replyingToSnippet = uiState.replyingToMessage?.text,
+                        onCancelReply = onCancelReply,
+                        editingOriginalText = uiState.editingMessage?.text,
+                        onCancelEdit = {
+                            onCancelEditUserMessage()
+                            inputText = ""
+                        }
                     )
                 }
             ) { innerPadding ->
@@ -503,7 +649,10 @@ fun ChatScreen(
                             items(activeMessages, key = { it.id }) { message ->
                                 Box(modifier = Modifier.animateItem()) {
                                     if (message.isUser) {
-                                        UserMessageBubble(message = message)
+                                        UserMessageBubble(
+                                            message = message,
+                                            onEdit = { onEditUserMessage(message) }
+                                        )
                                     } else {
                                         AssistantMessageBlock(
                                             message = message,
@@ -513,6 +662,7 @@ fun ChatScreen(
                                             onImageClick = { previewImage = it },
                                             onOpenCanvas = { activeCanvasArtifact = it },
                                             onRegenerate = onRegenerateLast,
+                                            onReplyToMessage = onReplyToMessage,
                                             onCopied = {
                                                 scope.launch {
                                                     snackbarHostState.showSnackbar("Ответ скопирован")
@@ -1011,12 +1161,17 @@ private fun EmptyChatGreeting(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun UserMessageBubble(message: ChatMessage) {
+private fun UserMessageBubble(
+    message: ChatMessage,
+    onEdit: () -> Unit
+) {
+    val haptics = LocalHapticFeedback.current
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (message.attachments.isNotEmpty()) {
             LazyRow(
@@ -1066,21 +1221,80 @@ private fun UserMessageBubble(message: ChatMessage) {
         }
 
         if (message.text.isNotBlank()) {
+            val bubbleShape = RoundedCornerShape(
+                topStart = 24.dp,
+                topEnd = 24.dp,
+                bottomEnd = 6.dp,
+                bottomStart = 24.dp
+            )
             Surface(
-                shape = RoundedCornerShape(
-                    topStart = 24.dp,
-                    topEnd = 24.dp,
-                    bottomEnd = 6.dp,
-                    bottomStart = 24.dp
-                ),
+                shape = bubbleShape,
                 color = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.widthIn(max = 310.dp)
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .clip(bubbleShape)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onEdit()
+                        }
+                    )
             ) {
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val quoted = message.quotedText?.trim().orEmpty()
+                    if (quoted.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.24f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(IntrinsicSize.Min)
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(MaterialTheme.colorScheme.primary)
+                                )
+                                Text(
+                                    text = quoted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = message.text,
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onEdit,
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "Редактировать сообщение",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
@@ -1096,6 +1310,7 @@ private fun AssistantMessageBlock(
     onImageClick: (GeneratedImage) -> Unit,
     onOpenCanvas: (CanvasArtifact) -> Unit,
     onRegenerate: () -> Unit,
+    onReplyToMessage: (ChatMessage) -> Unit,
     onCopied: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1207,6 +1422,18 @@ private fun AssistantMessageBlock(
                     Icon(
                         imageVector = Icons.Rounded.ContentCopy,
                         contentDescription = "Копировать",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = { onReplyToMessage(message) },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FormatQuote,
+                        contentDescription = "Ответить",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
@@ -1704,7 +1931,7 @@ private fun ChatNavigationDrawerContent(
     onCreateNewChat: () -> Unit,
     onSyncChats: () -> Unit,
     onSelectChat: (String) -> Unit,
-    onRequestDeleteChat: (ChatSession) -> Unit,
+    onLongClickChat: (ChatSession) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenDebugLog: () -> Unit
 ) {
@@ -1712,7 +1939,12 @@ private fun ChatNavigationDrawerContent(
 
     val filtered = remember(sessions, searchQuery) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) sessions else sessions.filter { it.title.contains(q, ignoreCase = true) }
+        val matched = if (q.isEmpty()) {
+            sessions
+        } else {
+            sessions.filter { it.title.contains(q, ignoreCase = true) }
+        }
+        matched.sortedByDescending { it.isPinned }
     }
 
     ModalDrawerSheet(
@@ -1873,7 +2105,7 @@ private fun ChatNavigationDrawerContent(
                                 session = session,
                                 isSelected = session.id == activeSessionId,
                                 onSelect = { onSelectChat(session.id) },
-                                onDelete = { onRequestDeleteChat(session) }
+                                onLongClick = { onLongClickChat(session) }
                             )
                         }
                     }
@@ -1937,13 +2169,46 @@ private fun DrawerMenuItem(
 }
 
 @Composable
+private fun DrawerContextMenuRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(18.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(22.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = tint
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun DrawerChatRow(
     session: ChatSession,
     isSelected: Boolean,
     onSelect: () -> Unit,
-    onDelete: () -> Unit
+    onLongClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(18.dp)
+    val haptics = LocalHapticFeedback.current
+    val shape = RoundedCornerShape(24.dp)
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -1962,27 +2227,23 @@ private fun DrawerChatRow(
             .fillMaxWidth()
             .scale(scale)
             .clip(shape)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = null,
-                onClick = onSelect
+                onClick = onSelect,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                }
             )
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (session.isPinned) {
-                Icon(
-                    imageVector = Icons.Rounded.PushPin,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(15.dp)
-                )
-            }
             Text(
                 text = session.title.ifBlank { "Новый чат" },
                 style = MaterialTheme.typography.bodyLarge.copy(
@@ -1997,15 +2258,28 @@ private fun DrawerChatRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier.size(34.dp)
-            ) {
+            if (session.isPinned) {
                 Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "Удалить чат",
+                    imageVector = Icons.Rounded.PushPin,
+                    contentDescription = "Закреплён",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            if (session.isTaskMode) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "Режим задачи",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            if (session.hasUnreadUpdate) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
                 )
             }
         }
