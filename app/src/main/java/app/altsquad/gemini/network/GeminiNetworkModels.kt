@@ -22,6 +22,8 @@ data class RemoteChatSummary(
     val cid: String,
     val title: String,
     val isPinned: Boolean = false,
+    val isTaskMode: Boolean = false,
+    val hasUnreadUpdate: Boolean = false,
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 

@@ -73,6 +73,8 @@ data class GeminiUiState(
     val realUsageLimits: RealUsageLimits? = null,
     val isLoadingUsageLimits: Boolean = false,
     val supportsPersonalIntelligence: Boolean = true,
+    val replyingToMessage: ChatMessage? = null,
+    val editingMessage: ChatMessage? = null,
     val snackbarMessage: String? = null,
     val canNavigateBackFromAuth: Boolean = false
 ) {
@@ -327,7 +329,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun syncChatsInternal(showSuccessSnackbar: Boolean = false) {
         _uiState.update { it.copy(isSyncingChats = true) }
-        val result = webClient.listChats(limit = 25)
+        val result = webClient.listChats()
         if (result.isSuccess) {
             val remoteList = result.getOrDefault(emptyList())
             mergeRemoteChats(remoteList)
@@ -353,7 +355,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             if (existing != null) {
                 existing.copy(
                     title = remote.title.ifBlank { existing.title },
-                    isPinned = remote.isPinned,
+                    isPinned = existing.isPinned || remote.isPinned,
+                    isTaskMode = remote.isTaskMode || existing.isTaskMode,
+                    hasUnreadUpdate = remote.hasUnreadUpdate,
                     updatedAt = maxOf(existing.updatedAt, remote.updatedAtMs)
                 )
             } else {
@@ -363,6 +367,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     cid = remote.cid,
                     updatedAt = remote.updatedAtMs,
                     messages = emptyList(),
+                    isTaskMode = remote.isTaskMode,
+                    hasUnreadUpdate = remote.hasUnreadUpdate,
                     isPinned = remote.isPinned
                 )
             }
@@ -401,7 +407,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             state.copy(
                 isTemporaryChat = enteringTemp,
                 temporarySession = null,
-                pendingAttachments = emptyList()
+                pendingAttachments = emptyList(),
+                replyingToMessage = null,
+                editingMessage = null
             )
         }
     }
@@ -427,7 +435,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     isTemporaryChat = true,
                     temporarySession = null,
                     thinkingLevelOverride = currentSettings.defaultThinkingLevel,
-                    pendingAttachments = emptyList()
+                    pendingAttachments = emptyList(),
+                    replyingToMessage = null,
+                    editingMessage = null
                 )
             }
             return
@@ -443,7 +453,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     temporarySession = null,
                     activeSessionId = existingEmpty.id,
                     thinkingLevelOverride = currentSettings.defaultThinkingLevel,
-                    pendingAttachments = emptyList()
+                    pendingAttachments = emptyList(),
+                    replyingToMessage = null,
+                    editingMessage = null
                 )
             }
             return
@@ -462,7 +474,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 sessions = updated,
                 activeSessionId = newSession.id,
                 thinkingLevelOverride = currentSettings.defaultThinkingLevel,
-                pendingAttachments = emptyList()
+                pendingAttachments = emptyList(),
+                replyingToMessage = null,
+                editingMessage = null
             )
         }
         if (currentSettings.saveHistory) {
@@ -480,21 +494,35 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 isTemporaryChat = false,
                 temporarySession = null,
                 activeSessionId = sessionId,
-                pendingAttachments = emptyList()
+                pendingAttachments = emptyList(),
+                replyingToMessage = null,
+                editingMessage = null
             )
         }
 
         val target = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return
         val remoteCid = target.cid
+        if (target.hasUnreadUpdate && !remoteCid.isNullOrBlank()) {
+            updateSession(sessionId) { session ->
+                session.copy(hasUnreadUpdate = false)
+            }
+            viewModelScope.launch {
+                persistSessions()
+                webClient.clearChatUnreadDot(remoteCid)
+            }
+        }
         if (!remoteCid.isNullOrBlank() && target.messages.isEmpty()) {
             viewModelScope.launch {
                 val loaded = webClient.loadChatMessages(cid = remoteCid, limit = 25)
                 if (loaded.isSuccess) {
                     val messages = loaded.getOrDefault(emptyList())
-                    val lastRcid = messages.lastOrNull { !it.rcid.isNullOrBlank() }?.rcid
+                    val lastRid = messages.lastOrNull { !it.turnRid.isNullOrBlank() }?.turnRid
+                    val lastRcid = messages.lastOrNull { !(it.turnRcid ?: it.rcid).isNullOrBlank() }
+                        ?.let { it.turnRcid ?: it.rcid }
                     updateSession(sessionId) { session ->
                         session.copy(
                             messages = messages,
+                            rid = lastRid ?: session.rid,
                             rcid = lastRcid ?: session.rcid
                         )
                     }
@@ -505,6 +533,30 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
+        }
+    }
+
+    fun togglePinChat(sessionId: String) {
+        val exists = _uiState.value.sessions.any { it.id == sessionId }
+        if (!exists) return
+        updateSession(sessionId) { session ->
+            session.copy(isPinned = !session.isPinned)
+        }
+        viewModelScope.launch {
+            persistSessions()
+        }
+    }
+
+    fun renameChat(sessionId: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) return
+        val exists = _uiState.value.sessions.any { it.id == sessionId }
+        if (!exists) return
+        updateSession(sessionId) { session ->
+            session.copy(title = trimmed)
+        }
+        viewModelScope.launch {
+            persistSessions()
         }
     }
 
@@ -583,21 +635,143 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun startReplyTo(message: ChatMessage) {
+        _uiState.update {
+            it.copy(
+                replyingToMessage = message,
+                editingMessage = null
+            )
+        }
+    }
+
+    fun cancelReply() {
+        _uiState.update { it.copy(replyingToMessage = null) }
+    }
+
+    fun startEditUserMessage(message: ChatMessage) {
+        if (!message.isUser) return
+        _uiState.update {
+            it.copy(
+                editingMessage = message,
+                replyingToMessage = null
+            )
+        }
+    }
+
+    fun cancelEditUserMessage() {
+        _uiState.update { it.copy(editingMessage = null) }
+    }
+
+    fun submitEditedUserMessage(newText: String) {
+        val trimmed = newText.trim()
+        val target = _uiState.value.editingMessage ?: return
+        if (trimmed.isEmpty() || _uiState.value.isStreaming) return
+
+        val session = _uiState.value.activeSession ?: run {
+            _uiState.update { it.copy(editingMessage = null) }
+            return
+        }
+        val editIndex = session.messages.indexOfFirst { it.id == target.id }
+        if (editIndex == -1) {
+            _uiState.update { it.copy(editingMessage = null) }
+            return
+        }
+
+        val precedingMessages = session.messages.take(editIndex)
+        val parentAssistant = precedingMessages.lastOrNull { !it.isUser }
+        val parentRid = parentAssistant?.turnRid
+        val parentRcid = parentAssistant?.turnRcid ?: parentAssistant?.rcid
+        val cid = session.cid
+        val hasBranchParent = !cid.isNullOrBlank() &&
+            !parentRid.isNullOrBlank() &&
+            !parentRcid.isNullOrBlank()
+
+        val branchParentContext = if (hasBranchParent) {
+            Triple(cid!!, parentRid!!, parentRcid!!)
+        } else {
+            null
+        }
+        val branchTurnIndex = if (hasBranchParent) {
+            (precedingMessages.count { !it.isUser } - 1).coerceAtLeast(0)
+        } else {
+            null
+        }
+        val branchAction = if (hasBranchParent) 2 else null
+
+        val updatedUserMessage = target.copy(
+            text = trimmed,
+            timestamp = System.currentTimeMillis()
+        )
+        val truncatedMessages = precedingMessages + updatedUserMessage
+
+        updateSession(session.id) { current ->
+            current.copy(
+                messages = truncatedMessages,
+                cid = if (hasBranchParent) current.cid else if (editIndex == 0) null else current.cid,
+                rid = if (hasBranchParent) parentRid else if (editIndex == 0) null else current.rid,
+                rcid = if (hasBranchParent) parentRcid else if (editIndex == 0) null else current.rcid,
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+
+        _uiState.update {
+            it.copy(
+                editingMessage = null,
+                replyingToMessage = null
+            )
+        }
+
+        launchGeneration(
+            sessionId = session.id,
+            prompt = trimmed,
+            apiPrompt = trimmed,
+            attachments = target.attachments,
+            appendUserMessage = false,
+            branchParentContext = branchParentContext,
+            branchTurnIndex = branchTurnIndex,
+            branchAction = branchAction
+        )
+    }
+
     fun sendMessage(rawPrompt: String) {
+        if (_uiState.value.editingMessage != null) {
+            submitEditedUserMessage(rawPrompt)
+            return
+        }
+
         val prompt = rawPrompt.trim()
         val attachmentsToSend = _uiState.value.pendingAttachments
         if (prompt.isEmpty() && attachmentsToSend.isEmpty()) return
         if (_uiState.value.isStreaming) return
 
         val effectivePrompt = prompt.ifEmpty { "Опиши это вложение" }
+        val replyingTo = _uiState.value.replyingToMessage
+        val quotedText = replyingTo?.text?.take(280)?.trim()?.takeIf { it.isNotEmpty() }
+        val apiPrompt = if (quotedText != null) {
+            "> ${quotedText.replace("
+", "
+> ")}
+
+$effectivePrompt"
+        } else {
+            effectivePrompt
+        }
+
         val sessionId = ensureActiveSessionId()
-        _uiState.update { it.copy(pendingAttachments = emptyList()) }
+        _uiState.update {
+            it.copy(
+                pendingAttachments = emptyList(),
+                replyingToMessage = null
+            )
+        }
 
         launchGeneration(
             sessionId = sessionId,
             prompt = effectivePrompt,
+            apiPrompt = apiPrompt,
             attachments = attachmentsToSend,
-            appendUserMessage = true
+            appendUserMessage = true,
+            quotedText = quotedText
         )
     }
 
@@ -663,7 +837,12 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         sessionId: String,
         prompt: String,
         attachments: List<ChatAttachment>,
-        appendUserMessage: Boolean
+        appendUserMessage: Boolean,
+        apiPrompt: String = prompt,
+        quotedText: String? = null,
+        branchParentContext: Triple<String, String, String>? = null,
+        branchTurnIndex: Int? = null,
+        branchAction: Int? = null
     ) {
         streamingJob?.cancel()
         activeControlToken = null
@@ -673,14 +852,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val userMessageId = UUID.randomUUID().toString()
         val assistantMessageId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        val isTemp = if (_uiState.value.isTaskMode) false else _uiState.value.isTemporaryChat
+        val stateIsTaskMode = _uiState.value.isTaskMode
+        val isTemp = if (stateIsTaskMode) false else _uiState.value.isTemporaryChat
 
         val userMessage = ChatMessage(
             id = userMessageId,
             isUser = true,
             text = prompt,
             attachments = attachments,
-            timestamp = now
+            timestamp = now,
+            quotedText = quotedText
         )
         val placeholderAssistant = ChatMessage(
             id = assistantMessageId,
@@ -691,7 +872,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         )
 
         updateSession(sessionId) { session ->
-            val updatedTitle = if (session.messages.isEmpty() && session.title == "Новый чат") {
+            val isFirstTurn = session.messages.isEmpty()
+            val updatedTitle = if (isFirstTurn && session.title == "Новый чат") {
                 prompt.replace('\n', ' ').take(48).trim().ifBlank { "Новый чат" }
             } else {
                 session.title
@@ -704,6 +886,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             session.copy(
                 title = updatedTitle,
                 messages = nextMessages,
+                isTaskMode = if (isFirstTurn) stateIsTaskMode else session.isTaskMode,
                 updatedAt = now
             )
         }
@@ -767,7 +950,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 recordUsageIncrement(model = selectedModel, featureMode = featureMode)
 
                 webClient.streamGenerate(
-                    prompt = prompt,
+                    prompt = apiPrompt,
                     cid = currentSession?.cid,
                     rid = currentSession?.rid,
                     rcid = currentSession?.rcid,
@@ -776,7 +959,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     isTemporaryChat = effectiveTemp,
                     featureMode = featureMode,
                     thinkingLevelOverride = thinkingLevelOverride,
-                    personalIntelligenceEnabled = personalIntelligenceEnabled
+                    personalIntelligenceEnabled = personalIntelligenceEnabled,
+                    branchParentContext = branchParentContext,
+                    branchTurnIndex = branchTurnIndex,
+                    branchAction = branchAction
                 ).catch { throwable ->
                     throw throwable
                 }.collect { chunk ->
@@ -802,6 +988,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                     },
                                     canvasArtifact = chunk.canvasArtifact ?: msg.canvasArtifact,
                                     rcid = chunk.rcid ?: msg.rcid,
+                                    turnRid = chunk.rid ?: msg.turnRid,
+                                    turnRcid = chunk.rcid ?: msg.turnRcid,
                                     isStreaming = !chunk.isComplete
                                 )
                             } else {
@@ -946,7 +1134,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val newSession = ChatSession(
             id = UUID.randomUUID().toString(),
             title = "Новый чат",
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            isTaskMode = state.isTaskMode
         )
         _uiState.update { current ->
             current.copy(
@@ -1113,6 +1302,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 activeSessionId = null,
                 temporarySession = null,
                 pendingAttachments = emptyList(),
+                replyingToMessage = null,
+                editingMessage = null,
                 snackbarMessage = "История чатов очищена"
             )
         }
@@ -1240,6 +1431,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 isTemporaryChat = false,
                 temporarySession = null,
                 pendingAttachments = emptyList(),
+                replyingToMessage = null,
+                editingMessage = null,
                 snackbarMessage = "Вы вышли из аккаунта"
             )
         }

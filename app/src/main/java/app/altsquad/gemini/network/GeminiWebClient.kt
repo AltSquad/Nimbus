@@ -663,26 +663,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         return normalized.takeIf { it in MIN_VALID_USAGE_EPOCH_SEC..MAX_VALID_USAGE_EPOCH_SEC }
     }
 
-    suspend fun listChats(limit: Int = 25): Result<List<RemoteChatSummary>> = withContext(Dispatchers.IO) {
+    suspend fun listChats(limit: Int = 29): Result<List<RemoteChatSummary>> = withContext(Dispatchers.IO) {
         runCatching {
             val clampedLimit = limit.coerceIn(1, 100)
-            val pinnedPayload = "[$clampedLimit,null,[1,null,1]]"
-            val unpinnedPayload = "[$clampedLimit,null,[0,null,1]]"
-
-            val pinnedResult = runCatching {
-                parseChatSummaries(executeBatchRpc(RPC_LIST_CHATS, pinnedPayload), defaultPinned = true)
-            }.getOrDefault(emptyList())
-
-            val unpinnedResult = parseChatSummaries(
-                executeBatchRpc(RPC_LIST_CHATS, unpinnedPayload),
+            val payload = "[$clampedLimit,null,[null,null,1,null,null,null,null,null,null,1]]"
+            val parsed = parseChatSummaries(
+                executeBatchRpc(RPC_LIST_CHATS, payload),
                 defaultPinned = false
             )
 
             val merged = LinkedHashMap<String, RemoteChatSummary>()
-            for (chat in pinnedResult) {
-                merged[chat.cid] = chat.copy(isPinned = true)
-            }
-            for (chat in unpinnedResult) {
+            for (chat in parsed) {
                 if (!merged.containsKey(chat.cid)) {
                     merged[chat.cid] = chat
                 }
@@ -692,6 +683,40 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 compareByDescending<RemoteChatSummary> { it.isPinned }
                     .thenByDescending { it.updatedAtMs }
             )
+        }
+    }
+
+    suspend fun clearChatUnreadDot(cid: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payloadJson = json.encodeToString(
+                buildJsonArray {
+                    add(JsonNull)
+                    add(buildJsonArray { add(buildJsonArray { add(JsonPrimitive("unread_metadata")) }) })
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(cid))
+                            add(JsonNull)
+                            add(JsonNull)
+                            add(JsonNull)
+                            add(JsonNull)
+                            add(JsonNull)
+                            add(
+                                buildJsonArray {
+                                    add(
+                                        buildJsonArray {
+                                            add(JsonPrimitive(cid))
+                                            add(JsonPrimitive(""))
+                                        }
+                                    )
+                                    add(JsonPrimitive(0))
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+            executeBatchRpc(RPC_CLEAR_UNREAD, payloadJson)
+            Unit
         }
     }
 
@@ -731,7 +756,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                             id = "${rid ?: "${cid}_$index"}_user",
                             isUser = true,
                             text = userPrompt,
-                            timestamp = baseTimestamp
+                            timestamp = baseTimestamp,
+                            turnRid = rid
                         )
                     )
                 }
@@ -752,7 +778,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                 timestamp = baseTimestamp + 1L,
                                 isStreaming = false,
                                 isError = false,
-                                rcid = parsed.rcid
+                                rcid = parsed.rcid,
+                                turnRid = rid,
+                                turnRcid = parsed.rcid
                             )
                         )
                     }
@@ -879,7 +907,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         isTemporaryChat: Boolean = false,
         featureMode: Int? = null,
         thinkingLevelOverride: Int? = null,
-        personalIntelligenceEnabled: Boolean? = null
+        personalIntelligenceEnabled: Boolean? = null,
+        branchParentContext: Triple<String, String, String>? = null,
+        branchTurnIndex: Int? = null,
+        branchAction: Int? = null
     ): Flow<StreamChunk> = flow {
         ensureSessionReady()
 
@@ -892,7 +923,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val activeAt = snlm0e
             ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
         val activeModel = model ?: _availableModels.value.firstOrNull() ?: DEFAULT_FALLBACK_MODELS.first()
-        val effectiveThinkingLevel = thinkingLevelOverride ?: activeModel.thinkingLevel
+        val effectiveThinkingLevel = if (isTaskMode) 1 else (thinkingLevelOverride ?: activeModel.thinkingLevel)
         val reqUuidUpper = UUID.randomUUID().toString().uppercase(Locale.US)
         val innerHexUuid = UUID.randomUUID().toString().replace("-", "").lowercase(Locale.US)
         val existingContextToken = cid?.let { contextTokens[it] }
@@ -910,7 +941,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             isTemporaryChat = effectiveTempChat,
             featureMode = featureMode,
             effectiveThinkingLevel = effectiveThinkingLevel,
-            personalIntelligenceEnabled = personalIntelligenceEnabled
+            personalIntelligenceEnabled = personalIntelligenceEnabled,
+            branchParentContext = branchParentContext,
+            branchTurnIndex = branchTurnIndex,
+            branchAction = branchAction
         )
 
         val fReq = json.encodeToString(
@@ -929,7 +963,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val modelHeader = buildModelExtHeader(
             model = activeModel,
             isTemporaryChat = effectiveTempChat,
-            effectiveThinkingLevel = effectiveThinkingLevel
+            effectiveThinkingLevel = effectiveThinkingLevel,
+            isTaskMode = isTaskMode
         )
         val request = Request.Builder()
             .url(url)
@@ -1188,21 +1223,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 return
             }
 
-            val effectiveHl = hl.ifBlank { "ru" }
-            val onboardingPayload = json.encodeToString(
-                buildJsonArray {
-                    add(JsonPrimitive(0))
-                    add(JsonPrimitive(effectiveHl))
-                    add(JsonPrimitive(thykhd))
-                    repeat(10) { add(JsonNull) }
-                    add(JsonPrimitive(12))
-                    add(JsonNull)
-                    add(JsonNull)
-                    add(JsonPrimitive(2))
-                }
-            )
-            executeBatchRpc(RPC_TASK_ONBOARDING, onboardingPayload)
-
             val writePrefPayload = json.encodeToString(
                 buildJsonArray {
                     add(
@@ -1220,6 +1240,21 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 }
             )
             executeBatchRpc(RPC_WRITE_PREFS, writePrefPayload)
+
+            val effectiveHl = hl.ifBlank { "ru" }
+            val onboardingPayload = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(0))
+                    add(JsonPrimitive(effectiveHl))
+                    add(JsonPrimitive(thykhd))
+                    repeat(10) { add(JsonNull) }
+                    add(JsonPrimitive(12))
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(JsonPrimitive(2))
+                }
+            )
+            executeBatchRpc(RPC_TASK_ONBOARDING, onboardingPayload)
             taskModeOnboarded = true
         }.onFailure { err ->
             NetworkDebugLog.log(
@@ -1386,11 +1421,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val title = entry.strAt(1)?.takeIf { it.isNotBlank() } ?: "Новый чат"
             val isPinned = entry.flagAt(2) ?: defaultPinned
             val updatedAtMs = entry.timestampMsAt(5) ?: System.currentTimeMillis()
+            val hasUnreadUpdate = entry.arrAt(6) != null
+            val isTaskMode = entry.flagAt(19) == true
             result.add(
                 RemoteChatSummary(
                     cid = cid,
                     title = title,
                     isPinned = isPinned,
+                    isTaskMode = isTaskMode,
+                    hasUnreadUpdate = hasUnreadUpdate,
                     updatedAtMs = updatedAtMs
                 )
             )
@@ -1411,9 +1450,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         isTemporaryChat: Boolean,
         featureMode: Int?,
         effectiveThinkingLevel: Int?,
-        personalIntelligenceEnabled: Boolean?
+        personalIntelligenceEnabled: Boolean?,
+        branchParentContext: Triple<String, String, String>? = null,
+        branchTurnIndex: Int? = null,
+        branchAction: Int? = null
     ): JsonArray {
-        val slots = MutableList<JsonElement>(81) { JsonNull }
+        val slots = Array<JsonElement>(99) { JsonNull }
+        val isTaskMode = featureMode == 40
+        val modelMode = model.modelNumber.takeIf { it > 0 } ?: 1
 
         val fileData: JsonElement = if (uploadedAttachments.isNotEmpty()) {
             buildJsonArray {
@@ -1464,8 +1508,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         slots[27] = JsonPrimitive(1)
         slots[30] = buildJsonArray { add(JsonPrimitive(4)) }
         slots[41] = buildJsonArray { add(JsonPrimitive(1)) }
-        slots[45] = if (isTemporaryChat) JsonPrimitive(1) else JsonNull
-        slots[49] = if (featureMode != null) JsonPrimitive(featureMode) else JsonNull
+        slots[45] = if (isTaskMode) JsonNull else if (isTemporaryChat) JsonPrimitive(1) else JsonNull
+        slots[49] = if (isTaskMode) JsonPrimitive(40) else if (featureMode != null) JsonPrimitive(featureMode) else JsonNull
         slots[53] = JsonPrimitive(0)
         slots[54] = JsonNull
         slots[55] = JsonNull
@@ -1476,11 +1520,41 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         } else {
             JsonNull
         }
-        slots[68] = if (isTemporaryChat) JsonPrimitive(2) else JsonPrimitive(1)
-        slots[79] = JsonPrimitive(model.modelNumber)
-        slots[80] = effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
+        slots[68] = if (isTemporaryChat && !isTaskMode) JsonPrimitive(2) else JsonPrimitive(1)
+        slots[79] = JsonPrimitive(modelMode)
+        slots[80] = if (isTaskMode) {
+            JsonPrimitive(1)
+        } else {
+            effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
+        }
+        if (isTaskMode) {
+            slots[83] = JsonPrimitive(1)
+        }
 
-        return JsonArray(slots)
+        if (branchAction != null && branchParentContext != null) {
+            slots[2] = buildJsonArray {
+                add(JsonPrimitive(branchParentContext.first))
+                add(JsonPrimitive(branchParentContext.second))
+                add(JsonPrimitive(branchParentContext.third))
+                repeat(6) { add(JsonNull) }
+                add(JsonPrimitive(""))
+            }
+            slots[17] = buildJsonArray {
+                add(buildJsonArray { add(JsonPrimitive(branchTurnIndex ?: 0)) })
+            }
+            slots[71] = JsonNull
+            slots[72] = JsonPrimitive(branchAction)
+            if (branchAction == 5) {
+                slots[32] = JsonPrimitive(1)
+                slots[63] = buildJsonArray {
+                    add(JsonPrimitive(1001))
+                    add(JsonNull)
+                    add(JsonPrimitive(0))
+                }
+            }
+        }
+
+        return JsonArray(slots.toList())
     }
 
     private fun buildBaseExtHeader(): String {
@@ -1515,8 +1589,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private fun buildModelExtHeader(
         model: DiscoveredModel,
         isTemporaryChat: Boolean,
-        effectiveThinkingLevel: Int?
+        effectiveThinkingLevel: Int?,
+        isTaskMode: Boolean = false
     ): String {
+        val modelMode = model.modelNumber.takeIf { it > 0 } ?: 1
         return json.encodeToString(
             buildJsonArray {
                 add(JsonPrimitive(1))
@@ -1526,7 +1602,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(if (model.hash.isNotBlank()) JsonPrimitive(model.hash) else JsonNull)
                 add(JsonNull)
                 add(JsonNull)
-                add(JsonPrimitive(if (isTemporaryChat) 1 else 0))
+                add(JsonPrimitive(if (isTaskMode) 0 else if (isTemporaryChat) 1 else 0))
                 add(buildJsonArray {
                     add(JsonPrimitive(4))
                     add(JsonPrimitive(5))
@@ -1538,8 +1614,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 add(JsonPrimitive(model.tierCode))
                 add(JsonNull)
                 add(JsonNull)
-                add(JsonPrimitive(model.modelNumber))
-                add(effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull)
+                add(JsonPrimitive(if (isTaskMode) modelMode else model.modelNumber))
+                add(if (isTaskMode) JsonPrimitive(1) else (effectiveThinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull))
                 add(JsonPrimitive(clientUuid))
             }
         )
@@ -1664,6 +1740,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_TASK_ONBOARDING = "UVb0T"
         private const val RPC_WRITE_PREFS = "L5adhe"
         private const val RPC_STOP_GENERATION = "NkpXw"
+        private const val RPC_CLEAR_UNREAD = "MUAZcd"
 
         private const val MIN_VALID_USAGE_EPOCH_SEC = 1_700_000_000L
         private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L
