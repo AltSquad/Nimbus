@@ -2,13 +2,13 @@ package app.altsquad.gemini.assistant
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
-import app.altsquad.gemini.MainActivity
 
 object AssistantConstants {
     const val EXTRA_START_ASSISTANT = "app.altsquad.gemini.START_ASSISTANT"
@@ -27,20 +27,26 @@ class GeminiVoiceInteractionSessionService : VoiceInteractionSessionService() {
 }
 
 class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(context) {
+
+    override fun onHandleScreenshot(screenshot: Bitmap?) {
+        super.onHandleScreenshot(screenshot)
+        if (screenshot != null) {
+            AssistantOverlayHolder.pendingScreenshot = screenshot
+        }
+    }
+
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            action = Intent.ACTION_ASSIST
+        val overlayIntent = Intent(context, AssistantOverlayActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(AssistantConstants.EXTRA_START_ASSISTANT, true)
+                Intent.FLAG_ACTIVITY_NO_ANIMATION
         }
         runCatching {
-            startAssistantActivity(launchIntent)
+            startAssistantActivity(overlayIntent)
         }.onFailure {
             runCatching {
-                context.startActivity(launchIntent)
+                context.startActivity(overlayIntent)
             }
         }
         hide()

@@ -40,6 +40,15 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".assistant.AssistantOverlayActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Nimbus.Overlay"
+            android:windowSoftInputMode="adjustResize" />
+
         <activity-alias
             android:name=".QuoteProcessTextAlias"
             android:exported="true"

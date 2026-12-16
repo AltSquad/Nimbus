@@ -175,7 +175,10 @@ class MainActivity : ComponentActivity() {
                                     onAttachCodeSnippet = viewModel::addCodeSnippetAttachment,
                                     onRefreshNotebooks = viewModel::refreshNotebooks,
                                     onCreateNotebook = viewModel::createNotebook,
-                                    onRefreshLibrary = { viewModel.refreshLibrary(silent = false) }
+                                    onRefreshLibrary = { viewModel.refreshLibrary(silent = false) },
+                                    onAttachDriveFile = viewModel::attachGoogleDriveFile,
+                                    onWebViewLibraryCaptured = viewModel::onWebViewLibraryCaptured,
+                                    onTogglePersonalIntelligence = viewModel::setPersonalIntelligenceEnabled
                                 )
                             }
 

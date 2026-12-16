@@ -174,6 +174,8 @@ import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.ui.components.CanvasPreviewCard
 import app.altsquad.gemini.ui.components.CanvasViewerSheet
 import app.altsquad.gemini.ui.components.GeminiComposer
+import app.altsquad.gemini.ui.components.GoogleDrivePickerDialog
+import app.altsquad.gemini.ui.components.LibraryWebViewExtractor
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.Hero3DBadge
 import app.altsquad.gemini.ui.components.MarkdownRenderer
@@ -233,6 +235,7 @@ private fun thinkingLevelLabel(level: Int?): String = when (level) {
 private fun activeToolLabel(toolCode: Int?): String? = when (toolCode) {
     14 -> "Изображения"
     11 -> "Видео"
+    21 -> "Музыка"
     2 -> "Canvas"
     1 -> "Deep Research"
     24 -> "Обучение"
@@ -285,7 +288,10 @@ fun ChatScreen(
     onAttachCodeSnippet: (String, String) -> Unit = { _, _ -> },
     onRefreshNotebooks: () -> Unit = {},
     onCreateNotebook: (String) -> Unit = {},
-    onRefreshLibrary: () -> Unit = {}
+    onRefreshLibrary: () -> Unit = {},
+    onAttachDriveFile: (String, String, String) -> Unit = { _, _, _ -> },
+    onWebViewLibraryCaptured: (String, String?) -> Unit = { _, _ -> },
+    onTogglePersonalIntelligence: (Boolean) -> Unit = {}
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -308,6 +314,7 @@ fun ChatScreen(
     var showLibrarySheet by remember { mutableStateOf(false) }
     var showVideosSheet by remember { mutableStateOf(false) }
     var showAttachCodeDialog by remember { mutableStateOf(false) }
+    var showDrivePickerDialog by remember { mutableStateOf(false) }
     var activeBrowserUrl by remember { mutableStateOf<String?>(null) }
     var contextMenuSession by remember { mutableStateOf<ChatSession?>(null) }
     var chatPendingRename by remember { mutableStateOf<ChatSession?>(null) }
@@ -583,6 +590,21 @@ fun ChatScreen(
         TaskBrowserDialog(
             initialUrl = activeBrowserUrl!!,
             onDismiss = { activeBrowserUrl = null }
+        )
+    }
+
+    LibraryWebViewExtractor(
+        enabled = uiState.isLibraryWebViewSyncNeeded && !uiState.isGuestMode,
+        onLibraryCaptured = onWebViewLibraryCaptured
+    )
+
+    if (showDrivePickerDialog) {
+        GoogleDrivePickerDialog(
+            onDismiss = { showDrivePickerDialog = false },
+            onAttachDriveFile = onAttachDriveFile,
+            onOpenLocalFilesFallback = {
+                runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
+            }
         )
     }
 
@@ -919,19 +941,10 @@ fun ChatScreen(
                             filePickerLauncher.launch(arrayOf("*/*"))
                         },
                         onPickDrive = {
-                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                type = "*/*"
-                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                                putExtra(
-                                    DocumentsContract.EXTRA_INITIAL_URI,
-                                    Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D0%3Bdoc%3Droot")
-                                )
-                            }
-                            runCatching {
-                                drivePickerLauncher.launch(intent)
-                            }.onFailure {
+                            if (uiState.isGuestMode) {
                                 runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
+                            } else {
+                                showDrivePickerDialog = true
                             }
                         },
                         onTakePhoto = {
@@ -940,6 +953,16 @@ fun ChatScreen(
                         onAttachCode = {
                             showAttachCodeDialog = true
                         },
+                        onOpenNotebooks = {
+                            showNotebooksModal = true
+                            onRefreshNotebooks()
+                        },
+                        onOpenMaps = {
+                            val prefix = if (inputText.isBlank()) "Найди на Google Картах: " else "$inputText (Google Карты) "
+                            inputText = prefix
+                        },
+                        personalIntelligenceEnabled = uiState.settings.personalIntelligenceEnabled,
+                        onTogglePersonalIntelligence = onTogglePersonalIntelligence,
                         hasProSubscription = uiState.hasProSubscription,
                         isTaskMode = uiState.isTaskMode,
                         onSetTaskMode = onSetTaskMode,
