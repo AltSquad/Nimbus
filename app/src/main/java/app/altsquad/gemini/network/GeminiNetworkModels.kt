@@ -1,0 +1,43 @@
+package app.altsquad.gemini.network
+
+import app.altsquad.gemini.data.GeneratedImage
+
+class GeminiAuthException(message: String) : Exception(message)
+
+class GeminiApiException(message: String, val code: Int? = null) : Exception(message)
+
+data class DiscoveredModel(
+    val id: String,
+    val hash: String,
+    val displayName: String,
+    val description: String,
+    val modelNumber: Int,
+    val tierCode: Int = 1,
+    val thinkingLevel: Int? = null
+)
+
+data class RemoteChatSummary(
+    val cid: String,
+    val title: String,
+    val isPinned: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+data class StreamChunk(
+    val text: String,
+    val thoughts: String? = null,
+    val cid: String? = null,
+    val rid: String? = null,
+    val rcid: String? = null,
+    val contextToken: String? = null,
+    val generatedImages: List<GeneratedImage> = emptyList(),
+    val isComplete: Boolean = false
+)
+
+internal data class ParsedCandidate(
+    val rcid: String?,
+    val text: String,
+    val thoughts: String?,
+    val generatedImages: List<GeneratedImage>,
+    val isComplete: Boolean
+)

@@ -1,0 +1,824 @@
+package app.altsquad.gemini.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.altsquad.gemini.data.AppSettings
+import app.altsquad.gemini.data.ChatAttachment
+import app.altsquad.gemini.data.ChatMessage
+import app.altsquad.gemini.data.ChatSession
+import app.altsquad.gemini.data.CookieVault
+import app.altsquad.gemini.data.LocalChatStore
+import app.altsquad.gemini.network.DiscoveredModel
+import app.altsquad.gemini.network.GeminiApiException
+import app.altsquad.gemini.network.GeminiAuthException
+import app.altsquad.gemini.network.GeminiWebClient
+import app.altsquad.gemini.network.RemoteChatSummary
+import app.altsquad.gemini.ui.theme.ThemeMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+enum class AppScreen {
+    AUTH,
+    CHAT,
+    SETTINGS,
+    DEBUG
+}
+
+data class GeminiUiState(
+    val screen: AppScreen = AppScreen.AUTH,
+    val isInitializing: Boolean = false,
+    val isSyncingChats: Boolean = false,
+    val isSessionReady: Boolean = false,
+    val accountEmail: String? = null,
+    val sessions: List<ChatSession> = emptyList(),
+    val activeSessionId: String? = null,
+    val availableModels: List<DiscoveredModel> = emptyList(),
+    val selectedModel: DiscoveredModel? = null,
+    val pendingAttachments: List<ChatAttachment> = emptyList(),
+    val isStreaming: Boolean = false,
+    val settings: AppSettings = AppSettings(),
+    val snackbarMessage: String? = null,
+    val canNavigateBackFromAuth: Boolean = false
+) {
+    val activeSession: ChatSession?
+        get() = sessions.firstOrNull { it.id == activeSessionId }
+}
+
+class GeminiViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val cookieVault = CookieVault(appContext)
+    private val localChatStore = LocalChatStore(appContext)
+    private val webClient = GeminiWebClient(cookieVault)
+
+    private val _uiState = MutableStateFlow(GeminiUiState())
+    val uiState: StateFlow<GeminiUiState> = _uiState.asStateFlow()
+
+    private var streamingJob: Job? = null
+    private var cookieRotationJob: Job? = null
+
+    init {
+        observeClientFlows()
+        bootstrapApp()
+    }
+
+    fun getCookieHeader(): String = cookieVault.getCookieHeader()
+
+    private fun observeClientFlows() {
+        viewModelScope.launch {
+            webClient.accountEmail.collect { email ->
+                _uiState.update { it.copy(accountEmail = email) }
+            }
+        }
+        viewModelScope.launch {
+            webClient.isSessionReady.collect { ready ->
+                _uiState.update { it.copy(isSessionReady = ready) }
+            }
+        }
+        viewModelScope.launch {
+            webClient.availableModels.collect { models ->
+                _uiState.update { state ->
+                    val preferredId = state.selectedModel?.id ?: state.settings.selectedModelId
+                    val resolved = models.firstOrNull { it.id == preferredId }
+                        ?: models.firstOrNull()
+                    state.copy(
+                        availableModels = models,
+                        selectedModel = resolved
+                    )
+                }
+            }
+        }
+    }
+
+    private fun bootstrapApp() {
+        viewModelScope.launch {
+            val loadedSettings = localChatStore.loadSettings()
+            val loadedSessions = localChatStore.loadSessions()
+                .sortedByDescending { it.updatedAt }
+
+            val hasSession = cookieVault.hasSession()
+            val initialSessionId = loadedSessions.firstOrNull()?.id
+
+            _uiState.update {
+                it.copy(
+                    settings = loadedSettings,
+                    sessions = loadedSessions,
+                    activeSessionId = initialSessionId,
+                    screen = if (hasSession) AppScreen.CHAT else AppScreen.AUTH,
+                    canNavigateBackFromAuth = false
+                )
+            }
+
+            if (hasSession) {
+                initializeRemoteSession()
+                startAutoCookieRotationIfNeeded()
+            }
+        }
+    }
+
+    private fun initializeRemoteSession() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isInitializing = true) }
+
+            val initResult = webClient.initSession()
+            if (initResult.isFailure) {
+                val err = initResult.exceptionOrNull()
+                val msg = when (err) {
+                    is GeminiAuthException -> "Сессия истекла. Войдите в аккаунт заново."
+                    else -> err?.message ?: "Не удалось инициализировать сессию Gemini."
+                }
+                _uiState.update {
+                    it.copy(
+                        isInitializing = false,
+                        snackbarMessage = msg
+                    )
+                }
+                return@launch
+            }
+
+            val modelsResult = webClient.discoverModels()
+            if (modelsResult.isSuccess) {
+                val discovered = modelsResult.getOrDefault(emptyList())
+                _uiState.update { state ->
+                    val resolved = discovered.firstOrNull { it.id == state.settings.selectedModelId }
+                        ?: discovered.firstOrNull()
+                    state.copy(
+                        availableModels = discovered,
+                        selectedModel = resolved
+                    )
+                }
+            }
+
+            syncChatsInternal()
+            _uiState.update { it.copy(isInitializing = false) }
+        }
+    }
+
+    private fun startAutoCookieRotationIfNeeded() {
+        cookieRotationJob?.cancel()
+        if (!_uiState.value.settings.autoRotateCookies || !cookieVault.hasSession()) return
+
+        cookieRotationJob = viewModelScope.launch {
+            while (isActive) {
+                delay(ROTATE_INTERVAL_MS)
+                if (_uiState.value.settings.autoRotateCookies && cookieVault.hasSession()) {
+                    webClient.rotateCookies(force = false)
+                }
+            }
+        }
+    }
+
+    fun onCookiesCaptured(cookies: Map<String, String>) {
+        if (!cookies.containsKey(CookieVault.PRIMARY_SESSION_COOKIE)) {
+            showSnackbar("Не найден основной cookie сессии (__Secure-1PSID).")
+            return
+        }
+        cookieVault.saveCookies(cookies)
+        webClient.resetSession()
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.CHAT,
+                canNavigateBackFromAuth = false,
+                snackbarMessage = "Вход выполнен, загружаем сессию..."
+            )
+        }
+        initializeRemoteSession()
+        startAutoCookieRotationIfNeeded()
+    }
+
+    fun importRawCookies(rawInput: String): String? {
+        val parsed = cookieVault.parseCookies(rawInput)
+        if (parsed.isEmpty()) {
+            return "Не удалось распознать куки. Проверьте формат ввода."
+        }
+        if (parsed[CookieVault.PRIMARY_SESSION_COOKIE].isNullOrBlank()) {
+            return "Отсутствует обязательный cookie __Secure-1PSID."
+        }
+        cookieVault.saveCookies(parsed)
+        webClient.resetSession()
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.CHAT,
+                canNavigateBackFromAuth = false,
+                snackbarMessage = "Импортировано кук: ${parsed.size}"
+            )
+        }
+        initializeRemoteSession()
+        startAutoCookieRotationIfNeeded()
+        return null
+    }
+
+    fun syncChats() {
+        viewModelScope.launch {
+            syncChatsInternal(showSuccessSnackbar = true)
+        }
+    }
+
+    private suspend fun syncChatsInternal(showSuccessSnackbar: Boolean = false) {
+        _uiState.update { it.copy(isSyncingChats = true) }
+        val result = webClient.listChats(limit = 25)
+        if (result.isSuccess) {
+            val remoteList = result.getOrDefault(emptyList())
+            mergeRemoteChats(remoteList)
+            if (showSuccessSnackbar) {
+                showSnackbar("Чаты синхронизированы")
+            }
+        } else {
+            val err = result.exceptionOrNull()
+            if (showSuccessSnackbar) {
+                showSnackbar(err?.message ?: "Не удалось обновить список чатов")
+            }
+        }
+        _uiState.update { it.copy(isSyncingChats = false) }
+    }
+
+    private suspend fun mergeRemoteChats(remoteChats: List<RemoteChatSummary>) {
+        val currentSessions = _uiState.value.sessions
+        val byCid = currentSessions.filter { !it.cid.isNullOrBlank() }.associateBy { it.cid!! }
+        val localOnly = currentSessions.filter { it.cid.isNullOrBlank() }
+
+        val mergedRemote = remoteChats.map { remote ->
+            val existing = byCid[remote.cid]
+            if (existing != null) {
+                existing.copy(
+                    title = remote.title.ifBlank { existing.title },
+                    isPinned = remote.isPinned,
+                    updatedAt = maxOf(existing.updatedAt, remote.updatedAtMs)
+                )
+            } else {
+                ChatSession(
+                    id = remote.cid,
+                    title = remote.title.ifBlank { "Чат Gemini" },
+                    cid = remote.cid,
+                    updatedAt = remote.updatedAtMs,
+                    messages = emptyList(),
+                    isPinned = remote.isPinned
+                )
+            }
+        }
+
+        val combined = (localOnly + mergedRemote)
+            .distinctBy { it.id }
+            .sortedWith(compareByDescending<ChatSession> { it.isPinned }.thenByDescending { it.updatedAt })
+
+        _uiState.update { state ->
+            val validActiveId = state.activeSessionId?.takeIf { id -> combined.any { it.id == id } }
+            state.copy(
+                sessions = combined,
+                activeSessionId = validActiveId
+            )
+        }
+        localChatStore.saveSessions(combined)
+    }
+
+    fun createNewChat() {
+        stopGeneration()
+        val existingEmpty = _uiState.value.sessions.firstOrNull {
+            it.cid == null && it.messages.isEmpty()
+        }
+        if (existingEmpty != null) {
+            _uiState.update {
+                it.copy(
+                    activeSessionId = existingEmpty.id,
+                    pendingAttachments = emptyList()
+                )
+            }
+            return
+        }
+
+        val newSession = ChatSession(
+            id = UUID.randomUUID().toString(),
+            title = "Новый чат",
+            updatedAt = System.currentTimeMillis()
+        )
+        val updated = listOf(newSession) + _uiState.value.sessions
+        _uiState.update {
+            it.copy(
+                sessions = updated,
+                activeSessionId = newSession.id,
+                pendingAttachments = emptyList()
+            )
+        }
+        viewModelScope.launch {
+            localChatStore.saveSessions(updated)
+        }
+    }
+
+    fun selectChat(sessionId: String) {
+        if (_uiState.value.activeSessionId == sessionId) return
+        stopGeneration()
+        _uiState.update {
+            it.copy(
+                activeSessionId = sessionId,
+                pendingAttachments = emptyList()
+            )
+        }
+
+        val target = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return
+        val remoteCid = target.cid
+        if (!remoteCid.isNullOrBlank() && target.messages.isEmpty()) {
+            viewModelScope.launch {
+                val loaded = webClient.loadChatMessages(cid = remoteCid, limit = 25)
+                if (loaded.isSuccess) {
+                    val messages = loaded.getOrDefault(emptyList())
+                    val lastRcid = messages.lastOrNull { !it.rcid.isNullOrBlank() }?.rcid
+                    updateSession(sessionId) { session ->
+                        session.copy(
+                            messages = messages,
+                            rcid = lastRcid ?: session.rcid
+                        )
+                    }
+                    persistSessions()
+                } else {
+                    showSnackbar(
+                        loaded.exceptionOrNull()?.message ?: "Не удалось загрузить историю чата"
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteChat(sessionId: String) {
+        val target = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return
+        if (_uiState.value.activeSessionId == sessionId) {
+            stopGeneration()
+        }
+
+        val remaining = _uiState.value.sessions.filterNot { it.id == sessionId }
+        val nextActiveId = if (_uiState.value.activeSessionId == sessionId) {
+            remaining.firstOrNull()?.id
+        } else {
+            _uiState.value.activeSessionId
+        }
+
+        _uiState.update {
+            it.copy(
+                sessions = remaining,
+                activeSessionId = nextActiveId
+            )
+        }
+
+        viewModelScope.launch {
+            localChatStore.saveSessions(remaining)
+            val remoteCid = target.cid
+            if (!remoteCid.isNullOrBlank()) {
+                val deleteResult = webClient.deleteChat(remoteCid)
+                if (deleteResult.isFailure) {
+                    showSnackbar("Чат удалён локально, но на сервере возникла ошибка")
+                }
+            }
+        }
+    }
+
+    fun selectModel(model: DiscoveredModel) {
+        val updatedSettings = _uiState.value.settings.copy(selectedModelId = model.id)
+        _uiState.update {
+            it.copy(
+                selectedModel = model,
+                settings = updatedSettings
+            )
+        }
+        viewModelScope.launch {
+            localChatStore.saveSettings(updatedSettings)
+        }
+    }
+
+    fun addAttachments(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val newItems = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    val resolver = appContext.contentResolver
+                    val mimeType = resolver.getType(uri) ?: "image/jpeg"
+                    val fileName = resolveFileName(uri) ?: "image_${System.currentTimeMillis()}.jpg"
+                    ChatAttachment(
+                        id = UUID.randomUUID().toString(),
+                        localUri = uri.toString(),
+                        fileName = fileName,
+                        mimeType = mimeType
+                    )
+                }
+            }
+            _uiState.update { state ->
+                state.copy(pendingAttachments = state.pendingAttachments + newItems)
+            }
+        }
+    }
+
+    fun removeAttachment(attachmentId: String) {
+        _uiState.update { state ->
+            state.copy(
+                pendingAttachments = state.pendingAttachments.filterNot { it.id == attachmentId }
+            )
+        }
+    }
+
+    fun sendMessage(rawPrompt: String) {
+        val prompt = rawPrompt.trim()
+        val attachmentsToSend = _uiState.value.pendingAttachments
+        if (prompt.isEmpty() && attachmentsToSend.isEmpty()) return
+        if (_uiState.value.isStreaming) return
+
+        val effectivePrompt = prompt.ifEmpty { "Опиши это изображение" }
+        val sessionId = ensureActiveSessionId()
+        _uiState.update { it.copy(pendingAttachments = emptyList()) }
+
+        launchGeneration(
+            sessionId = sessionId,
+            prompt = effectivePrompt,
+            attachments = attachmentsToSend,
+            appendUserMessage = true
+        )
+    }
+
+    fun regenerateLast() {
+        if (_uiState.value.isStreaming) return
+        val session = _uiState.value.activeSession ?: return
+        val lastUserIndex = session.messages.indexOfLast { it.isUser }
+        if (lastUserIndex == -1) return
+
+        val lastUserMessage = session.messages[lastUserIndex]
+        val trimmedMessages = session.messages.take(lastUserIndex + 1)
+
+        updateSession(session.id) { current ->
+            current.copy(messages = trimmedMessages)
+        }
+
+        launchGeneration(
+            sessionId = session.id,
+            prompt = lastUserMessage.text,
+            attachments = lastUserMessage.attachments,
+            appendUserMessage = false
+        )
+    }
+
+    private fun launchGeneration(
+        sessionId: String,
+        prompt: String,
+        attachments: List<ChatAttachment>,
+        appendUserMessage: Boolean
+    ) {
+        streamingJob?.cancel()
+
+        val userMessageId = UUID.randomUUID().toString()
+        val assistantMessageId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+
+        val userMessage = ChatMessage(
+            id = userMessageId,
+            isUser = true,
+            text = prompt,
+            attachments = attachments,
+            timestamp = now
+        )
+        val placeholderAssistant = ChatMessage(
+            id = assistantMessageId,
+            isUser = false,
+            text = "",
+            timestamp = now + 1,
+            isStreaming = true
+        )
+
+        updateSession(sessionId) { session ->
+            val updatedTitle = if (session.messages.isEmpty() && session.title == "Новый чат") {
+                prompt.replace('\n', ' ').take(48).trim().ifBlank { "Новый чат" }
+            } else {
+                session.title
+            }
+            val nextMessages = if (appendUserMessage) {
+                session.messages + userMessage + placeholderAssistant
+            } else {
+                session.messages + placeholderAssistant
+            }
+            session.copy(
+                title = updatedTitle,
+                messages = nextMessages,
+                updatedAt = now
+            )
+        }
+
+        _uiState.update { it.copy(isStreaming = true) }
+
+        streamingJob = viewModelScope.launch {
+            try {
+                if (!webClient.isSessionReady.value) {
+                    val initRes = webClient.initSession()
+                    if (initRes.isFailure) {
+                        throw initRes.exceptionOrNull()
+                            ?: GeminiAuthException("Не удалось восстановить сессию")
+                    }
+                }
+
+                val uploadedPairs = mutableListOf<Pair<String, String>>()
+                val updatedAttachments = mutableListOf<ChatAttachment>()
+
+                for (attachment in attachments) {
+                    if (!attachment.remotePath.isNullOrBlank()) {
+                        uploadedPairs.add(attachment.remotePath to attachment.fileName)
+                        updatedAttachments.add(attachment)
+                        continue
+                    }
+                    val bytes = readUriBytes(Uri.parse(attachment.localUri))
+                    if (bytes == null) {
+                        throw IllegalStateException("Не удалось прочитать файл ${attachment.fileName}")
+                    }
+                    val uploadResult = webClient.uploadFile(
+                        bytes = bytes,
+                        fileName = attachment.fileName,
+                        mimeType = attachment.mimeType
+                    )
+                    val remotePath = uploadResult.getOrThrow()
+                    uploadedPairs.add(remotePath to attachment.fileName)
+                    updatedAttachments.add(attachment.copy(remotePath = remotePath))
+                }
+
+                if (updatedAttachments.isNotEmpty() && appendUserMessage) {
+                    updateMessage(sessionId, userMessageId) { msg ->
+                        msg.copy(attachments = updatedAttachments)
+                    }
+                }
+
+                val currentSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                val selectedModel = _uiState.value.selectedModel
+
+                webClient.streamGenerate(
+                    prompt = prompt,
+                    cid = currentSession?.cid,
+                    rid = currentSession?.rid,
+                    rcid = currentSession?.rcid,
+                    model = selectedModel,
+                    uploadedAttachments = uploadedPairs
+                ).catch { throwable ->
+                    throw throwable
+                }.collect { chunk ->
+                    updateSession(sessionId) { session ->
+                        val nextMessages = session.messages.map { msg ->
+                            if (msg.id == assistantMessageId) {
+                                msg.copy(
+                                    text = if (chunk.text.isNotEmpty()) chunk.text else msg.text,
+                                    thoughts = chunk.thoughts ?: msg.thoughts,
+                                    generatedImages = if (chunk.generatedImages.isNotEmpty()) {
+                                        chunk.generatedImages
+                                    } else {
+                                        msg.generatedImages
+                                    },
+                                    rcid = chunk.rcid ?: msg.rcid,
+                                    isStreaming = !chunk.isComplete
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                        session.copy(
+                            cid = chunk.cid ?: session.cid,
+                            rid = chunk.rid ?: session.rid,
+                            rcid = chunk.rcid ?: session.rcid,
+                            updatedAt = System.currentTimeMillis(),
+                            messages = nextMessages
+                        )
+                    }
+                }
+
+                updateMessage(sessionId, assistantMessageId) { msg ->
+                    msg.copy(isStreaming = false)
+                }
+            } catch (_: CancellationException) {
+                updateMessage(sessionId, assistantMessageId) { msg ->
+                    msg.copy(isStreaming = false)
+                }
+            } catch (e: GeminiAuthException) {
+                markMessageError(
+                    sessionId = sessionId,
+                    messageId = assistantMessageId,
+                    errorText = "Сессия Google истекла. Обновите куки в настройках или войдите снова."
+                )
+            } catch (e: GeminiApiException) {
+                val codePart = e.code?.let { " (HTTP $it)" } ?: ""
+                markMessageError(
+                    sessionId = sessionId,
+                    messageId = assistantMessageId,
+                    errorText = (e.message ?: "Ошибка API Gemini") + codePart
+                )
+            } catch (e: Throwable) {
+                markMessageError(
+                    sessionId = sessionId,
+                    messageId = assistantMessageId,
+                    errorText = e.message ?: "Произошла ошибка при получении ответа."
+                )
+            } finally {
+                _uiState.update { it.copy(isStreaming = false) }
+                persistSessions()
+            }
+        }
+    }
+
+    fun stopGeneration() {
+        streamingJob?.cancel()
+        streamingJob = null
+        val activeId = _uiState.value.activeSessionId
+        if (activeId != null) {
+            updateSession(activeId) { session ->
+                session.copy(
+                    messages = session.messages.map { msg ->
+                        if (msg.isStreaming) msg.copy(isStreaming = false) else msg
+                    }
+                )
+            }
+            viewModelScope.launch { persistSessions() }
+        }
+        _uiState.update { it.copy(isStreaming = false) }
+    }
+
+    private fun markMessageError(sessionId: String, messageId: String, errorText: String) {
+        updateMessage(sessionId, messageId) { msg ->
+            msg.copy(
+                text = if (msg.text.isBlank()) errorText else "${msg.text}\n\n$errorText",
+                isStreaming = false,
+                isError = true
+            )
+        }
+    }
+
+    private fun ensureActiveSessionId(): String {
+        val existing = _uiState.value.activeSessionId
+        if (existing != null && _uiState.value.sessions.any { it.id == existing }) {
+            return existing
+        }
+        val newSession = ChatSession(
+            id = UUID.randomUUID().toString(),
+            title = "Новый чат",
+            updatedAt = System.currentTimeMillis()
+        )
+        _uiState.update { state ->
+            state.copy(
+                sessions = listOf(newSession) + state.sessions,
+                activeSessionId = newSession.id
+            )
+        }
+        return newSession.id
+    }
+
+    private fun updateSession(sessionId: String, transform: (ChatSession) -> ChatSession) {
+        _uiState.update { state ->
+            val updated = state.sessions.map { session ->
+                if (session.id == sessionId) transform(session) else session
+            }.sortedWith(compareByDescending<ChatSession> { it.isPinned }.thenByDescending { it.updatedAt })
+            state.copy(sessions = updated)
+        }
+    }
+
+    private fun updateMessage(
+        sessionId: String,
+        messageId: String,
+        transform: (ChatMessage) -> ChatMessage
+    ) {
+        updateSession(sessionId) { session ->
+            session.copy(
+                messages = session.messages.map { msg ->
+                    if (msg.id == messageId) transform(msg) else msg
+                }
+            )
+        }
+    }
+
+    private suspend fun persistSessions() {
+        localChatStore.saveSessions(_uiState.value.sessions)
+    }
+
+    private suspend fun readUriBytes(uri: Uri): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull()
+    }
+
+    private fun resolveFileName(uri: Uri): String? {
+        return runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) cursor.getString(idx) else null
+                    } else {
+                        null
+                    }
+                }
+        }.getOrNull()
+    }
+
+    // Navigation & Settings
+
+    fun navigateTo(screen: AppScreen) {
+        _uiState.update { it.copy(screen = screen) }
+    }
+
+    fun openAuthForAccountSwitch() {
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.AUTH,
+                canNavigateBackFromAuth = true
+            )
+        }
+    }
+
+    fun navigateBack() {
+        val current = _uiState.value.screen
+        when (current) {
+            AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
+            AppScreen.SETTINGS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.AUTH -> {
+                if (_uiState.value.canNavigateBackFromAuth && cookieVault.hasSession()) {
+                    _uiState.update {
+                        it.copy(
+                            screen = AppScreen.CHAT,
+                            canNavigateBackFromAuth = false
+                        )
+                    }
+                }
+            }
+            AppScreen.CHAT -> Unit
+        }
+    }
+
+    fun updateThemeMode(mode: ThemeMode) {
+        updateSettings { it.copy(themeMode = mode.name) }
+    }
+
+    fun updateDynamicColor(enabled: Boolean) {
+        updateSettings { it.copy(useDynamicColor = enabled) }
+    }
+
+    fun updateAmoledBlack(enabled: Boolean) {
+        updateSettings { it.copy(amoledBlack = enabled) }
+    }
+
+    fun updateShowThoughtsByDefault(enabled: Boolean) {
+        updateSettings { it.copy(showThoughtsByDefault = enabled) }
+    }
+
+    fun updateAutoRotateCookies(enabled: Boolean) {
+        updateSettings { it.copy(autoRotateCookies = enabled) }
+        startAutoCookieRotationIfNeeded()
+    }
+
+    private fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(_uiState.value.settings)
+        _uiState.update { it.copy(settings = updated) }
+        viewModelScope.launch {
+            localChatStore.saveSettings(updated)
+        }
+    }
+
+    fun rotateCookiesNow() {
+        viewModelScope.launch {
+            val result = webClient.rotateCookies(force = true)
+            if (result.isSuccess) {
+                showSnackbar("Куки успешно обновлены")
+            } else {
+                showSnackbar(result.exceptionOrNull()?.message ?: "Не удалось обновить куки")
+            }
+        }
+    }
+
+    fun signOut() {
+        stopGeneration()
+        cookieRotationJob?.cancel()
+        cookieVault.clear()
+        webClient.resetSession()
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.AUTH,
+                canNavigateBackFromAuth = false,
+                isSessionReady = false,
+                accountEmail = null,
+                pendingAttachments = emptyList(),
+                snackbarMessage = "Вы вышли из аккаунта"
+            )
+        }
+    }
+
+    fun showSnackbar(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
+    fun clearSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    companion object {
+        private const val ROTATE_INTERVAL_MS = 10L * 60L * 1000L
+    }
+}

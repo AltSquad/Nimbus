@@ -1,0 +1,1093 @@
+package app.altsquad.gemini.network
+
+import app.altsquad.gemini.data.ChatMessage
+import app.altsquad.gemini.data.CookieVault
+import app.altsquad.gemini.data.NetworkDebugLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
+
+class GeminiWebClient(private val cookieVault: CookieVault) {
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val json = GeminiFrameParser.json
+
+    private val _accountEmail = MutableStateFlow<String?>(null)
+    val accountEmail: StateFlow<String?> = _accountEmail.asStateFlow()
+
+    private val _isSessionReady = MutableStateFlow(false)
+    val isSessionReady: StateFlow<Boolean> = _isSessionReady.asStateFlow()
+
+    private val _availableModels = MutableStateFlow<List<DiscoveredModel>>(DEFAULT_MODELS)
+    val availableModels: StateFlow<List<DiscoveredModel>> = _availableModels.asStateFlow()
+
+    @Volatile
+    private var snlm0e: String? = null
+
+    @Volatile
+    private var bl: String? = null
+
+    @Volatile
+    private var fSid: String? = null
+
+    @Volatile
+    private var hl: String = DEFAULT_HL
+
+    @Volatile
+    private var pushId: String = DEFAULT_PUSH_ID
+
+    @Volatile
+    private var clientUuid: String = generateClientUuid()
+
+    private val reqIdCounter = AtomicInteger(Random.nextInt(1000, 9999))
+    private val lastCookieRotationMs = AtomicLong(0L)
+    private val contextTokens = ConcurrentHashMap<String, String>()
+
+    suspend fun initSession(): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cookieHeader = cookieVault.getCookieHeader()
+            if (cookieHeader.isBlank() || !cookieVault.hasSession()) {
+                _isSessionReady.value = false
+                throw GeminiAuthException("Куки сессии отсутствуют. Выполните вход в аккаунт Google.")
+            }
+
+            val request = Request.Builder()
+                .url(GEMINI_APP_URL)
+                .get()
+                .header("Origin", GEMINI_ORIGIN)
+                .header("Referer", GEMINI_REFERER)
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+                .header("Cookie", cookieHeader)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                absorbSetCookies(response)
+                val finalUrl = response.request.url.toString()
+                val body = response.body?.string().orEmpty()
+
+                if (response.request.url.host.contains("accounts.google.com", ignoreCase = true) ||
+                    response.code == 401 || response.code == 403
+                ) {
+                    _isSessionReady.value = false
+                    NetworkDebugLog.log(
+                        tag = "InitSession",
+                        method = "GET",
+                        url = finalUrl,
+                        statusCode = response.code,
+                        requestSummary = "Init session redirected to auth",
+                        responseSnippet = body.take(512),
+                        error = "Redirected to accounts.google.com or unauthorized"
+                    )
+                    throw GeminiAuthException("Сессия недействительна. Требуется повторный вход в Google.")
+                }
+
+                if (!response.isSuccessful) {
+                    _isSessionReady.value = false
+                    NetworkDebugLog.log(
+                        tag = "InitSession",
+                        method = "GET",
+                        url = finalUrl,
+                        statusCode = response.code,
+                        responseSnippet = body.take(512),
+                        error = "HTTP ${response.code}"
+                    )
+                    throw GeminiApiException("Ошибка загрузки Gemini (HTTP ${response.code})", response.code)
+                }
+
+                val extractedAt = extractRegexGroup(REGEX_SNLM0E, body)
+                if (extractedAt.isNullOrBlank()) {
+                    _isSessionReady.value = false
+                    NetworkDebugLog.log(
+                        tag = "InitSession",
+                        method = "GET",
+                        url = finalUrl,
+                        statusCode = response.code,
+                        responseSnippet = body.take(512),
+                        error = "SNlM0e token missing"
+                    )
+                    throw GeminiAuthException("Не удалось получить токен SNlM0e. Возможно, сессия устарела.")
+                }
+
+                val extractedBl = extractRegexGroup(REGEX_CFB2H, body)
+                val extractedFSid = extractRegexGroup(REGEX_FDRFJE, body)
+                    ?: extractRegexGroup(REGEX_FSID_FALLBACK, body)
+                val extractedHl = extractRegexGroup(REGEX_TUX5CC, body)?.takeIf { it.isNotBlank() }
+                    ?: DEFAULT_HL
+                val extractedPushId = extractRegexGroup(REGEX_QKIAYE, body)?.takeIf { it.isNotBlank() }
+                    ?: DEFAULT_PUSH_ID
+                val extractedEmail = extractRegexGroup(REGEX_OPEP7C, body)?.takeIf { it.isNotBlank() }
+
+                snlm0e = extractedAt
+                bl = extractedBl
+                fSid = extractedFSid
+                hl = extractedHl
+                pushId = extractedPushId
+                _accountEmail.value = extractedEmail
+                _isSessionReady.value = true
+
+                NetworkDebugLog.log(
+                    tag = "InitSession",
+                    method = "GET",
+                    url = finalUrl,
+                    statusCode = response.code,
+                    requestSummary = "hl=$extractedHl bl=${extractedBl.orEmpty().take(32)}",
+                    responseSnippet = "email=${extractedEmail ?: "unknown"}, f.sid=${extractedFSid != null}"
+                )
+
+                extractedEmail
+            }
+        }
+    }
+
+    suspend fun rotateCookies(force: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val now = System.currentTimeMillis()
+            val last = lastCookieRotationMs.get()
+            if (!force && last > 0L && (now - last) < COOKIE_ROTATION_MIN_INTERVAL_MS) {
+                return@runCatching
+            }
+
+            val cookieHeader = cookieVault.getCookieHeader()
+            if (cookieHeader.isBlank()) {
+                throw GeminiAuthException("Нет сохраненных куки для обновления.")
+            }
+
+            val requestBody = ROTATE_COOKIES_BODY.toRequestBody(MEDIA_TYPE_JSON)
+            val request = Request.Builder()
+                .url(ROTATE_COOKIES_URL)
+                .post(requestBody)
+                .header("Content-Type", "application/json")
+                .header("Origin", ACCOUNTS_ORIGIN)
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .header("Cookie", cookieHeader)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val absorbed = absorbSetCookies(response)
+                val body = response.body?.string().orEmpty()
+
+                if (response.code == 401) {
+                    _isSessionReady.value = false
+                    NetworkDebugLog.log(
+                        tag = "RotateCookies",
+                        method = "POST",
+                        url = ROTATE_COOKIES_URL,
+                        statusCode = response.code,
+                        responseSnippet = body.take(256),
+                        error = "HTTP 401 Unauthorized"
+                    )
+                    throw GeminiAuthException("Сессия истекла при обновлении куки (HTTP 401).")
+                }
+
+                if (!response.isSuccessful) {
+                    NetworkDebugLog.log(
+                        tag = "RotateCookies",
+                        method = "POST",
+                        url = ROTATE_COOKIES_URL,
+                        statusCode = response.code,
+                        responseSnippet = body.take(256),
+                        error = "HTTP ${response.code}"
+                    )
+                    throw GeminiApiException("Ошибка обновления куки (HTTP ${response.code})", response.code)
+                }
+
+                lastCookieRotationMs.set(System.currentTimeMillis())
+                NetworkDebugLog.log(
+                    tag = "RotateCookies",
+                    method = "POST",
+                    url = ROTATE_COOKIES_URL,
+                    statusCode = response.code,
+                    requestSummary = "force=$force",
+                    responseSnippet = "absorbed=$absorbed cookies"
+                )
+            }
+        }
+    }
+
+    suspend fun discoverModels(): Result<List<DiscoveredModel>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = executeBatchRpc(RPC_DISCOVER_MODELS, "[1]")
+            val root = payload as? JsonArray
+            val rows = root?.arrAt(15)
+
+            if (rows != null && rows.isNotEmpty()) {
+                val parsed = mutableListOf<DiscoveredModel>()
+                val seenHashes = linkedSetOf<String>()
+
+                for (rowEl in rows) {
+                    val row = rowEl as? JsonArray ?: continue
+                    val hash = row.strAt(0)?.takeIf { it.isNotBlank() } ?: continue
+                    if (!seenHashes.add(hash)) continue
+
+                    val displayName = row.strAt(11)?.takeIf { it.isNotBlank() } ?: continue
+                    val description = row.strAt(12).orEmpty()
+                    val modelNumber = row.intAt(17) ?: continue
+
+                    val known = DEFAULT_MODELS.firstOrNull { it.hash == hash }
+                    val id = known?.id ?: buildModelId(displayName, hash)
+                    val tierCode = known?.tierCode ?: 1
+                    val thinkingLevel = known?.thinkingLevel
+                        ?: if (modelNumber == 3 || displayName.contains("pro", ignoreCase = true) ||
+                            displayName.contains("think", ignoreCase = true)
+                        ) {
+                            1
+                        } else {
+                            null
+                        }
+
+                    parsed.add(
+                        DiscoveredModel(
+                            id = id,
+                            hash = hash,
+                            displayName = displayName,
+                            description = description,
+                            modelNumber = modelNumber,
+                            tierCode = tierCode,
+                            thinkingLevel = thinkingLevel
+                        )
+                    )
+                }
+
+                if (parsed.isNotEmpty()) {
+                    _availableModels.value = parsed
+                }
+            }
+
+            _availableModels.value
+        }
+    }
+
+    suspend fun listChats(limit: Int = 25): Result<List<RemoteChatSummary>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clampedLimit = limit.coerceIn(1, 100)
+            val pinnedPayload = "[$clampedLimit,null,[1,null,1]]"
+            val unpinnedPayload = "[$clampedLimit,null,[0,null,1]]"
+
+            val pinnedResult = runCatching {
+                parseChatSummaries(executeBatchRpc(RPC_LIST_CHATS, pinnedPayload), defaultPinned = true)
+            }.getOrDefault(emptyList())
+
+            val unpinnedResult = parseChatSummaries(
+                executeBatchRpc(RPC_LIST_CHATS, unpinnedPayload),
+                defaultPinned = false
+            )
+
+            val merged = LinkedHashMap<String, RemoteChatSummary>()
+            for (chat in pinnedResult) {
+                merged[chat.cid] = chat.copy(isPinned = true)
+            }
+            for (chat in unpinnedResult) {
+                if (!merged.containsKey(chat.cid)) {
+                    merged[chat.cid] = chat
+                }
+            }
+
+            merged.values.sortedWith(
+                compareByDescending<RemoteChatSummary> { it.isPinned }
+                    .thenByDescending { it.updatedAtMs }
+            )
+        }
+    }
+
+    suspend fun loadChatMessages(cid: String, limit: Int = 25): Result<List<ChatMessage>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clampedLimit = limit.coerceIn(1, 100)
+            val payloadJson = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(cid))
+                    add(JsonPrimitive(clampedLimit))
+                    add(JsonNull)
+                    add(JsonPrimitive(1))
+                    add(buildJsonArray { add(JsonPrimitive(1)) })
+                    add(buildJsonArray { add(JsonPrimitive(4)) })
+                    add(JsonNull)
+                    add(JsonPrimitive(1))
+                }
+            )
+
+            val responseElement = executeBatchRpc(RPC_LOAD_CHAT, payloadJson)
+            val root = responseElement as? JsonArray ?: return@runCatching emptyList()
+            val turns = root.arrAt(0) ?: return@runCatching emptyList()
+
+            val messages = mutableListOf<ChatMessage>()
+            val chronologicalTurns = turns.reversed()
+
+            for ((index, turnEl) in chronologicalTurns.withIndex()) {
+                val turn = turnEl as? JsonArray ?: continue
+                val rid = turn.arrAt(0)?.strAt(1)?.takeIf { it.isNotBlank() }
+                val baseTimestamp = turn.timestampMsAt(5)
+                    ?: (System.currentTimeMillis() - (chronologicalTurns.size - index) * 1000L)
+
+                val userPrompt = turn.arrAt(2)?.arrAt(0)?.strAt(0)
+                if (!userPrompt.isNullOrEmpty()) {
+                    messages.add(
+                        ChatMessage(
+                            id = "${rid ?: "${cid}_$index"}_user",
+                            isUser = true,
+                            text = userPrompt,
+                            timestamp = baseTimestamp
+                        )
+                    )
+                }
+
+                val candidates = turn.arrAt(3)?.arrAt(0)
+                val firstCandidate = candidates?.arrAt(0)
+                if (firstCandidate != null) {
+                    val parsed = GeminiFrameParser.parseCandidate(firstCandidate)
+                    if (parsed.text.isNotEmpty() || parsed.generatedImages.isNotEmpty() || !parsed.thoughts.isNullOrEmpty()) {
+                        messages.add(
+                            ChatMessage(
+                                id = parsed.rcid ?: "${rid ?: "${cid}_$index"}_model",
+                                isUser = false,
+                                text = parsed.text,
+                                thoughts = parsed.thoughts,
+                                generatedImages = parsed.generatedImages,
+                                timestamp = baseTimestamp + 1L,
+                                isStreaming = false,
+                                isError = false,
+                                rcid = parsed.rcid
+                            )
+                        )
+                    }
+                }
+            }
+
+            messages
+        }
+    }
+
+    suspend fun deleteChat(cid: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payloadJson = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(cid))
+                }
+            )
+            executeBatchRpc(RPC_DELETE_CHAT, payloadJson)
+            contextTokens.remove(cid)
+            Unit
+        }
+    }
+
+    suspend fun uploadFile(
+        bytes: ByteArray,
+        fileName: String,
+        mimeType: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureSessionReady()
+
+            val cookieHeader = cookieVault.getCookieHeader()
+            val mediaType = mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+            val multipartBody = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", fileName, bytes.toRequestBody(mediaType))
+                .build()
+
+            val request = Request.Builder()
+                .url(UPLOAD_URL)
+                .post(multipartBody)
+                .header("Origin", GEMINI_ORIGIN)
+                .header("Referer", GEMINI_REFERER)
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .header("X-Tenant-Id", UPLOAD_TENANT_ID)
+                .header("Push-ID", pushId)
+                .header("Cookie", cookieHeader)
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                absorbSetCookies(response)
+                val body = response.body?.string().orEmpty().trim()
+
+                if (response.code == 401 || response.code == 403) {
+                    NetworkDebugLog.log(
+                        tag = "UploadFile",
+                        method = "POST",
+                        url = UPLOAD_URL,
+                        statusCode = response.code,
+                        requestSummary = "file=$fileName (${bytes.size} bytes, $mimeType)",
+                        responseSnippet = body.take(256),
+                        error = "HTTP ${response.code}"
+                    )
+                    throw GeminiAuthException("Нет доступа для загрузки файла (HTTP ${response.code}).")
+                }
+
+                if (!response.isSuccessful || body.isBlank()) {
+                    NetworkDebugLog.log(
+                        tag = "UploadFile",
+                        method = "POST",
+                        url = UPLOAD_URL,
+                        statusCode = response.code,
+                        requestSummary = "file=$fileName (${bytes.size} bytes, $mimeType)",
+                        responseSnippet = body.take(256),
+                        error = "Upload failed: HTTP ${response.code}"
+                    )
+                    throw GeminiApiException("Ошибка загрузки файла (HTTP ${response.code})", response.code)
+                }
+
+                NetworkDebugLog.log(
+                    tag = "UploadFile",
+                    method = "POST",
+                    url = UPLOAD_URL,
+                    statusCode = response.code,
+                    requestSummary = "file=$fileName (${bytes.size} bytes, $mimeType)",
+                    responseSnippet = body.take(256)
+                )
+
+                body
+            }
+        }
+    }
+
+    fun streamGenerate(
+        prompt: String,
+        cid: String?,
+        rid: String?,
+        rcid: String?,
+        model: DiscoveredModel?,
+        uploadedAttachments: List<Pair<String, String>> = emptyList()
+    ): Flow<StreamChunk> = flow {
+        ensureSessionReady()
+
+        val activeAt = snlm0e
+            ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
+        val effectiveModel = model ?: _availableModels.value.firstOrNull() ?: DEFAULT_MODELS.first()
+        val reqUuidUpper = UUID.randomUUID().toString().uppercase(Locale.US)
+        val innerHexUuid = UUID.randomUUID().toString().replace("-", "").lowercase(Locale.US)
+        val existingContextToken = cid?.let { contextTokens[it] }
+
+        val inner81 = buildInner81Payload(
+            prompt = prompt,
+            cid = cid,
+            rid = rid,
+            rcid = rcid,
+            contextToken = existingContextToken,
+            innerHexUuid = innerHexUuid,
+            reqUuidUpper = reqUuidUpper,
+            model = effectiveModel,
+            uploadedAttachments = uploadedAttachments
+        )
+
+        val fReq = json.encodeToString(
+            buildJsonArray {
+                add(JsonNull)
+                add(JsonPrimitive(json.encodeToString(inner81)))
+            }
+        )
+
+        val url = buildStreamGenerateUrl()
+        val formBody = FormBody.Builder()
+            .add("at", activeAt)
+            .add("f.req", fReq)
+            .build()
+
+        val modelHeader = buildModelExtHeader(effectiveModel)
+        val request = Request.Builder()
+            .url(url)
+            .post(formBody)
+            .header("Content-Type", CONTENT_TYPE_FORM)
+            .header("Origin", GEMINI_ORIGIN)
+            .header("Referer", GEMINI_REFERER)
+            .header("User-Agent", CHROME_ANDROID_UA)
+            .header("X-Same-Domain", "1")
+            .header("x-goog-ext-525005358-jspb", "[\"$reqUuidUpper\",1]")
+            .header("x-goog-ext-73010989-jspb", "[0]")
+            .header("x-goog-ext-73010990-jspb", "[0,0,0]")
+            .header("x-goog-ext-525001261-jspb", modelHeader)
+            .header("Cookie", cookieVault.getCookieHeader())
+            .build()
+
+        val call = httpClient.newCall(request)
+        val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            call.cancel()
+        }
+
+        var lastEmittedChunk: StreamChunk? = null
+        var emittedComplete = false
+
+        try {
+            call.execute().use { response ->
+                absorbSetCookies(response)
+
+                if (response.code == 401 || response.code == 403) {
+                    _isSessionReady.value = false
+                    NetworkDebugLog.log(
+                        tag = "StreamGenerate",
+                        method = "POST",
+                        url = url,
+                        statusCode = response.code,
+                        requestSummary = "model=${effectiveModel.id}, cid=${cid ?: "new"}",
+                        error = "HTTP ${response.code}"
+                    )
+                    throw GeminiAuthException("Сессия истекла (HTTP ${response.code}). Выполните вход заново.")
+                }
+
+                if (!response.isSuccessful) {
+                    val errBody = response.body?.string().orEmpty()
+                    NetworkDebugLog.log(
+                        tag = "StreamGenerate",
+                        method = "POST",
+                        url = url,
+                        statusCode = response.code,
+                        requestSummary = "model=${effectiveModel.id}, cid=${cid ?: "new"}",
+                        responseSnippet = errBody.take(512),
+                        error = "HTTP ${response.code}"
+                    )
+                    throw GeminiApiException("Ошибка генерации ответа (HTTP ${response.code})", response.code)
+                }
+
+                val bodyStream = response.body?.byteStream()
+                    ?: throw GeminiApiException("Пустой поток ответа от сервера Gemini.")
+
+                NetworkDebugLog.log(
+                    tag = "StreamGenerate",
+                    method = "POST",
+                    url = url,
+                    statusCode = response.code,
+                    requestSummary = "model=${effectiveModel.id} (${effectiveModel.modelNumber}), cid=${cid ?: "new"}, files=${uploadedAttachments.size}",
+                    responseSnippet = "Streaming started"
+                )
+
+                BufferedReader(InputStreamReader(bodyStream, StandardCharsets.UTF_8)).use { br ->
+                    GeminiFrameParser.readFramesSuspending(br) { frameArray ->
+                        currentCoroutineContext().ensureActive()
+                        val envelopes = GeminiFrameParser.extractEnvelopes(frameArray)
+                        for (env in envelopes) {
+                            currentCoroutineContext().ensureActive()
+                            when (env) {
+                                is ParsedEnvelope.WrbFrame -> {
+                                    val chunk = GeminiFrameParser.parseStreamPayload(env.payloadJson)
+                                    if (chunk != null) {
+                                        val tokenCid = chunk.cid ?: cid
+                                        val tokenVal = chunk.contextToken
+                                        if (!tokenCid.isNullOrBlank() && !tokenVal.isNullOrBlank()) {
+                                            contextTokens[tokenCid] = tokenVal
+                                        }
+                                        lastEmittedChunk = chunk
+                                        if (chunk.isComplete) {
+                                            emittedComplete = true
+                                        }
+                                        emit(chunk)
+                                    }
+                                }
+                                is ParsedEnvelope.ErrorFrame -> {
+                                    NetworkDebugLog.log(
+                                        tag = "StreamGenerate",
+                                        method = "POST",
+                                        url = url,
+                                        statusCode = response.code,
+                                        requestSummary = "model=${effectiveModel.id}, cid=${cid ?: "new"}",
+                                        error = "${env.message} (code=${env.code})"
+                                    )
+                                    if (env.code == 401 || env.code == 403 || env.code == 16) {
+                                        _isSessionReady.value = false
+                                        throw GeminiAuthException(env.message)
+                                    }
+                                    throw GeminiApiException(env.message, env.code)
+                                }
+                                ParsedEnvelope.EndOfStream -> {
+                                    return@readFramesSuspending false
+                                }
+                            }
+                        }
+                        true
+                    }
+                }
+
+                val finalChunk = lastEmittedChunk
+                if (finalChunk != null && !emittedComplete) {
+                    emit(finalChunk.copy(isComplete = true))
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ioe: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw ioe
+        } finally {
+            completionHandle?.dispose()
+            call.cancel()
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun resetSession() {
+        snlm0e = null
+        bl = null
+        fSid = null
+        hl = DEFAULT_HL
+        pushId = DEFAULT_PUSH_ID
+        clientUuid = generateClientUuid()
+        lastCookieRotationMs.set(0L)
+        contextTokens.clear()
+        _accountEmail.value = null
+        _isSessionReady.value = false
+        _availableModels.value = DEFAULT_MODELS
+    }
+
+    private suspend fun ensureSessionReady() {
+        if (!_isSessionReady.value || snlm0e.isNullOrBlank()) {
+            initSession().getOrThrow()
+        }
+    }
+
+    private suspend fun executeBatchRpc(rpcId: String, payloadJson: String): JsonElement {
+        ensureSessionReady()
+        val activeAt = snlm0e
+            ?: throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
+
+        val url = buildBatchExecuteUrl(rpcId)
+        val fReq = json.encodeToString(
+            buildJsonArray {
+                add(
+                    buildJsonArray {
+                        add(
+                            buildJsonArray {
+                                add(JsonPrimitive(rpcId))
+                                add(JsonPrimitive(payloadJson))
+                                add(JsonNull)
+                                add(JsonPrimitive("generic"))
+                            }
+                        )
+                    }
+                )
+            }
+        )
+
+        val formBody = FormBody.Builder()
+            .add("at", activeAt)
+            .add("f.req", fReq)
+            .build()
+
+        val request = Request.Builder()
+            .url(url)
+            .post(formBody)
+            .header("Content-Type", CONTENT_TYPE_FORM)
+            .header("Origin", GEMINI_ORIGIN)
+            .header("Referer", GEMINI_REFERER)
+            .header("User-Agent", CHROME_ANDROID_UA)
+            .header("X-Same-Domain", "1")
+            .header("x-goog-ext-525001261-jspb", buildBaseExtHeader())
+            .header("x-goog-ext-73010989-jspb", "[0]")
+            .header("Cookie", cookieVault.getCookieHeader())
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            absorbSetCookies(response)
+            val body = response.body?.string().orEmpty()
+
+            if (response.code == 401 || response.code == 403) {
+                _isSessionReady.value = false
+                NetworkDebugLog.log(
+                    tag = "BatchExecute:$rpcId",
+                    method = "POST",
+                    url = url,
+                    statusCode = response.code,
+                    requestSummary = payloadJson.take(256),
+                    responseSnippet = body.take(512),
+                    error = "HTTP ${response.code}"
+                )
+                throw GeminiAuthException("Сессия истекла (HTTP ${response.code}). Выполните вход заново.")
+            }
+
+            if (!response.isSuccessful) {
+                NetworkDebugLog.log(
+                    tag = "BatchExecute:$rpcId",
+                    method = "POST",
+                    url = url,
+                    statusCode = response.code,
+                    requestSummary = payloadJson.take(256),
+                    responseSnippet = body.take(512),
+                    error = "HTTP ${response.code}"
+                )
+                throw GeminiApiException("Ошибка RPC $rpcId (HTTP ${response.code})", response.code)
+            }
+
+            val envelopes = GeminiFrameParser.parseAllEnvelopes(body)
+            val errorEnv = envelopes.filterIsInstance<ParsedEnvelope.ErrorFrame>().firstOrNull()
+            if (errorEnv != null) {
+                NetworkDebugLog.log(
+                    tag = "BatchExecute:$rpcId",
+                    method = "POST",
+                    url = url,
+                    statusCode = response.code,
+                    requestSummary = payloadJson.take(256),
+                    responseSnippet = body.take(512),
+                    error = "${errorEnv.message} (code=${errorEnv.code})"
+                )
+                if (errorEnv.code == 401 || errorEnv.code == 403 || errorEnv.code == 16) {
+                    _isSessionReady.value = false
+                    throw GeminiAuthException(errorEnv.message)
+                }
+                throw GeminiApiException(errorEnv.message, errorEnv.code)
+            }
+
+            val wrb = envelopes.filterIsInstance<ParsedEnvelope.WrbFrame>()
+                .firstOrNull { it.rpcId == rpcId }
+                ?: envelopes.filterIsInstance<ParsedEnvelope.WrbFrame>().firstOrNull()
+
+            NetworkDebugLog.log(
+                tag = "BatchExecute:$rpcId",
+                method = "POST",
+                url = url,
+                statusCode = response.code,
+                requestSummary = payloadJson.take(256),
+                responseSnippet = wrb?.payloadJson?.take(512) ?: body.take(512)
+            )
+
+            if (wrb == null) {
+                return JsonNull
+            }
+
+            return runCatching {
+                json.parseToJsonElement(wrb.payloadJson)
+            }.getOrDefault(JsonNull)
+        }
+    }
+
+    private fun parseChatSummaries(
+        element: JsonElement,
+        defaultPinned: Boolean
+    ): List<RemoteChatSummary> {
+        val root = element as? JsonArray ?: return emptyList()
+        val entries = root.arrAt(2) ?: return emptyList()
+        val result = mutableListOf<RemoteChatSummary>()
+
+        for (entryEl in entries) {
+            val entry = entryEl as? JsonArray ?: continue
+            val cid = entry.strAt(0)?.takeIf { it.isNotBlank() } ?: continue
+            val title = entry.strAt(1)?.takeIf { it.isNotBlank() } ?: "Новый чат"
+            val isPinned = entry.flagAt(2) ?: defaultPinned
+            val updatedAtMs = entry.timestampMsAt(5) ?: System.currentTimeMillis()
+            result.add(
+                RemoteChatSummary(
+                    cid = cid,
+                    title = title,
+                    isPinned = isPinned,
+                    updatedAtMs = updatedAtMs
+                )
+            )
+        }
+        return result
+    }
+
+    private fun buildInner81Payload(
+        prompt: String,
+        cid: String?,
+        rid: String?,
+        rcid: String?,
+        contextToken: String?,
+        innerHexUuid: String,
+        reqUuidUpper: String,
+        model: DiscoveredModel,
+        uploadedAttachments: List<Pair<String, String>>
+    ): JsonArray {
+        val slots = MutableList<JsonElement>(81) { JsonNull }
+
+        val fileData: JsonElement = if (uploadedAttachments.isNotEmpty()) {
+            buildJsonArray {
+                for ((path, fileName) in uploadedAttachments) {
+                    add(
+                        buildJsonArray {
+                            add(buildJsonArray { add(JsonPrimitive(path)) })
+                            add(JsonPrimitive(fileName))
+                        }
+                    )
+                }
+            }
+        } else {
+            JsonNull
+        }
+
+        slots[0] = buildJsonArray {
+            add(JsonPrimitive(prompt))
+            add(JsonPrimitive(0))
+            add(JsonNull)
+            add(fileData)
+            add(JsonNull)
+            add(JsonNull)
+            add(JsonPrimitive(0))
+        }
+        slots[1] = buildJsonArray { add(JsonPrimitive(hl)) }
+        slots[2] = buildJsonArray {
+            add(JsonPrimitive(cid ?: ""))
+            add(JsonPrimitive(rid ?: ""))
+            add(JsonPrimitive(rcid ?: ""))
+            add(JsonNull)
+            add(JsonNull)
+            add(JsonNull)
+            add(JsonNull)
+            add(JsonNull)
+            add(JsonNull)
+            add(JsonPrimitive(contextToken ?: ""))
+        }
+        slots[4] = JsonPrimitive(innerHexUuid)
+        slots[6] = buildJsonArray { add(JsonPrimitive(1)) }
+        slots[7] = JsonPrimitive(1)
+        slots[10] = JsonPrimitive(1)
+        slots[11] = JsonPrimitive(0)
+        slots[17] = buildJsonArray {
+            add(buildJsonArray { add(JsonPrimitive(0)) })
+        }
+        slots[18] = JsonPrimitive(0)
+        slots[27] = JsonPrimitive(1)
+        slots[30] = buildJsonArray { add(JsonPrimitive(4)) }
+        slots[41] = buildJsonArray { add(JsonPrimitive(1)) }
+        slots[53] = JsonPrimitive(0)
+        slots[59] = JsonPrimitive(reqUuidUpper)
+        slots[61] = buildJsonArray {}
+        slots[68] = JsonPrimitive(1)
+        slots[79] = JsonPrimitive(model.modelNumber)
+        slots[80] = model.thinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull
+
+        return JsonArray(slots)
+    }
+
+    private fun buildBaseExtHeader(): String {
+        return json.encodeToString(
+            buildJsonArray {
+                add(JsonPrimitive(1))
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(buildJsonArray {
+                    add(JsonPrimitive(4))
+                    add(JsonPrimitive(5))
+                    add(JsonPrimitive(6))
+                    add(JsonPrimitive(8))
+                })
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonPrimitive(clientUuid))
+            }
+        )
+    }
+
+    private fun buildModelExtHeader(model: DiscoveredModel): String {
+        return json.encodeToString(
+            buildJsonArray {
+                add(JsonPrimitive(1))
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonPrimitive(model.hash))
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonPrimitive(0))
+                add(buildJsonArray {
+                    add(JsonPrimitive(4))
+                    add(JsonPrimitive(5))
+                    add(JsonPrimitive(6))
+                    add(JsonPrimitive(8))
+                })
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonPrimitive(model.tierCode))
+                add(JsonNull)
+                add(JsonNull)
+                add(JsonPrimitive(model.modelNumber))
+                add(model.thinkingLevel?.let { JsonPrimitive(it) } ?: JsonNull)
+                add(JsonPrimitive(clientUuid))
+            }
+        )
+    }
+
+    private fun buildBatchExecuteUrl(rpcId: String): String {
+        val builder = BATCH_EXECUTE_URL.toHttpUrl().newBuilder()
+            .addQueryParameter("rpcids", rpcId)
+            .addQueryParameter("source-path", "/app")
+            .addQueryParameter("hl", hl)
+            .addQueryParameter("_reqid", nextReqId().toString())
+            .addQueryParameter("rt", "c")
+        bl?.takeIf { it.isNotBlank() }?.let { builder.addQueryParameter("bl", it) }
+        fSid?.takeIf { it.isNotBlank() }?.let { builder.addQueryParameter("f.sid", it) }
+        return builder.build().toString()
+    }
+
+    private fun buildStreamGenerateUrl(): String {
+        val builder = STREAM_GENERATE_URL.toHttpUrl().newBuilder()
+            .addQueryParameter("hl", hl)
+            .addQueryParameter("_reqid", nextReqId().toString())
+            .addQueryParameter("rt", "c")
+        bl?.takeIf { it.isNotBlank() }?.let { builder.addQueryParameter("bl", it) }
+        fSid?.takeIf { it.isNotBlank() }?.let { builder.addQueryParameter("f.sid", it) }
+        return builder.build().toString()
+    }
+
+    private fun nextReqId(): Int {
+        return reqIdCounter.addAndGet(100_000)
+    }
+
+    private fun absorbSetCookies(response: Response): Int {
+        var count = 0
+        var current: Response? = response
+        while (current != null) {
+            val headers = current.headers("Set-Cookie")
+            for (rawHeader in headers) {
+                if (parseAndStoreSetCookie(rawHeader)) {
+                    count++
+                }
+            }
+            current = current.priorResponse
+        }
+        return count
+    }
+
+    private fun parseAndStoreSetCookie(setCookieHeader: String): Boolean {
+        val firstSegment = setCookieHeader.substringBefore(';').trim()
+        val eqIndex = firstSegment.indexOf('=')
+        if (eqIndex <= 0) return false
+        val name = firstSegment.substring(0, eqIndex).trim()
+        val value = firstSegment.substring(eqIndex + 1).trim()
+        if (name.isEmpty()) return false
+
+        val lowerHeader = setCookieHeader.lowercase(Locale.US)
+        val isDeletion = value.isEmpty() ||
+            value.equals("deleted", ignoreCase = true) ||
+            lowerHeader.contains("max-age=0") ||
+            lowerHeader.contains("expires=thu, 01 jan 1970")
+
+        if (isDeletion) {
+            return false
+        }
+
+        cookieVault.updateCookie(name, value)
+        return true
+    }
+
+    private fun extractRegexGroup(regex: Regex, input: String): String? {
+        val match = regex.find(input) ?: return null
+        return match.groupValues.getOrNull(1)
+    }
+
+    private fun buildModelId(displayName: String, hash: String): String {
+        val slug = displayName.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+        return slug.ifEmpty { hash.take(8) }
+    }
+
+    private fun generateClientUuid(): String {
+        return UUID.randomUUID().toString().lowercase(Locale.US)
+    }
+
+    companion object {
+        private const val GEMINI_ORIGIN = "https://gemini.google.com"
+        private const val GEMINI_REFERER = "https://gemini.google.com/"
+        private const val ACCOUNTS_ORIGIN = "https://accounts.google.com"
+
+        private const val GEMINI_APP_URL = "https://gemini.google.com/app"
+        private const val ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
+        private const val BATCH_EXECUTE_URL = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
+        private const val STREAM_GENERATE_URL =
+            "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+        private const val UPLOAD_URL = "https://content-push.googleapis.com/upload"
+
+        private const val CHROME_ANDROID_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        private const val CONTENT_TYPE_FORM = "application/x-www-form-urlencoded;charset=utf-8"
+        private val MEDIA_TYPE_JSON = "application/json; charset=utf-8".toMediaType()
+        private const val ROTATE_COOKIES_BODY = "[000,\"-0000000000000000000\"]"
+        private const val UPLOAD_TENANT_ID = "bard-storage"
+
+        private const val DEFAULT_HL = "en"
+        private const val DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
+        private const val COOKIE_ROTATION_MIN_INTERVAL_MS = 60_000L
+
+        private const val RPC_DISCOVER_MODELS = "otAQ7b"
+        private const val RPC_LIST_CHATS = "MaZiqc"
+        private const val RPC_LOAD_CHAT = "hNvQHb"
+        private const val RPC_DELETE_CHAT = "GzXR5e"
+
+        private val REGEX_SNLM0E = Regex("\"SNlM0e\":\\s*\"(.*?)\"")
+        private val REGEX_CFB2H = Regex("\"cfb2h\":\\s*\"(.*?)\"")
+        private val REGEX_FDRFJE = Regex("\"FdrFJe\":\\s*\"(.*?)\"")
+        private val REGEX_FSID_FALLBACK = Regex("\"f\\.sid\":\\s*\"(.*?)\"")
+        private val REGEX_TUX5CC = Regex("\"TuX5cc\":\\s*\"(.*?)\"")
+        private val REGEX_QKIAYE = Regex("\"qKIAYe\":\\s*\"(.*?)\"")
+        private val REGEX_OPEP7C = Regex("\"oPEP7c\":\\s*\"(.*?)\"")
+
+        val DEFAULT_MODELS: List<DiscoveredModel> = listOf(
+            DiscoveredModel(
+                id = "flash-lite",
+                hash = "cf41b0e0dd7d53e5",
+                displayName = "Gemini Flash-Lite",
+                description = "Быстрый режим по умолчанию",
+                modelNumber = 6,
+                tierCode = 1,
+                thinkingLevel = null
+            ),
+            DiscoveredModel(
+                id = "flash",
+                hash = "fbb127bbb056c959",
+                displayName = "Gemini Flash",
+                description = "Сбалансированный быстрый ответ",
+                modelNumber = 1,
+                tierCode = 1,
+                thinkingLevel = null
+            ),
+            DiscoveredModel(
+                id = "pro",
+                hash = "9d8ca3786ebdfbea",
+                displayName = "Gemini Pro",
+                description = "Сложные задачи и код",
+                modelNumber = 3,
+                tierCode = 1,
+                thinkingLevel = 1
+            )
+        )
+    }
+}
