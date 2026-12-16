@@ -8,37 +8,44 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,8 +62,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -74,12 +87,24 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.sin
 
-private fun formatMillis(ms: Int): String {
+private fun formatMillisCompact(ms: Int): String {
     val totalSec = (ms / 1000).coerceAtLeast(0)
     val mins = totalSec / 60
     val secs = totalSec % 60
-    return "%02d:%02d".format(mins, secs)
+    return String.format(Locale.US, "%d:%02d", mins, secs)
+}
+
+private fun formatFileSizeCompact(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    return when {
+        bytes >= 1024L * 1024L -> String.format(Locale("ru"), "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale("ru"), "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
 }
 
 private fun sha1Short(input: String): String {
@@ -139,15 +164,16 @@ fun MusicMiniPlayerCard(
     val scope = rememberCoroutineScope()
 
     var localFile by remember(track.url) { mutableStateOf<File?>(null) }
+    var fileSizeBytes by remember(track.url) { mutableLongStateOf(0L) }
     var isLoadingAudio by remember(track.url) { mutableStateOf(false) }
     var loadError by remember(track.url) { mutableStateOf<String?>(null) }
     var isPlaying by remember(track.url) { mutableStateOf(false) }
-    var isMuted by remember(track.url) { mutableStateOf(false) }
     var durationMs by remember(track.url) { mutableIntStateOf((track.durationSeconds ?: 0) * 1000) }
     var positionMs by remember(track.url) { mutableIntStateOf(0) }
     var isUserSeeking by remember(track.url) { mutableStateOf(false) }
     var seekFraction by remember(track.url) { mutableFloatStateOf(0f) }
     var playerRef by remember(track.url) { mutableStateOf<MediaPlayer?>(null) }
+    var showOverflowMenu by remember(track.url) { mutableStateOf(false) }
 
     val displayTitle = remember(track.title, track.fileName) {
         track.title?.takeIf { it.isNotBlank() }
@@ -158,6 +184,23 @@ fun MusicMiniPlayerCard(
                 .trim()
                 .replaceFirstChar { it.uppercase() }
                 .ifBlank { "Сгенерированный трек" }
+    }
+
+    // Check if already cached to show file size immediately
+    LaunchedEffect(track.url) {
+        withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "music_cache")
+            val ext = when {
+                track.fileName.endsWith(".mp3", ignoreCase = true) || track.url.contains(".mp3", ignoreCase = true) -> ".mp3"
+                track.fileName.endsWith(".m4a", ignoreCase = true) -> ".m4a"
+                else -> ".mp4"
+            }
+            val existing = File(dir, "track_${sha1Short(track.url)}$ext")
+            if (existing.exists() && existing.length() > 4096L) {
+                localFile = existing
+                fileSizeBytes = existing.length()
+            }
+        }
     }
 
     DisposableEffect(track.url) {
@@ -185,7 +228,7 @@ fun MusicMiniPlayerCard(
                     }
                 }
             }
-            delay(200)
+            delay(80)
         }
     }
 
@@ -210,6 +253,7 @@ fun MusicMiniPlayerCard(
             try {
                 val cached = localFile ?: fetchAuthenticatedAudioToCache(httpClient, context.cacheDir, track).also {
                     localFile = it
+                    fileSizeBytes = it.length()
                 }
                 val mp = MediaPlayer().apply {
                     setAudioAttributes(
@@ -225,14 +269,13 @@ fun MusicMiniPlayerCard(
                         seekFraction = 0f
                     }
                     prepare()
-                    if (isMuted) setVolume(0f, 0f)
                     start()
                 }
                 playerRef = mp
                 durationMs = mp.duration.coerceAtLeast(durationMs)
                 isPlaying = true
             } catch (e: Exception) {
-                loadError = "Не удалось загрузить трек (${e.message ?: "ошибка"})"
+                loadError = "Ошибка загрузки (${e.message ?: "сеть"})"
             } finally {
                 isLoadingAudio = false
             }
@@ -244,13 +287,14 @@ fun MusicMiniPlayerCard(
             try {
                 val cached = localFile ?: fetchAuthenticatedAudioToCache(httpClient, context.cacheDir, track).also {
                     localFile = it
+                    fileSizeBytes = it.length()
                 }
                 val fileName = track.fileName.ifBlank { "nimbus_music.mp3" }
                 withContext(Dispatchers.IO) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         val values = ContentValues().apply {
                             put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                            put(MediaStore.Downloads.MIME_TYPE, if (fileName.endsWith(".mp3")) "audio/mpeg" else "audio/mp4")
+                            put(MediaStore.Downloads.MIME_TYPE, if (fileName.endsWith(".mp3", true)) "audio/mpeg" else "audio/mp4")
                             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Nimbus")
                         }
                         val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -274,242 +318,334 @@ fun MusicMiniPlayerCard(
         }
     }
 
-    val playCornerRadius by animateDpAsState(
-        targetValue = if (isPlaying) 20.dp else 32.dp,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
-        label = "play_morph"
-    )
+    val containerColor = MaterialTheme.colorScheme.primaryContainer
+    val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+    val activeTrackColor = MaterialTheme.colorScheme.onPrimaryContainer
+    val inactiveTrackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.68f)
 
-    val cardShape = RoundedCornerShape(28.dp)
     Surface(
-        shape = cardShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 4.dp,
-        modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(cardShape)
+        shape = RoundedCornerShape(24.dp),
+        color = containerColor,
+        contentColor = contentColor,
+        modifier = modifier.fillMaxWidth()
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            // Album cover art with rich Monet gradient fallback
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Circular album cover with overlaid Play/Pause control
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(
-                                MaterialTheme.colorScheme.primaryContainer,
-                                MaterialTheme.colorScheme.secondaryContainer,
-                                MaterialTheme.colorScheme.surfaceContainerHighest
-                            )
-                        )
-                    )
-            )
-
-            if (!track.coverUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = track.coverUrl,
-                    imageLoader = imageLoader,
-                    contentDescription = displayTitle,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Outlined.MusicNote,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.25f),
-                    modifier = Modifier
-                        .size(96.dp)
-                        .align(Alignment.Center)
-                )
-            }
-
-            // Soft bottom scrim for legible title & seek bar
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.22f),
-                            0.45f to Color.Transparent,
-                            0.72f to Color.Black.copy(alpha = 0.56f),
-                            1f to Color.Black.copy(alpha = 0.84f)
-                        )
-                    )
-            )
-
-            // Top-right circular download & share actions
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .size(54.dp)
+                    .clip(CircleShape)
+                    .background(contentColor.copy(alpha = 0.88f))
+                    .clickable { prepareAndPlay() },
+                contentAlignment = Alignment.Center
             ) {
-                Surface(
-                    onClick = { saveToDownloads() },
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.45f),
-                    contentColor = Color.White,
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Outlined.Download,
-                            contentDescription = "Скачать трек",
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
+                if (!track.coverUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = track.coverUrl,
+                        imageLoader = imageLoader,
+                        contentDescription = displayTitle,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.36f))
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.MusicNote,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.18f),
+                        modifier = Modifier.size(30.dp)
+                    )
                 }
-                Surface(
-                    onClick = {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, displayTitle)
-                            putExtra(Intent.EXTRA_TEXT, "$displayTitle\n${track.url}")
-                        }
-                        runCatching {
-                            context.startActivity(Intent.createChooser(shareIntent, "Поделиться треком"))
-                        }
-                    },
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.45f),
-                    contentColor = Color.White,
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Outlined.Share,
-                            contentDescription = "Поделиться треком",
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
+
+                if (isLoadingAudio) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.4.dp,
+                        color = Color.White
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "Пауза" else "Воспроизвести",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
                 }
             }
 
-            // Centered MD3 Expressive morphing Play/Pause button
-            Surface(
-                onClick = { prepareAndPlay() },
-                shape = RoundedCornerShape(playCornerRadius),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(64.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (isLoadingAudio) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(26.dp),
-                            strokeWidth = 2.6.dp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) "Пауза" else "Воспроизвести",
-                            modifier = Modifier.size(32.dp)
-                        )
-                    }
-                }
-            }
+            Spacer(modifier = Modifier.width(12.dp))
 
-            // Bottom track title, timestamp pill, mute button, and expressive seek bar
+            // Middle: Title, MD3 Expressive wavy seek bar, duration & file size
             Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = displayTitle,
                     style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.2.sp
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 16.sp
                     ),
-                    color = Color.White,
+                    color = contentColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                if (loadError != null) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = loadError.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                ExpressiveWavySeekBar(
+                    progress = seekFraction,
+                    isPlaying = isPlaying,
+                    activeColor = activeTrackColor,
+                    inactiveColor = inactiveTrackColor,
+                    onSeekStart = { frac ->
+                        isUserSeeking = true
+                        seekFraction = frac
+                        if (durationMs > 0) positionMs = (frac * durationMs).toInt()
+                    },
+                    onSeekChange = { frac ->
+                        seekFraction = frac
+                        if (durationMs > 0) positionMs = (frac * durationMs).toInt()
+                    },
+                    onSeekEnd = { frac ->
+                        isUserSeeking = false
+                        seekFraction = frac
+                        val mp = playerRef
+                        if (mp != null && durationMs > 0) {
+                            runCatching { mp.seekTo((frac * durationMs).toInt()) }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(20.dp)
+                )
+
+                val metaText = buildString {
+                    if (loadError != null) {
+                        append(loadError)
+                    } else {
+                        append(formatMillisCompact(positionMs))
+                        append(" / ")
+                        append(formatMillisCompact(durationMs))
+                        val sizeStr = formatFileSizeCompact(fileSizeBytes)
+                        if (sizeStr.isNotEmpty()) {
+                            append(" · ")
+                            append(sizeStr)
+                        }
+                    }
+                }
+                Text(
+                    text = metaText,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Normal
+                    ),
+                    color = if (loadError != null) MaterialTheme.colorScheme.error else contentColor.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            // Right: Overflow menu (Download / Share)
+            Box {
+                IconButton(
+                    onClick = { showOverflowMenu = true },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "Действия с треком",
+                        tint = contentColor,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false }
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = Color.Black.copy(alpha = 0.52f)
-                    ) {
-                        Text(
-                            text = "${formatMillis(positionMs)} / ${formatMillis(durationMs)}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-
-                    Surface(
-                        onClick = {
-                            isMuted = !isMuted
-                            val vol = if (isMuted) 0f else 1f
-                            runCatching { playerRef?.setVolume(vol, vol) }
-                        },
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.45f),
-                        contentColor = Color.White,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
+                    DropdownMenuItem(
+                        text = { Text("Скачать") },
+                        leadingIcon = {
                             Icon(
-                                imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                                contentDescription = if (isMuted) "Включить звук" else "Выключить звук",
+                                imageVector = Icons.Outlined.Download,
+                                contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            saveToDownloads()
                         }
-                    }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Поделиться") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, displayTitle)
+                                putExtra(Intent.EXTRA_TEXT, "$displayTitle\n${track.url}")
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "Поделиться треком"))
+                            }
+                        }
+                    )
                 }
+            }
+        }
+    }
+}
 
-                Slider(
-                    value = seekFraction,
-                    onValueChange = { frac ->
-                        isUserSeeking = true
-                        seekFraction = frac
-                        if (durationMs > 0) {
-                            positionMs = (frac * durationMs).toInt()
-                        }
+@Composable
+private fun ExpressiveWavySeekBar(
+    progress: Float,
+    isPlaying: Boolean,
+    activeColor: Color,
+    inactiveColor: Color,
+    onSeekStart: (Float) -> Unit,
+    onSeekChange: (Float) -> Unit,
+    onSeekEnd: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val waveAmplitudeFraction by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0f,
+        animationSpec = tween(durationMillis = 260),
+        label = "wave_amp"
+    )
+    val infiniteTransition = rememberInfiniteTransition(label = "wave_phase_transition")
+    val wavePhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wave_phase"
+    )
+
+    var latestProgress by remember { mutableFloatStateOf(progress) }
+    latestProgress = progress
+
+    Canvas(
+        modifier = modifier
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onSeekStart(frac)
+                    onSeekEnd(frac)
+                }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        onSeekStart(frac)
                     },
-                    onValueChangeFinished = {
-                        isUserSeeking = false
-                        val mp = playerRef
-                        if (mp != null && durationMs > 0) {
-                            runCatching { mp.seekTo((seekFraction * durationMs).toInt()) }
-                        }
+                    onDragEnd = {
+                        onSeekEnd(latestProgress)
                     },
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.primary,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.30f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(28.dp)
+                    onDragCancel = {
+                        onSeekEnd(latestProgress)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        latestProgress = frac
+                        onSeekChange(frac)
+                    }
                 )
             }
+    ) {
+        val w = size.width
+        val h = size.height
+        val cy = h / 2f
+        val strokePx = 3.2.dp.toPx()
+        val thumbHalfHeight = 6.5.dp.toPx()
+        val thumbGap = 6.dp.toPx()
+        val maxAmp = 3.2.dp.toPx() * waveAmplitudeFraction
+        val wavelengthPx = 18.dp.toPx()
+
+        val clampedProgress = progress.coerceIn(0f, 1f)
+        val thumbX = (w * clampedProgress).coerceIn(strokePx, w - strokePx)
+
+        // Active (played) segment on the left: animated sine wave when playing, straight line when paused
+        val activeEndX = (thumbX - thumbGap).coerceAtLeast(0f)
+        if (activeEndX > 2f) {
+            if (maxAmp > 0.25f) {
+                val path = Path()
+                val step = 2.5f
+                var x = 0f
+                var first = true
+                while (x <= activeEndX) {
+                    val envelope = if (x > activeEndX - 6f) {
+                        ((activeEndX - x) / 6f).coerceIn(0f, 1f)
+                    } else {
+                        1f
+                    }
+                    val y = cy + sin((x / wavelengthPx) * (2.0 * PI) - wavePhase).toFloat() * maxAmp * envelope
+                    if (first) {
+                        path.moveTo(x, y)
+                        first = false
+                    } else {
+                        path.lineTo(x, y)
+                    }
+                    x += step
+                }
+                drawPath(
+                    path = path,
+                    color = activeColor,
+                    style = Stroke(
+                        width = strokePx,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            } else {
+                drawLine(
+                    color = activeColor,
+                    start = Offset(0f, cy),
+                    end = Offset(activeEndX, cy),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+
+        // Vertical pill thumb (|)
+        drawLine(
+            color = activeColor,
+            start = Offset(thumbX, cy - thumbHalfHeight),
+            end = Offset(thumbX, cy + thumbHalfHeight),
+            strokeWidth = 3.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+
+        // Inactive (unplayed) straight segment on the right
+        val inactiveStartX = (thumbX + thumbGap).coerceAtMost(w)
+        if (w - inactiveStartX > 2f) {
+            drawLine(
+                color = inactiveColor,
+                start = Offset(inactiveStartX, cy),
+                end = Offset(w, cy),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
         }
     }
 }

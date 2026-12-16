@@ -135,7 +135,8 @@ data class ChatMessage(
     val taskStatus: String? = null,
     val taskSteps: List<TaskStep> = emptyList(),
     val browserUrl: String? = null,
-    val browserScreenshotUrl: String? = null
+    val browserScreenshotUrl: String? = null,
+    val approvalCommand: String? = null
 )
 
 @Serializable

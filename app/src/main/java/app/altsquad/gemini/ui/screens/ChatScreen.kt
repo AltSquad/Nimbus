@@ -31,6 +31,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -100,6 +101,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -178,6 +180,9 @@ import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.ui.components.CanvasPreviewCard
 import app.altsquad.gemini.ui.components.CanvasViewerSheet
 import app.altsquad.gemini.ui.components.GeminiComposer
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.text.font.FontFamily
+import app.altsquad.gemini.ui.components.MapPlacePickerDialog
 import app.altsquad.gemini.ui.components.MusicMiniPlayerCard
 import app.altsquad.gemini.ui.components.LibraryWebViewExtractor
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
@@ -316,6 +321,7 @@ fun ChatScreen(
     var showAccountSheet by remember { mutableStateOf(false) }
     var showNotebooksSheet by remember { mutableStateOf(false) }
     var showLibrarySheet by remember { mutableStateOf(false) }
+    var showMapPickerDialog by remember { mutableStateOf(false) }
     var showVideosSheet by remember { mutableStateOf(false) }
     var showAttachCodeDialog by remember { mutableStateOf(false) }
     var showDrivePickerDialog by remember { mutableStateOf(false) }
@@ -635,6 +641,22 @@ fun ChatScreen(
         )
     }
 
+    if (showMapPickerDialog) {
+        MapPlacePickerDialog(
+            onDismiss = { showMapPickerDialog = false },
+            onConfirmPlace = { place ->
+                showMapPickerDialog = false
+                val coords = String.format(java.util.Locale.US, "%.4f, %.4f", place.latitude, place.longitude)
+                val placeSnippet = "${place.label} ($coords)"
+                inputText = if (inputText.isBlank()) {
+                    "Расскажи об этой области: $placeSnippet"
+                } else {
+                    "$inputText — $placeSnippet"
+                }
+            }
+        )
+    }
+
     if (showLibrarySheet) {
         MediaLibrarySheet(
             sessions = uiState.sessions,
@@ -642,6 +664,7 @@ fun ChatScreen(
             serverMedia = uiState.libraryMedia,
             isLoading = uiState.isLoadingLibrary,
             imageLoader = authenticatedImageLoader,
+            httpClient = authenticatedImageClient,
             videosOnly = false,
             onDismiss = { showLibrarySheet = false },
             onRefresh = onRefreshLibrary,
@@ -675,6 +698,7 @@ fun ChatScreen(
             serverMedia = uiState.libraryMedia,
             isLoading = uiState.isLoadingLibrary,
             imageLoader = authenticatedImageLoader,
+            httpClient = authenticatedImageClient,
             videosOnly = true,
             onDismiss = { showVideosSheet = false },
             onRefresh = onRefreshLibrary,
@@ -960,8 +984,7 @@ fun ChatScreen(
                             onRefreshNotebooks()
                         },
                         onOpenMaps = {
-                            val prefix = if (inputText.isBlank()) "Найди на Google Картах: " else "$inputText (Google Карты) "
-                            inputText = prefix
+                            showMapPickerDialog = true
                         },
                         personalIntelligenceEnabled = uiState.settings.personalIntelligenceEnabled,
                         onTogglePersonalIntelligence = onTogglePersonalIntelligence,
@@ -1008,7 +1031,37 @@ fun ChatScreen(
                             modifier = Modifier.weight(1f)
                         )
                     } else {
+                        var visibleMessageCount by remember(uiState.activeSessionId, uiState.isTemporaryChat) {
+                            mutableIntStateOf(16)
+                        }
+                        val displayedMessages = remember(activeMessages, visibleMessageCount) {
+                            if (activeMessages.size <= visibleMessageCount) {
+                                activeMessages
+                            } else {
+                                activeMessages.takeLast(visibleMessageCount)
+                            }
+                        }
+                        val hasOlderMessages = activeMessages.size > displayedMessages.size
+                        LaunchedEffect(listState, activeMessages.size, visibleMessageCount) {
+                            snapshotFlow { listState.firstVisibleItemIndex }
+                                .collect { firstIdx ->
+                                    if (firstIdx <= 1 && visibleMessageCount < activeMessages.size) {
+                                        val prevCount = displayedMessages.size
+                                        val nextCount = (visibleMessageCount + 20).coerceAtMost(activeMessages.size)
+                                        val added = nextCount - prevCount
+                                        if (added > 0) {
+                                            val curOffset = listState.firstVisibleItemScrollOffset
+                                            visibleMessageCount = nextCount
+                                            runCatching {
+                                                listState.scrollToItem(firstIdx + added, curOffset)
+                                            }
+                                        }
+                                    }
+                                }
+                        }
+
                         val lastAssistantId = activeMessages.lastOrNull { !it.isUser }?.id
+                        val activeSessionCid = uiState.activeSession?.cid
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
@@ -1017,7 +1070,28 @@ fun ChatScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
-                            items(activeMessages, key = { it.id }) { message ->
+                            if (hasOlderMessages) {
+                                item(key = "load_older_messages_hint") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                visibleMessageCount = (visibleMessageCount + 20).coerceAtMost(activeMessages.size)
+                                            }
+                                        ) {
+                                            Text(
+                                                text = "Загрузить предыдущие сообщения (${activeMessages.size - displayedMessages.size})",
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            items(displayedMessages, key = { it.id }) { message ->
                                 Box(modifier = Modifier.animateItem()) {
                                     if (message.isUser) {
                                         UserMessageBubble(
@@ -1027,6 +1101,7 @@ fun ChatScreen(
                                     } else {
                                         AssistantMessageBlock(
                                             message = message,
+                                            sessionCid = activeSessionCid,
                                             isLastAssistant = message.id == lastAssistantId,
                                             showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
                                             imageLoader = authenticatedImageLoader,
@@ -1034,6 +1109,9 @@ fun ChatScreen(
                                             onImageClick = { previewImage = it },
                                             onOpenCanvas = { activeCanvasArtifact = it },
                                             onOpenBrowser = { url -> activeBrowserUrl = url },
+                                            onApprovalDecision = { allow ->
+                                                onSendMessage(if (allow) "Разрешить" else "Не разрешать")
+                                            },
                                             onQuoteText = onQuoteText,
                                             onRegenerate = onRegenerateLast,
                                             onReplyToMessage = onReplyToMessage,
@@ -1986,6 +2064,7 @@ private fun UserMessageBubble(
 @Composable
 private fun AssistantMessageBlock(
     message: ChatMessage,
+    sessionCid: String?,
     isLastAssistant: Boolean,
     showThoughtsByDefault: Boolean,
     imageLoader: ImageLoader,
@@ -1993,6 +2072,7 @@ private fun AssistantMessageBlock(
     onImageClick: (GeneratedImage) -> Unit,
     onOpenCanvas: (CanvasArtifact) -> Unit,
     onOpenBrowser: (String) -> Unit,
+    onApprovalDecision: (Boolean) -> Unit,
     onQuoteText: (String) -> Unit,
     onRegenerate: () -> Unit,
     onReplyToMessage: (ChatMessage) -> Unit,
@@ -2097,10 +2177,22 @@ private fun AssistantMessageBlock(
             )
         }
 
+        if (!message.approvalCommand.isNullOrBlank()) {
+            CommandApprovalCard(
+                command = message.approvalCommand,
+                enabled = !message.isStreaming,
+                onDeny = { onApprovalDecision(false) },
+                onAllow = { onApprovalDecision(true) }
+            )
+        }
+
         if (!message.browserScreenshotUrl.isNullOrBlank()) {
+            val liveSessionUrl = sessionCid?.takeIf { it.isNotBlank() }?.let {
+                "https://gemini.google.com/app/${it.removePrefix("c_")}"
+            } ?: message.browserUrl ?: "https://gemini.google.com/app"
             TaskBrowserViewportCard(
                 screenshotUrl = message.browserScreenshotUrl,
-                browserUrl = message.browserUrl ?: "https://gemini.google.com/app",
+                browserUrl = liveSessionUrl,
                 imageLoader = imageLoader,
                 onControlClick = { url -> onOpenBrowser(url) },
                 onPreviewScreenshot = { url ->
@@ -2188,6 +2280,96 @@ private fun AssistantMessageBlock(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommandApprovalCard(
+    command: String,
+    enabled: Boolean,
+    onDeny: () -> Unit,
+    onAllow: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Code,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Column {
+                    Text(
+                        text = "Выполнить команду",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Требуется ваше подтверждение для продолжения",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = command,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 18.sp
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)
+            ) {
+                OutlinedButton(
+                    onClick = onDeny,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Text("Не разрешать")
+                }
+                Button(
+                    onClick = onAllow,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Text("Разрешить")
                 }
             }
         }
@@ -3839,6 +4021,7 @@ private fun MediaLibrarySheet(
     serverMedia: List<LibraryMediaItem>,
     isLoading: Boolean,
     imageLoader: ImageLoader,
+    httpClient: OkHttpClient,
     videosOnly: Boolean,
     onDismiss: () -> Unit,
     onRefresh: () -> Unit,
@@ -3879,7 +4062,7 @@ private fun MediaLibrarySheet(
         }
     }
 
-    val mergedVideos = remember(sessions, serverMedia) {
+    val allMediaTracks = remember(sessions, serverMedia) {
         val result = mutableListOf<GeneratedVideo>()
         val seen = linkedSetOf<String>()
         for (item in serverMedia.filter { it.isVideo }) {
@@ -3901,6 +4084,12 @@ private fun MediaLibrarySheet(
             }
         }
         result
+    }
+    val mergedAudio = remember(allMediaTracks, videosOnly) {
+        if (videosOnly) emptyList() else allMediaTracks.filter { it.isAudio }
+    }
+    val mergedVideos = remember(allMediaTracks) {
+        allMediaTracks.filterNot { it.isAudio }
     }
 
     val mergedImages = remember(sessions, serverMedia, videosOnly) {
@@ -3979,7 +4168,7 @@ private fun MediaLibrarySheet(
                 }
             }
 
-            if (isLoading && mergedDocs.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
+            if (isLoading && mergedDocs.isEmpty() && mergedAudio.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3988,7 +4177,7 @@ private fun MediaLibrarySheet(
                 ) {
                     GeminiOfficialSparkle(size = 32.dp, isAnimating = true)
                 }
-            } else if (mergedDocs.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
+            } else if (mergedDocs.isEmpty() && mergedAudio.isEmpty() && mergedVideos.isEmpty() && mergedImages.isEmpty()) {
                 Text(
                     text = if (videosOnly) {
                         "Сгенерированных видео пока нет. Нажмите «Создать видео», чтобы запустить генератор Veo."
@@ -4057,6 +4246,24 @@ private fun MediaLibrarySheet(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    if (mergedAudio.isNotEmpty()) {
+                        item(key = "lib_audio_header") {
+                            Text(
+                                text = "Музыка",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                            )
+                        }
+                        items(mergedAudio, key = { "aud_${it.url}" }) { track ->
+                            MusicMiniPlayerCard(
+                                track = track,
+                                imageLoader = imageLoader,
+                                httpClient = httpClient
+                            )
                         }
                     }
 
