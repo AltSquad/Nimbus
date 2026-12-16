@@ -3,12 +3,38 @@ package app.altsquad.gemini.assistant
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
+import android.view.View
+import android.view.WindowManager
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import app.altsquad.gemini.data.AppSettings
+import app.altsquad.gemini.data.LocalChatStore
+import app.altsquad.gemini.ui.theme.GeminiTheme
+import app.altsquad.gemini.ui.theme.ThemeMode
+import kotlinx.coroutines.runBlocking
 
 object AssistantConstants {
     const val EXTRA_START_ASSISTANT = "app.altsquad.gemini.START_ASSISTANT"
@@ -26,7 +52,102 @@ class GeminiVoiceInteractionSessionService : VoiceInteractionSessionService() {
     }
 }
 
+private class SessionComposeOwner : LifecycleOwner, SavedStateRegistryOwner, ViewModelStoreOwner {
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val savedStateController = SavedStateRegistryController.create(this)
+    override val viewModelStore: ViewModelStore = ViewModelStore()
+
+    override val lifecycle: Lifecycle
+        get() = lifecycleRegistry
+
+    override val savedStateRegistry: SavedStateRegistry
+        get() = savedStateController.savedStateRegistry
+
+    fun onCreate() {
+        savedStateController.performAttach()
+        savedStateController.performRestore(null)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+    }
+
+    fun onResume() {
+        if (lifecycleRegistry.currentState < Lifecycle.State.STARTED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        }
+        if (lifecycleRegistry.currentState < Lifecycle.State.RESUMED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
+    }
+
+    fun onPause() {
+        if (lifecycleRegistry.currentState == Lifecycle.State.RESUMED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        }
+        if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        }
+    }
+
+    fun onDestroy() {
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        viewModelStore.clear()
+    }
+}
+
 class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(context) {
+
+    private val composeOwner = SessionComposeOwner()
+    private var showTrigger by mutableIntStateOf(0)
+    private var cachedSettings: AppSettings = AppSettings()
+
+    override fun onCreate() {
+        super.onCreate()
+        composeOwner.onCreate()
+        cachedSettings = runCatching {
+            runBlocking { LocalChatStore(context.applicationContext).loadSettings() }
+        }.getOrDefault(AppSettings())
+    }
+
+    override fun onPrepareShow(args: Bundle?, showFlags: Int) {
+        super.onPrepareShow(args, showFlags)
+        window?.window?.let { win ->
+            win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            win.setWindowAnimations(0)
+            win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            WindowCompat.setDecorFitsSystemWindows(win, false)
+            win.decorView.setViewTreeLifecycleOwner(composeOwner)
+            win.decorView.setViewTreeSavedStateRegistryOwner(composeOwner)
+            win.decorView.setViewTreeViewModelStoreOwner(composeOwner)
+        }
+    }
+
+    override fun onCreateContentView(): View {
+        return ComposeView(context).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            setViewTreeLifecycleOwner(composeOwner)
+            setViewTreeSavedStateRegistryOwner(composeOwner)
+            setViewTreeViewModelStoreOwner(composeOwner)
+            setContent {
+                val settings = cachedSettings
+                GeminiTheme(
+                    themeMode = ThemeMode.fromString(settings.themeMode),
+                    useDynamicColor = settings.useDynamicColor,
+                    amoledBlack = settings.amoledBlack
+                ) {
+                    AssistantOverlayContent(
+                        showTrigger = showTrigger,
+                        voiceLanguage = settings.voiceLanguage,
+                        initialPersonalAi = settings.personalIntelligenceEnabled,
+                        onDismiss = { hide() },
+                        onLaunchMain = { prompt, toolMode, action, attachScreenshot ->
+                            launchMainFromAssistant(context, prompt, toolMode, action, attachScreenshot)
+                            hide()
+                        }
+                    )
+                }
+            }
+        }
+    }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         super.onHandleScreenshot(screenshot)
@@ -37,19 +158,21 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        val overlayIntent = Intent(context, AssistantOverlayActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_NO_ANIMATION
-        }
-        runCatching {
-            startAssistantActivity(overlayIntent)
-        }.onFailure {
-            runCatching {
-                context.startActivity(overlayIntent)
-            }
-        }
-        hide()
+        cachedSettings = runCatching {
+            runBlocking { LocalChatStore(context.applicationContext).loadSettings() }
+        }.getOrDefault(cachedSettings)
+        composeOwner.onResume()
+        showTrigger += 1
+    }
+
+    override fun onHide() {
+        super.onHide()
+        composeOwner.onPause()
+    }
+
+    override fun onDestroy() {
+        composeOwner.onDestroy()
+        super.onDestroy()
     }
 }
 

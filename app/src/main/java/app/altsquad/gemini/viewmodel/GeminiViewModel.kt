@@ -549,21 +549,31 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     private fun syncWebViewCookiesFromVault() {
         runCatching {
             val cm = CookieManager.getInstance()
-            cm.removeAllCookies(null)
+            cm.setAcceptCookie(true)
             val cookies = cookieVault.getAllCookies()
             if (cookies.isNotEmpty()) {
-                val origins = listOf(
-                    "https://gemini.google.com",
+                val googleOrigins = listOf(
+                    "https://google.com",
                     "https://www.google.com",
-                    "https://lh3.googleusercontent.com",
+                    "https://accounts.google.com",
+                    "https://gemini.google.com",
                     "https://drive.google.com",
                     "https://docs.google.com",
                     "https://notebooklm.google.com"
                 )
-                for (origin in origins) {
+                for (origin in googleOrigins) {
                     for ((name, value) in cookies) {
-                        cm.setCookie(origin, "$name=$value; Path=/; Secure")
+                        val isHostOnly = name.startsWith("__Host-", ignoreCase = true)
+                        val attr = if (isHostOnly) {
+                            "$name=$value; Path=/; Secure"
+                        } else {
+                            "$name=$value; Domain=.google.com; Path=/; Secure"
+                        }
+                        cm.setCookie(origin, attr)
                     }
+                }
+                for ((name, value) in cookies) {
+                    cm.setCookie("https://lh3.googleusercontent.com", "$name=$value; Path=/; Secure")
                 }
             }
             cm.flush()

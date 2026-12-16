@@ -10,21 +10,36 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,25 +54,24 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Screenshot
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.ScreenShare
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,12 +80,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -79,10 +95,11 @@ import androidx.core.content.ContextCompat
 import app.altsquad.gemini.MainActivity
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.ui.components.NimbusAttachSheetContent
-import kotlinx.coroutines.runBlocking
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.voice.VoiceInputController
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 object AssistantOverlayHolder {
     @Volatile
@@ -104,6 +121,11 @@ object AssistantOverlayHolder {
     }
 }
 
+/**
+ * Fallback Activity when launched directly via shortcut/intent.
+ * When invoked by holding the power button (Digital Assistant), [GeminiVoiceInteractionSession]
+ * renders [AssistantOverlayContent] directly inside its own system window without an Activity transition.
+ */
 class AssistantOverlayActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,57 +134,127 @@ class AssistantOverlayActivity : ComponentActivity() {
         val settings = runBlocking { LocalChatStore(applicationContext).loadSettings() }
 
         setContent {
+            val context = LocalContext.current
+            var pendingMicStart by remember { mutableStateOf(false) }
+            val micLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                pendingMicStart = granted
+            }
+
             GeminiTheme(
                 themeMode = ThemeMode.fromString(settings.themeMode),
                 useDynamicColor = settings.useDynamicColor,
                 amoledBlack = settings.amoledBlack
             ) {
-                AssistantOverlayScreen(
+                AssistantOverlayContent(
+                    showTrigger = 1,
                     voiceLanguage = settings.voiceLanguage,
                     initialPersonalAi = settings.personalIntelligenceEnabled,
-                    onDismiss = { finishAndRemoveTaskCompat() },
+                    onRequestMicPermission = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    externalMicGrantPulse = pendingMicStart,
+                    onConsumeMicGrantPulse = { pendingMicStart = false },
+                    onDismiss = {
+                        finish()
+                        overridePendingTransition(0, 0)
+                    },
                     onLaunchMain = { prompt, toolMode, action, attachScreenshot ->
-                        if (!attachScreenshot) {
-                            AssistantOverlayHolder.pendingScreenshot = null
-                        }
-                        AssistantOverlayHolder.pendingPrompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
-                        AssistantOverlayHolder.pendingToolMode = toolMode
-                        AssistantOverlayHolder.pendingAction = action
-                        val mainIntent = Intent(this, MainActivity::class.java).apply {
-                            this.action = Intent.ACTION_ASSIST
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                Intent.FLAG_ACTIVITY_CLEAR_TOP
-                            putExtra(AssistantConstants.EXTRA_START_ASSISTANT, true)
-                        }
-                        startActivity(mainIntent)
-                        finishAndRemoveTaskCompat()
+                        launchMainFromAssistant(context, prompt, toolMode, action, attachScreenshot)
+                        finish()
+                        overridePendingTransition(0, 0)
                     }
                 )
             }
         }
     }
-
-    private fun finishAndRemoveTaskCompat() {
-        finish()
-        overridePendingTransition(0, 0)
-    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal fun launchMainFromAssistant(
+    context: android.content.Context,
+    prompt: String?,
+    toolMode: Int?,
+    action: String?,
+    attachScreenshot: Boolean
+) {
+    if (!attachScreenshot) {
+        AssistantOverlayHolder.pendingScreenshot = null
+    }
+    AssistantOverlayHolder.pendingPrompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
+    AssistantOverlayHolder.pendingToolMode = toolMode
+    AssistantOverlayHolder.pendingAction = action
+    val mainIntent = Intent(context, MainActivity::class.java).apply {
+        this.action = Intent.ACTION_ASSIST
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(AssistantConstants.EXTRA_START_ASSISTANT, true)
+    }
+    context.startActivity(mainIntent)
+}
+
 @Composable
-private fun AssistantOverlayScreen(
+fun AssistantOverlayContent(
+    showTrigger: Int,
     voiceLanguage: String,
     initialPersonalAi: Boolean,
+    onRequestMicPermission: (() -> Unit)? = null,
+    externalMicGrantPulse: Boolean = false,
+    onConsumeMicGrantPulse: () -> Unit = {},
     onDismiss: () -> Unit,
     onLaunchMain: (prompt: String?, toolMode: Int?, action: String?, attachScreenshot: Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    var inputText by remember { mutableStateOf("") }
-    var selectedToolMode by remember { mutableStateOf<Int?>(null) }
-    var personalAiEnabled by remember { mutableStateOf(initialPersonalAi) }
-    var showAttachSheet by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+
+    var inputText by remember(showTrigger) { mutableStateOf("") }
+    var selectedToolMode by remember(showTrigger) { mutableStateOf<Int?>(null) }
+    var personalAiEnabled by remember(showTrigger) { mutableStateOf(initialPersonalAi) }
+    var showAttachSheet by remember(showTrigger) { mutableStateOf(false) }
+    var dragOffsetPx by remember(showTrigger) { mutableFloatStateOf(0f) }
+
+    val enterProgress = remember { Animatable(0f) }
+    val chipProgress = remember { Animatable(0f) }
+    val glowAlpha = remember { Animatable(0f) }
+
+    LaunchedEffect(showTrigger) {
+        enterProgress.snapTo(0f)
+        chipProgress.snapTo(0f)
+        glowAlpha.snapTo(0f)
+        launch {
+            glowAlpha.animateTo(1f, tween(durationMillis = 360, easing = FastOutSlowInEasing))
+        }
+        launch {
+            enterProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = 420f
+                )
+            )
+        }
+        launch {
+            kotlinx.coroutines.delay(55)
+            chipProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = 380f
+                )
+            )
+        }
+    }
+
+    fun dismissSmoothly() {
+        scope.launch {
+            showAttachSheet = false
+            launch { chipProgress.animateTo(0f, tween(130, easing = FastOutLinearInEasing)) }
+            launch { glowAlpha.animateTo(0f, tween(170, easing = FastOutLinearInEasing)) }
+            enterProgress.animateTo(0f, tween(170, easing = FastOutLinearInEasing))
+            onDismiss()
+        }
+    }
 
     val voiceController = remember(context) { VoiceInputController(context) }
     val isListening by voiceController.isListening.collectAsState()
@@ -192,20 +284,19 @@ private fun AssistantOverlayScreen(
         )
     }
 
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
+    LaunchedEffect(externalMicGrantPulse) {
+        if (externalMicGrantPulse) {
+            onConsumeMicGrantPulse()
             startVoiceCapture()
         }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "assistant_monet_glow")
+    val infiniteTransition = rememberInfiniteTransition(label = "assistant_edge_glow")
     val glowPulse by infiniteTransition.animateFloat(
-        initialValue = 0.85f,
-        targetValue = 1.15f,
+        initialValue = 0.88f,
+        targetValue = 1.12f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "glow_pulse"
@@ -215,63 +306,9 @@ private fun AssistantOverlayScreen(
     val secondaryGlow = MaterialTheme.colorScheme.secondary
     val tertiaryGlow = MaterialTheme.colorScheme.tertiary
 
-    if (showAttachSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showAttachSheet = false },
-            sheetState = sheetState,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            dragHandle = {
-                Box(
-                    modifier = Modifier
-                        .padding(top = 12.dp, bottom = 6.dp)
-                        .width(36.dp)
-                        .height(4.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f))
-                )
-            }
-        ) {
-            NimbusAttachSheetContent(
-                selectedToolMode = selectedToolMode,
-                personalIntelligenceEnabled = personalAiEnabled,
-                onTogglePersonalIntelligence = { personalAiEnabled = it },
-                onPickPhotos = {
-                    showAttachSheet = false
-                    onLaunchMain(inputText, selectedToolMode, "pick_photos", false)
-                },
-                onTakePhoto = {
-                    showAttachSheet = false
-                    onLaunchMain(inputText, selectedToolMode, "take_photo", false)
-                },
-                onPickFiles = {
-                    showAttachSheet = false
-                    onLaunchMain(inputText, selectedToolMode, "pick_files", false)
-                },
-                onPickDrive = {
-                    showAttachSheet = false
-                    onLaunchMain(inputText, selectedToolMode, "pick_drive", false)
-                },
-                onOpenNotebooks = {
-                    showAttachSheet = false
-                    onLaunchMain(inputText, selectedToolMode, "open_notebooks", false)
-                },
-                onOpenMaps = {
-                    showAttachSheet = false
-                    onLaunchMain(inputText, selectedToolMode, "open_maps", false)
-                },
-                onAttachCode = {
-                    showAttachSheet = false
-                    onLaunchMain(inputText, selectedToolMode, "attach_code", false)
-                },
-                onSelectTool = { code ->
-                    selectedToolMode = if (selectedToolMode == code) null else code
-                    showAttachSheet = false
-                }
-            )
-        }
-    }
+    val slideOffsetPx = with(density) { 88.dp.toPx() }
+    val chipOffsetPx = with(density) { 36.dp.toPx() }
+    val dismissThresholdPx = with(density) { 72.dp.toPx() }
 
     Box(
         modifier = Modifier
@@ -279,27 +316,37 @@ private fun AssistantOverlayScreen(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onDismiss
+                onClick = {
+                    if (showAttachSheet) {
+                        showAttachSheet = false
+                    } else {
+                        dismissSmoothly()
+                    }
+                }
             )
     ) {
-        // Bottom Monet radial glow matching official Android Digital Assistant overlay
+        // Subtle dim scrim when + attach sheet is expanded
+        AnimatedVisibility(
+            visible = showAttachSheet,
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(160))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f))
+            )
+        }
+
+        // Smooth Monet ambient edge glow (bottom bezel + subtle upper-left edge like 8482.mp4)
         Canvas(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(260.dp)
-                .align(Alignment.BottomCenter)
+                .fillMaxSize()
+                .graphicsLayer { alpha = glowAlpha.value }
         ) {
             val w = size.width
             val h = size.height
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        Color.Black.copy(alpha = 0.28f),
-                        Color.Black.copy(alpha = 0.56f)
-                    )
-                )
-            )
+            val bottomRadius = w * 0.88f * glowPulse
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -307,276 +354,372 @@ private fun AssistantOverlayScreen(
                         secondaryGlow.copy(alpha = 0.16f),
                         Color.Transparent
                     ),
-                    center = Offset(w * 0.32f, h * 0.96f),
-                    radius = w * 0.65f * glowPulse
+                    center = Offset(w * 0.5f, h + 16f),
+                    radius = bottomRadius
                 ),
-                radius = w * 0.65f * glowPulse,
-                center = Offset(w * 0.32f, h * 0.96f)
+                radius = bottomRadius,
+                center = Offset(w * 0.5f, h + 16f)
             )
+            val cornerRadius = w * 0.62f * glowPulse
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        tertiaryGlow.copy(alpha = 0.28f),
-                        primaryGlow.copy(alpha = 0.12f),
+                        tertiaryGlow.copy(alpha = 0.18f),
+                        primaryGlow.copy(alpha = 0.08f),
                         Color.Transparent
                     ),
-                    center = Offset(w * 0.74f, h * 0.98f),
-                    radius = w * 0.58f * glowPulse
+                    center = Offset(w * 0.18f, 0f),
+                    radius = cornerRadius
                 ),
-                radius = w * 0.58f * glowPulse,
-                center = Offset(w * 0.74f, h * 0.98f)
+                radius = cornerRadius,
+                center = Offset(w * 0.18f, 0f)
             )
         }
 
-        Column(
+        // Inline expanding + attach sheet (morphs smoothly in the same window without a separate modal jump)
+        AnimatedVisibility(
+            visible = showAttachSheet,
+            enter = slideInVertically(
+                initialOffsetY = { it / 2 },
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f)
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(
+                targetOffsetY = { it / 2 },
+                animationSpec = tween(160, easing = FastOutLinearInEasing)
+            ) + fadeOut(tween(140)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 6.dp,
+                shadowElevation = 18.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 12.dp, bottom = 10.dp)
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f))
+                            .clickable { showAttachSheet = false }
+                    )
+                    NimbusAttachSheetContent(
+                        selectedToolMode = selectedToolMode,
+                        personalIntelligenceEnabled = personalAiEnabled,
+                        onTogglePersonalIntelligence = { personalAiEnabled = it },
+                        onPickPhotos = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "pick_photos", false)
+                        },
+                        onTakePhoto = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "take_photo", false)
+                        },
+                        onPickFiles = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "pick_files", false)
+                        },
+                        onPickDrive = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "pick_drive", false)
+                        },
+                        onOpenNotebooks = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "open_notebooks", false)
+                        },
+                        onOpenMaps = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "open_maps", false)
+                        },
+                        onAttachCode = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "attach_code", false)
+                        },
+                        onSelectTool = { code ->
+                            selectedToolMode = if (selectedToolMode == code) null else code
+                        }
+                    )
+                }
+            }
+        }
+
+        // Main floating assistant bar + "Ask about this screen" chip
+        AnimatedVisibility(
+            visible = !showAttachSheet,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 14.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {}
-                ),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            horizontalAlignment = Alignment.Start
         ) {
-            // Left-aligned floating Screen Share / Ask about screen pill (1-to-1 with 8471.png)
-            Surface(
-                onClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onLaunchMain(
-                        inputText.ifBlank { "Посмотри на мой экран и помоги разобраться" },
-                        selectedToolMode,
-                        "share_screen",
-                        true
-                    )
-                },
-                shape = RoundedCornerShape(22.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)
-                )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        val p = enterProgress.value
+                        translationY = (1f - p) * slideOffsetPx + dragOffsetPx.coerceAtLeast(0f)
+                        alpha = p.coerceIn(0f, 1f)
+                        val s = 0.94f + 0.06f * p
+                        scaleX = s
+                        scaleY = s
+                    }
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures(
+                            onDragEnd = {
+                                if (dragOffsetPx > dismissThresholdPx) {
+                                    dismissSmoothly()
+                                } else {
+                                    dragOffsetPx = 0f
+                                }
+                            },
+                            onDragCancel = { dragOffsetPx = 0f },
+                            onVerticalDrag = { _, dragAmount ->
+                                dragOffsetPx = (dragOffsetPx + dragAmount).coerceAtLeast(0f)
+                            }
+                        )
+                    },
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalAlignment = Alignment.Start
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                // Honest screen-context chip using real VoiceInteractionSession.onHandleScreenshot
+                val chipShape = RoundedCornerShape(22.dp)
+                Surface(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val prompt = inputText.trim().ifBlank { "Что на этом экране?" }
+                        onLaunchMain(prompt, selectedToolMode, null, true)
+                    },
+                    shape = chipShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier
+                        .graphicsLayer {
+                            val cp = chipProgress.value
+                            translationY = (1f - cp) * chipOffsetPx
+                            alpha = cp.coerceIn(0f, 1f)
+                        }
+                        .border(
+                            width = 0.8.dp,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
+                            shape = chipShape
+                        )
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ScreenShare,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = "Поделиться экраном в\nLive-чате",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontWeight = FontWeight.Normal,
-                            lineHeight = 19.sp
-                        ),
-                        maxLines = 2
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Screenshot,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Спросить об этом экране",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.Medium,
+                                lineHeight = 19.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
-            }
 
-            // Bottom floating Assistant pill bar (1-to-1 with 8471.png)
-            Surface(
-                shape = RoundedCornerShape(32.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
-                ),
-                shadowElevation = 10.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
+                // Bottom floating pill bar
+                val pillShape = RoundedCornerShape(32.dp)
+                Surface(
+                    shape = pillShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+                    shadowElevation = 16.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .border(
+                            width = 1.dp,
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    primaryGlow.copy(alpha = 0.36f),
+                                    secondaryGlow.copy(alpha = 0.16f),
+                                    primaryGlow.copy(alpha = 0.30f)
+                                )
+                            ),
+                            shape = pillShape
+                        )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .width(30.dp)
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f))
-                    )
-
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(top = 7.dp, bottom = 10.dp, start = 10.dp, end = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        IconButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showAttachSheet = true
-                            },
-                            modifier = Modifier.size(44.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "Прикрепить или выбрать инструмент",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-
                         Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 4.dp),
-                            contentAlignment = Alignment.CenterStart
+                                .width(32.dp)
+                                .height(3.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f))
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            if (inputText.isEmpty()) {
-                                Text(
-                                    text = if (isListening) "Слушаю..." else "Спросить\nNimbus",
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 18.sp,
-                                        lineHeight = 22.sp,
-                                        fontWeight = FontWeight.Normal
-                                    ),
-                                    color = if (isListening) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
-                                    },
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
+                            IconButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showAttachSheet = true
+                                },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "Прикрепить и инструменты",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(25.dp)
                                 )
                             }
-                            BasicTextField(
-                                value = inputText,
-                                onValueChange = { inputText = it },
-                                textStyle = MaterialTheme.typography.titleMedium.copy(
-                                    fontSize = 17.sp,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                keyboardOptions = KeyboardOptions(
-                                    capitalization = KeyboardCapitalization.Sentences,
-                                    imeAction = ImeAction.Send
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onSend = {
-                                        if (inputText.isNotBlank()) {
-                                            onLaunchMain(inputText, selectedToolMode, null, false)
-                                        }
-                                    }
-                                ),
-                                maxLines = 3,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
 
-                        if (inputText.isNotBlank()) {
-                            Surface(
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onLaunchMain(inputText, selectedToolMode, null, false)
-                                },
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(44.dp)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.CenterStart
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ArrowUpward,
-                                        contentDescription = "Отправить",
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                        } else {
-                            // Circular tonal Microphone button (1-to-1 with 8471.png)
-                            Surface(
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    if (isListening) {
-                                        voiceController.stopListening()
-                                    } else {
-                                        val granted = ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.RECORD_AUDIO
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (granted) {
-                                            startVoiceCapture()
+                                if (inputText.isEmpty()) {
+                                    Text(
+                                        text = if (isListening) "Слушаю..." else "Спросить Nimbus",
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Normal,
+                                            fontSize = 18.sp
+                                        ),
+                                        color = if (isListening) {
+                                            MaterialTheme.colorScheme.primary
                                         } else {
-                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                        }
-                                    }
-                                },
-                                shape = CircleShape,
-                                color = if (isListening) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                },
-                                contentColor = if (isListening) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                },
-                                modifier = Modifier.size(44.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Mic,
-                                        contentDescription = "Голосовой ввод",
-                                        modifier = Modifier.size(22.dp)
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                BasicTextField(
+                                    value = inputText,
+                                    onValueChange = { inputText = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.titleMedium.copy(
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontSize = 17.sp
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                    keyboardActions = KeyboardActions(
+                                        onSend = {
+                                            if (inputText.isNotBlank()) {
+                                                onLaunchMain(inputText, selectedToolMode, null, false)
+                                            }
+                                        }
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             }
-                        }
 
-                        // Live waveform icon (4 vertical rounded bars matching 8471.png)
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onLaunchMain(null, selectedToolMode, "live_voice", false)
+                            AnimatedContent(
+                                targetState = inputText.isNotBlank(),
+                                transitionSpec = {
+                                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.82f, animationSpec = tween(150)))
+                                        .togetherWith(fadeOut(tween(120)) + scaleOut(targetScale = 0.82f, animationSpec = tween(120)))
                                 },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            LiveWaveformGlyph(
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                                label = "overlay_action_btn"
+                            ) { hasText ->
+                                if (hasText) {
+                                    Surface(
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onLaunchMain(inputText, selectedToolMode, null, false)
+                                        },
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(44.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ArrowUpward,
+                                                contentDescription = "Отправить",
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Surface(
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            if (isListening) {
+                                                voiceController.stopListening()
+                                            } else {
+                                                val granted = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.RECORD_AUDIO
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (granted) {
+                                                    startVoiceCapture()
+                                                } else if (onRequestMicPermission != null) {
+                                                    onRequestMicPermission()
+                                                } else {
+                                                    onLaunchMain(null, selectedToolMode, null, false)
+                                                }
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        color = if (isListening) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        },
+                                        contentColor = if (isListening) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        modifier = Modifier.size(44.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Mic,
+                                                contentDescription = "Голосовой ввод",
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun LiveWaveformGlyph(color: Color) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp)
-    ) {
-        val heights = listOf(8.dp, 18.dp, 13.dp, 7.dp)
-        heights.forEach { barHeight ->
-            Box(
-                modifier = Modifier
-                    .width(2.5.dp)
-                    .height(barHeight)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(color)
-            )
         }
     }
 }
