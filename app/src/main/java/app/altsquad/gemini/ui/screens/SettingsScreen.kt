@@ -44,7 +44,11 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Assistant
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PersonOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -299,7 +303,10 @@ fun SettingsScreen(
                 SettingsPage.ACCOUNT -> AccountSubPage(
                     uiState = uiState,
                     onRotateCookies = { viewModel.rotateCookiesNow() },
-                    onSwitchAccount = { viewModel.openAuthForAccountSwitch() },
+                    onAddAccount = { viewModel.openAuthForAccountSwitch() },
+                    onSwitchToAccount = { accountId -> viewModel.switchToAccount(accountId) },
+                    onRemoveAccount = { accountId -> viewModel.removeAccount(accountId) },
+                    onEnterGuestMode = { viewModel.enterGuestMode() },
                     onSignOut = { viewModel.signOut() }
                 )
 
@@ -423,7 +430,11 @@ private fun MainSettingsList(
                 badgeBg = PastelBadges.AccountBg,
                 badgeFg = PastelBadges.AccountFg,
                 title = "Аккаунт Google",
-                subtitle = uiState.accountEmail ?: "Не выполнен вход",
+                subtitle = when {
+                    uiState.isGuestMode -> "Гостевой режим (без аккаунта)"
+                    uiState.savedAccounts.size > 1 -> "${uiState.accountEmail ?: "Аккаунт"} · ${uiState.savedAccounts.size} акк."
+                    else -> uiState.accountEmail ?: "Не выполнен вход"
+                },
                 onClick = { onNavigate(SettingsPage.ACCOUNT) }
             )
             PastelSettingsRow(
@@ -507,19 +518,26 @@ private fun MainSettingsList(
 private fun AccountSubPage(
     uiState: GeminiUiState,
     onRotateCookies: () -> Unit,
-    onSwitchAccount: () -> Unit,
+    onAddAccount: () -> Unit,
+    onSwitchToAccount: (String) -> Unit,
+    onRemoveAccount: (String) -> Unit,
+    onEnterGuestMode: () -> Unit,
     onSignOut: () -> Unit
 ) {
     var showSignOutDialog by remember { mutableStateOf(false) }
-    val planBadgeText = uiState.realUsageLimits?.planLabel?.takeIf { it.isNotBlank() }
-        ?: if (uiState.hasProSubscription) "PRO" else "Free"
+    val planBadgeText = when {
+        uiState.isGuestMode -> "Гость"
+        !uiState.realUsageLimits?.planLabel.isNullOrBlank() -> uiState.realUsageLimits!!.planLabel
+        uiState.hasProSubscription -> "PRO"
+        else -> "Free"
+    }
 
     if (showSignOutDialog) {
         AlertDialog(
             onDismissRequest = { showSignOutDialog = false },
             title = { Text("Выйти из аккаунта?") },
             text = {
-                Text("Сохранённые куки Google будут удалены с устройства. Локальная история чатов останется.")
+                Text("Сохранённые куки текущего аккаунта будут удалены с устройства. Остальные аккаунты и локальная история останутся.")
             },
             confirmButton = {
                 TextButton(
@@ -540,7 +558,7 @@ private fun AccountSubPage(
     }
 
     SettingsScrollColumn {
-        SettingsGroup(title = "Профиль") {
+        SettingsGroup(title = "Текущий профиль") {
             SegmentedCard(position = SegmentedPosition.SINGLE) {
                 Row(
                     modifier = Modifier
@@ -555,7 +573,11 @@ private fun AccountSubPage(
                         modifier = Modifier.size(48.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            val initial = uiState.accountEmail?.trim()?.firstOrNull()?.uppercaseChar()
+                            val initial = if (uiState.isGuestMode) {
+                                null
+                            } else {
+                                uiState.accountEmail?.trim()?.firstOrNull()?.uppercaseChar()
+                            }
                             if (initial != null) {
                                 Text(
                                     text = initial.toString(),
@@ -564,7 +586,7 @@ private fun AccountSubPage(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Rounded.Person,
+                                    imageVector = if (uiState.isGuestMode) Icons.Rounded.PersonOff else Icons.Rounded.Person,
                                     contentDescription = null,
                                     tint = PastelBadges.AccountFg,
                                     modifier = Modifier.size(24.dp)
@@ -578,7 +600,11 @@ private fun AccountSubPage(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = uiState.accountEmail ?: "Не выполнен вход",
+                            text = if (uiState.isGuestMode) {
+                                "Без аккаунта (Гость)"
+                            } else {
+                                uiState.accountEmail ?: "Не выполнен вход"
+                            },
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -590,7 +616,7 @@ private fun AccountSubPage(
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (uiState.hasProSubscription) {
+                                color = if (uiState.hasProSubscription && !uiState.isGuestMode) {
                                     MaterialTheme.colorScheme.primaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.surfaceContainerHighest
@@ -599,7 +625,7 @@ private fun AccountSubPage(
                                 Text(
                                     text = planBadgeText,
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (uiState.hasProSubscription) {
+                                    color = if (uiState.hasProSubscription && !uiState.isGuestMode) {
                                         MaterialTheme.colorScheme.onPrimaryContainer
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -622,29 +648,147 @@ private fun AccountSubPage(
             }
         }
 
-        SettingsGroup(title = "Управление сессией") {
+        if (uiState.savedAccounts.isNotEmpty()) {
+            SettingsGroup(title = "Сохранённые аккаунты (${uiState.savedAccounts.size})") {
+                uiState.savedAccounts.forEachIndexed { idx, acc ->
+                    val pos = when {
+                        uiState.savedAccounts.size == 1 -> SegmentedPosition.SINGLE
+                        idx == 0 -> SegmentedPosition.FIRST
+                        idx == uiState.savedAccounts.lastIndex -> SegmentedPosition.LAST
+                        else -> SegmentedPosition.MIDDLE
+                    }
+                    val isActive = !uiState.isGuestMode && acc.id == uiState.activeAccountId
+                    SegmentedCard(
+                        position = pos,
+                        onClick = {
+                            if (!isActive) {
+                                onSwitchToAccount(acc.id)
+                            }
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = if (isActive) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                },
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    val letter = acc.displayName.trim().firstOrNull()?.uppercaseChar()
+                                    if (letter != null) {
+                                        Text(
+                                            text = letter.toString(),
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (isActive) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Person,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = acc.displayName,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (isActive) "Активный аккаунт" else "Нажмите для переключения",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isActive) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            if (isActive) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Активный",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onRemoveAccount(acc.id) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Удалить аккаунт",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        SettingsGroup(title = "Управление аккаунтами") {
             SettingsActionCard(
                 position = SegmentedPosition.FIRST,
-                icon = Icons.Rounded.Refresh,
-                title = "Обновить сессию",
-                subtitle = "Продлить токен авторизации вручную",
-                onClick = onRotateCookies
+                icon = Icons.Rounded.PersonAdd,
+                title = "Добавить аккаунт Google",
+                subtitle = "Войти в дополнительный аккаунт для быстрого переключения",
+                onClick = onAddAccount
             )
-            SettingsActionCard(
-                position = SegmentedPosition.MIDDLE,
-                icon = Icons.Rounded.SwitchAccount,
-                title = "Сменить аккаунт",
-                subtitle = "Переключиться на другой аккаунт Google",
-                onClick = onSwitchAccount
-            )
-            SettingsActionCard(
-                position = SegmentedPosition.LAST,
-                icon = Icons.AutoMirrored.Rounded.Logout,
-                title = "Выйти",
-                subtitle = "Удалить сохранённые куки с устройства",
-                tint = MaterialTheme.colorScheme.error,
-                onClick = { showSignOutDialog = true }
-            )
+            if (!uiState.isGuestMode) {
+                SettingsActionCard(
+                    position = SegmentedPosition.MIDDLE,
+                    icon = Icons.Rounded.PersonOff,
+                    title = "Использовать без аккаунта",
+                    subtitle = "Официальный гостевой режим Gemini",
+                    onClick = onEnterGuestMode
+                )
+                SettingsActionCard(
+                    position = SegmentedPosition.MIDDLE,
+                    icon = Icons.Rounded.Refresh,
+                    title = "Обновить сессию",
+                    subtitle = "Продлить токен авторизации вручную",
+                    onClick = onRotateCookies
+                )
+                SettingsActionCard(
+                    position = SegmentedPosition.LAST,
+                    icon = Icons.AutoMirrored.Rounded.Logout,
+                    title = "Выйти из аккаунта",
+                    subtitle = "Удалить сохранённые куки текущего аккаунта",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = { showSignOutDialog = true }
+                )
+            } else {
+                SettingsActionCard(
+                    position = SegmentedPosition.LAST,
+                    icon = Icons.Rounded.Refresh,
+                    title = "Обновить гостевую сессию",
+                    subtitle = "Переподключиться к gemini.google.com",
+                    onClick = onRotateCookies
+                )
+            }
         }
     }
 }

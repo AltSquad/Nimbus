@@ -2,6 +2,7 @@ package app.altsquad.gemini.ui.screens
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -62,15 +63,23 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.BrokenImage
-import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PersonOff
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.EditOff
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -85,7 +94,6 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
@@ -124,6 +132,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -151,7 +160,11 @@ import app.altsquad.gemini.data.CanvasArtifact
 import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
+import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.GeneratedImage
+import app.altsquad.gemini.data.GeneratedVideo
+import app.altsquad.gemini.data.SavedAccount
+import app.altsquad.gemini.data.TaskStep
 import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.ui.components.CanvasPreviewCard
 import app.altsquad.gemini.ui.components.CanvasViewerSheet
@@ -173,11 +186,44 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-private val THINKING_LEVEL_OPTIONS = listOf(
-    1 to "Низкий",
-    4 to "Средний",
-    2 to "Высокий"
-)
+private fun stripGeminiPrefix(raw: String?): String {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    val stripped = trimmed.replace(Regex("(?i)^gemini\s*[-—:]?\s*"), "").trim()
+    return stripped.ifEmpty { trimmed }
+}
+
+private fun nextThinkingLevel(current: Int?): Int? = when (current) {
+    null -> 1
+    1 -> 4
+    4 -> 2
+    else -> null
+}
+
+private fun thinkingLevelLabel(level: Int?): String = when (level) {
+    1 -> "Низкий"
+    4 -> "Средний"
+    2 -> "Высокий"
+    else -> "Авто"
+}
+
+private fun activeToolLabel(toolCode: Int?): String? = when (toolCode) {
+    14 -> "Изображения"
+    11 -> "Видео"
+    2 -> "Canvas"
+    1 -> "Deep Research"
+    24 -> "Обучение"
+    40 -> "Задача"
+    else -> null
+}
+
+private enum class ChatHistoryFilter(val label: String) {
+    ALL("Все"),
+    PINNED("Закреплённые"),
+    TASKS("Задачи"),
+    MEDIA("Медиа"),
+    CANVAS("Canvas")
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -206,7 +252,16 @@ fun ChatScreen(
     onReplyToMessage: (ChatMessage) -> Unit = {},
     onCancelReply: () -> Unit = {},
     onEditUserMessage: (ChatMessage) -> Unit = {},
-    onCancelEditUserMessage: () -> Unit = {}
+    onCancelEditUserMessage: () -> Unit = {},
+    onQuoteText: (String) -> Unit = {},
+    onSwitchAccount: (String) -> Unit = {},
+    onAddAccount: () -> Unit = {},
+    onRemoveAccount: (String) -> Unit = {},
+    onEnterGuestMode: () -> Unit = {},
+    onTakePhotoBitmap: (Bitmap) -> Unit = {},
+    onAttachCodeSnippet: (String, String) -> Unit = { _, _ -> },
+    onRefreshNotebooks: () -> Unit = {},
+    onCreateNotebook: (String) -> Unit = {}
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -224,6 +279,12 @@ fun ChatScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     var drawerSearch by rememberSaveable { mutableStateOf("") }
     var showModelMenu by remember { mutableStateOf(false) }
+    var showAccountSheet by remember { mutableStateOf(false) }
+    var showNotebooksSheet by remember { mutableStateOf(false) }
+    var showLibrarySheet by remember { mutableStateOf(false) }
+    var showVideosSheet by remember { mutableStateOf(false) }
+    var showAttachCodeDialog by remember { mutableStateOf(false) }
+    var activeBrowserUrl by remember { mutableStateOf<String?>(null) }
     var contextMenuSession by remember { mutableStateOf<ChatSession?>(null) }
     var chatPendingRename by remember { mutableStateOf<ChatSession?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -251,6 +312,14 @@ fun ChatScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             onAddAttachments(uris)
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview()
+    ) { bmp ->
+        if (bmp != null) {
+            onTakePhotoBitmap(bmp)
         }
     }
 
@@ -428,6 +497,129 @@ fun ChatScreen(
         )
     }
 
+    if (showModelMenu) {
+        ModelSelectorSheet(
+            models = uiState.availableModels,
+            selectedModel = uiState.selectedModel,
+            onDismissRequest = { showModelMenu = false },
+            onSelectModel = { model ->
+                onSelectModel(model)
+                showModelMenu = false
+            }
+        )
+    }
+
+    if (showAccountSheet) {
+        QuickAccountSwitcherSheet(
+            accountEmail = uiState.accountEmail,
+            isGuestMode = uiState.isGuestMode,
+            savedAccounts = uiState.savedAccounts,
+            activeAccountId = uiState.activeAccountId,
+            onDismissRequest = { showAccountSheet = false },
+            onSwitchAccount = { accountId ->
+                showAccountSheet = false
+                onSwitchAccount(accountId)
+            },
+            onRemoveAccount = { accountId ->
+                onRemoveAccount(accountId)
+            },
+            onAddAccount = {
+                showAccountSheet = false
+                onAddAccount()
+            },
+            onEnterGuestMode = {
+                showAccountSheet = false
+                onEnterGuestMode()
+            },
+            onOpenSettings = {
+                showAccountSheet = false
+                onOpenSettings()
+            }
+        )
+    }
+
+    if (activeBrowserUrl != null) {
+        TaskBrowserDialog(
+            initialUrl = activeBrowserUrl!!,
+            onDismiss = { activeBrowserUrl = null }
+        )
+    }
+
+    if (showAttachCodeDialog) {
+        AttachCodeSnippetDialog(
+            onDismiss = { showAttachCodeDialog = false },
+            onConfirm = { fileName, code ->
+                showAttachCodeDialog = false
+                onAttachCodeSnippet(fileName, code)
+            }
+        )
+    }
+
+    if (showNotebooksSheet) {
+        NotebooksSheet(
+            notebooks = uiState.notebooks,
+            isLoading = uiState.isLoadingNotebooks,
+            isGuestMode = uiState.isGuestMode,
+            onDismiss = { showNotebooksSheet = false },
+            onRefresh = onRefreshNotebooks,
+            onCreateNotebook = onCreateNotebook,
+            onOpenNotebook = { notebook ->
+                showNotebooksSheet = false
+                if (notebook.url.isNotBlank()) {
+                    activeBrowserUrl = notebook.url
+                }
+            },
+            onSignIn = {
+                showNotebooksSheet = false
+                onAddAccount()
+            }
+        )
+    }
+
+    if (showLibrarySheet) {
+        MediaLibrarySheet(
+            sessions = uiState.sessions,
+            imageLoader = authenticatedImageLoader,
+            videosOnly = false,
+            onDismiss = { showLibrarySheet = false },
+            onImageClick = { img ->
+                showLibrarySheet = false
+                previewImage = img
+            },
+            onVideoClick = { video ->
+                showLibrarySheet = false
+                activeBrowserUrl = video.url
+            },
+            onStartCreateVideo = {
+                showLibrarySheet = false
+                onCreateNewChat()
+                onSetToolMode(11)
+            }
+        )
+    }
+
+    if (showVideosSheet) {
+        MediaLibrarySheet(
+            sessions = uiState.sessions,
+            imageLoader = authenticatedImageLoader,
+            videosOnly = true,
+            onDismiss = { showVideosSheet = false },
+            onImageClick = { img ->
+                showVideosSheet = false
+                previewImage = img
+            },
+            onVideoClick = { video ->
+                showVideosSheet = false
+                activeBrowserUrl = video.url
+            },
+            onStartCreateVideo = {
+                showVideosSheet = false
+                onCreateNewChat()
+                onSetToolMode(11)
+            }
+        )
+    }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -450,13 +642,27 @@ fun ChatScreen(
                 onLongClickChat = { session ->
                     contextMenuSession = session
                 },
+                isGuestMode = uiState.isGuestMode,
+                onAddAccount = {
+                    scope.launch { drawerState.close() }
+                    onAddAccount()
+                },
+                onOpenLibrary = {
+                    scope.launch { drawerState.close() }
+                    showLibrarySheet = true
+                },
+                onOpenVideos = {
+                    scope.launch { drawerState.close() }
+                    showVideosSheet = true
+                },
+                onOpenNotebooks = {
+                    scope.launch { drawerState.close() }
+                    showNotebooksSheet = true
+                    onRefreshNotebooks()
+                },
                 onOpenSettings = {
                     scope.launch { drawerState.close() }
                     onOpenSettings()
-                },
-                onOpenDebugLog = {
-                    scope.launch { drawerState.close() }
-                    onOpenDebugLog()
                 }
             )
         }
@@ -477,108 +683,160 @@ fun ChatScreen(
             Scaffold(
                 containerColor = Color.Transparent,
                 topBar = {
-                    TopAppBar(
-                        navigationIcon = {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                TwoLineMenuIcon(
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        },
-                        title = {
-                            Box {
-                                val shortName = uiState.selectedModel?.shortName?.trim().orEmpty()
-                                val showModelSuffix = shortName.isNotEmpty() &&
-                                    !shortName.equals("Gemini", ignoreCase = true)
+                    val haptics = LocalHapticFeedback.current
+                    val headerToolLabel = activeToolLabel(uiState.selectedToolMode)
+                        ?: if (uiState.isTaskMode && activeMessages.isNotEmpty()) "Задача" else null
+                    val modelDisplayTitle = stripGeminiPrefix(
+                        uiState.selectedModel?.displayName?.ifBlank { uiState.selectedModel?.shortName }
+                    ).ifEmpty { "Модель" }
 
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable { showModelMenu = true }
-                                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Gemini",
-                                        style = MaterialTheme.typography.titleLarge.copy(
-                                            fontSize = 20.sp,
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1
-                                    )
-                                    if (showModelSuffix) {
-                                        Text(
-                                            text = " $shortName",
-                                            style = MaterialTheme.typography.titleLarge.copy(
-                                                fontSize = 20.sp,
-                                                fontWeight = FontWeight.Normal
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.widthIn(max = 140.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Icon(
-                                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                                        contentDescription = "Выбрать модель",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        TopAppBar(
+                            navigationIcon = {
+                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                    TwoLineMenuIcon(
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
                                 }
-
-                                ModelSelectorDropdownMenu(
-                                    expanded = showModelMenu,
-                                    onDismissRequest = { showModelMenu = false },
-                                    models = uiState.availableModels,
-                                    selectedModel = uiState.selectedModel,
-                                    thinkingLevelOverride = uiState.thinkingLevelOverride,
-                                    onSelectModel = { model ->
-                                        onSelectModel(model)
-                                        showModelMenu = false
-                                    },
-                                    onSelectThinkingLevel = { level ->
-                                        onSetThinkingLevel(level)
+                            },
+                            title = {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { showModelMenu = true }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = modelDisplayTitle,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 152.dp)
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Выбрать модель",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            },
+                            actions = {
+                                ThinkingSpeedometerButton(
+                                    thinkingLevel = uiState.thinkingLevelOverride,
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val next = nextThinkingLevel(uiState.thinkingLevelOverride)
+                                        onSetThinkingLevel(next)
+                                        scope.launch {
+                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                            snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next)}")
+                                        }
                                     }
                                 )
-                            }
-                        },
-                        actions = {
-                            IconButton(onClick = onToggleTemporaryChat) {
-                                Icon(
-                                    imageVector = if (uiState.isTemporaryChat) {
-                                        Icons.Rounded.Close
-                                    } else {
-                                        Icons.Rounded.EditOff
-                                    },
-                                    contentDescription = if (uiState.isTemporaryChat) {
-                                        "Закрыть временный чат"
-                                    } else {
-                                        "Временный чат"
-                                    },
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
 
-                            Spacer(modifier = Modifier.width(2.dp))
+                                if (!uiState.isGuestMode) {
+                                    IconButton(onClick = onToggleTemporaryChat) {
+                                        if (uiState.isTemporaryChat) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Закрыть временный чат",
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            GhostIcon(
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
 
-                            WavyAvatarLimitRing(
-                                ringMode = uiState.settings.avatarLimitRingMode,
-                                usageLimits = uiState.realUsageLimits,
-                                modifier = Modifier.padding(end = 8.dp)
-                            ) {
-                                AccountAvatarButton(
-                                    accountEmail = uiState.accountEmail,
-                                    onClick = onOpenSettings
-                                )
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Transparent
+                                Spacer(modifier = Modifier.width(2.dp))
+
+                                WavyAvatarLimitRing(
+                                    ringMode = if (uiState.isGuestMode) {
+                                        AvatarLimitRingMode.HIDDEN
+                                    } else {
+                                        uiState.settings.avatarLimitRingMode
+                                    },
+                                    usageLimits = uiState.realUsageLimits,
+                                    modifier = Modifier.padding(end = 8.dp)
+                                ) {
+                                    AccountAvatarButton(
+                                        accountEmail = if (uiState.isGuestMode) null else uiState.accountEmail,
+                                        isGuestMode = uiState.isGuestMode,
+                                        onClick = { showAccountSheet = true }
+                                    )
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = Color.Transparent
+                            )
                         )
-                    )
+
+                        AnimatedVisibility(
+                            visible = headerToolLabel != null,
+                            enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+                            exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+                        ) {
+                            if (headerToolLabel != null) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(
+                                                start = 12.dp,
+                                                end = if (uiState.selectedToolMode != null) 6.dp else 12.dp,
+                                                top = 4.dp,
+                                                bottom = 4.dp
+                                            ),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "Режим: $headerToolLabel",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            if (uiState.selectedToolMode != null) {
+                                                IconButton(
+                                                    onClick = { onSetToolMode(null) },
+                                                    modifier = Modifier.size(20.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Close,
+                                                        contentDescription = "Отключить режим",
+                                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
@@ -594,6 +852,12 @@ fun ChatScreen(
                         },
                         onPickFiles = {
                             filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onTakePhoto = {
+                            runCatching { cameraLauncher.launch(null) }
+                        },
+                        onAttachCode = {
+                            showAttachCodeDialog = true
                         },
                         hasProSubscription = uiState.hasProSubscription,
                         isTaskMode = uiState.isTaskMode,
@@ -611,7 +875,8 @@ fun ChatScreen(
                         voiceLanguage = uiState.settings.voiceLanguage,
                         voiceAutoSend = uiState.settings.voiceAutoSend,
                         showModeSwitcher = activeMessages.isEmpty(),
-                        replyingToSnippet = uiState.replyingToMessage?.text,
+                        isGuestMode = uiState.isGuestMode,
+                        replyingToSnippet = uiState.replyingToQuote ?: uiState.replyingToMessage?.text,
                         onCancelReply = onCancelReply,
                         editingOriginalText = uiState.editingMessage?.text,
                         onCancelEdit = {
@@ -661,6 +926,8 @@ fun ChatScreen(
                                             imageLoader = authenticatedImageLoader,
                                             onImageClick = { previewImage = it },
                                             onOpenCanvas = { activeCanvasArtifact = it },
+                                            onOpenBrowser = { url -> activeBrowserUrl = url },
+                                            onQuoteText = onQuoteText,
                                             onRegenerate = onRegenerateLast,
                                             onReplyToMessage = onReplyToMessage,
                                             onCopied = {
@@ -809,12 +1076,137 @@ private fun WavyAvatarLimitRing(
 }
 
 @Composable
-private fun AccountAvatarButton(
-    accountEmail: String?,
+private fun GhostIcon(
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = 1.9.dp.toPx()
+        val bodyPath = Path().apply {
+            moveTo(w * 0.18f, h * 0.84f)
+            lineTo(w * 0.18f, h * 0.44f)
+            cubicTo(w * 0.18f, h * 0.14f, w * 0.82f, h * 0.14f, w * 0.82f, h * 0.44f)
+            lineTo(w * 0.82f, h * 0.84f)
+            lineTo(w * 0.69f, h * 0.74f)
+            lineTo(w * 0.57f, h * 0.84f)
+            lineTo(w * 0.50f, h * 0.75f)
+            lineTo(w * 0.43f, h * 0.84f)
+            lineTo(w * 0.31f, h * 0.74f)
+            close()
+        }
+        drawPath(
+            path = bodyPath,
+            color = color,
+            style = Stroke(
+                width = stroke,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+        val eyeRadius = 1.35.dp.toPx()
+        drawCircle(
+            color = color,
+            radius = eyeRadius,
+            center = Offset(w * 0.39f, h * 0.45f)
+        )
+        drawCircle(
+            color = color,
+            radius = eyeRadius,
+            center = Offset(w * 0.61f, h * 0.45f)
+        )
+    }
+}
+
+@Composable
+private fun ThinkingSpeedometerButton(
+    thinkingLevel: Int?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val initial = accountEmail?.trim()?.firstOrNull()?.uppercaseChar()
+    val targetAngle = when (thinkingLevel) {
+        1 -> -60f
+        4 -> 0f
+        2 -> 60f
+        else -> -30f
+    }
+    val animatedAngle by animateFloatAsState(
+        targetValue = targetAngle,
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "speedometer_needle_angle"
+    )
+    val isCustom = thinkingLevel != null
+    val accentColor = if (isCustom) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val trackColor = accentColor.copy(alpha = if (isCustom) 0.32f else 0.25f)
+
+    IconButton(
+        onClick = onClick,
+        modifier = modifier
+    ) {
+        Canvas(modifier = Modifier.size(22.dp)) {
+            val stroke = 2.dp.toPx()
+            val arcSize = Size(size.width - stroke * 2f, size.height - stroke * 2f)
+            val topLeft = Offset(stroke, stroke + 2.dp.toPx())
+            drawArc(
+                color = trackColor,
+                startAngle = 180f,
+                sweepAngle = 180f,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = stroke, cap = StrokeCap.Round)
+            )
+            val activeSweep = when (thinkingLevel) {
+                1 -> 45f
+                4 -> 90f
+                2 -> 180f
+                else -> 65f
+            }
+            drawArc(
+                color = accentColor,
+                startAngle = 180f,
+                sweepAngle = activeSweep,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = stroke, cap = StrokeCap.Round)
+            )
+            val pivot = Offset(size.width / 2f, size.height * 0.68f)
+            val needleLen = size.width * 0.34f
+            val rad = Math.toRadians((animatedAngle - 90f).toDouble())
+            val tip = Offset(
+                x = pivot.x + (needleLen * cos(rad)).toFloat(),
+                y = pivot.y + (needleLen * sin(rad)).toFloat()
+            )
+            drawLine(
+                color = accentColor,
+                start = pivot,
+                end = tip,
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawCircle(
+                color = accentColor,
+                radius = 2.dp.toPx(),
+                center = pivot
+            )
+        }
+    }
+}
+
+@Composable
+private fun AccountAvatarButton(
+    accountEmail: String?,
+    isGuestMode: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val initial = if (isGuestMode) null else accountEmail?.trim()?.firstOrNull()?.uppercaseChar()
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -824,7 +1216,11 @@ private fun AccountAvatarButton(
     )
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryContainer,
+        color = if (isGuestMode) {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        } else {
+            MaterialTheme.colorScheme.primaryContainer
+        },
         modifier = modifier
             .size(32.dp)
             .scale(scale)
@@ -844,9 +1240,13 @@ private fun AccountAvatarButton(
                 )
             } else {
                 Icon(
-                    imageVector = Icons.Rounded.Person,
-                    contentDescription = "Настройки аккаунта",
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    imageVector = if (isGuestMode) Icons.Rounded.PersonOff else Icons.Rounded.Person,
+                    contentDescription = "Аккаунты",
+                    tint = if (isGuestMode) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    },
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -854,206 +1254,379 @@ private fun AccountAvatarButton(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ModelSelectorDropdownMenu(
-    expanded: Boolean,
-    onDismissRequest: () -> Unit,
+private fun ModelSelectorSheet(
     models: List<DiscoveredModel>,
     selectedModel: DiscoveredModel?,
-    thinkingLevelOverride: Int?,
-    onSelectModel: (DiscoveredModel) -> Unit,
-    onSelectThinkingLevel: (Int?) -> Unit
+    onDismissRequest: () -> Unit,
+    onSelectModel: (DiscoveredModel) -> Unit
 ) {
-    var thinkingExpanded by remember(expanded) { mutableStateOf(thinkingLevelOverride != null) }
-
-    DropdownMenu(
-        expanded = expanded,
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismissRequest,
-        shape = RoundedCornerShape(24.dp),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier.widthIn(min = 256.dp, max = 304.dp)
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            Text(
+                text = "Выбор модели",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+            )
+
             if (models.isEmpty()) {
                 Text(
                     text = "Список моделей загружается...",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp)
                 )
             } else {
-                models.forEach { model ->
+                models.forEachIndexed { idx, model ->
                     val isSelected = model.id == selectedModel?.id
-                    val itemShape = RoundedCornerShape(16.dp)
+                    val shape = when {
+                        models.size == 1 -> RoundedCornerShape(24.dp)
+                        idx == 0 -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                        idx == models.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 24.dp, bottomEnd = 24.dp)
+                        else -> RoundedCornerShape(6.dp)
+                    }
+                    val cleanName = stripGeminiPrefix(model.displayName.ifBlank { model.shortName })
+                        .ifEmpty { model.id }
+
                     Surface(
-                        shape = itemShape,
+                        shape = shape,
                         color = if (isSelected) {
-                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+                            MaterialTheme.colorScheme.secondaryContainer
                         } else {
-                            Color.Transparent
+                            MaterialTheme.colorScheme.surfaceContainerHigh
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(itemShape)
+                            .clip(shape)
                             .clickable { onSelectModel(model) }
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 18.dp, vertical = 15.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = model.displayName,
-                                    style = MaterialTheme.typography.titleSmall.copy(
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (model.description.isNotBlank()) {
-                                    Text(
-                                        text = model.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (isSelected) {
-                                            MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
+                            Text(
+                                text = cleanName,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                             if (isSelected) {
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = "Выбрано",
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                     }
                 }
             }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
 
-            Spacer(modifier = Modifier.height(8.dp))
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuickAccountSwitcherSheet(
+    accountEmail: String?,
+    isGuestMode: Boolean,
+    savedAccounts: List<SavedAccount>,
+    activeAccountId: String?,
+    onDismissRequest: () -> Unit,
+    onSwitchAccount: (String) -> Unit,
+    onRemoveAccount: (String) -> Unit,
+    onAddAccount: () -> Unit,
+    onEnterGuestMode: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Аккаунты Nimbus",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+            )
 
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { thinkingExpanded = !thinkingExpanded }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Уровень рассуждений",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            val activeLabel = THINKING_LEVEL_OPTIONS
-                                .firstOrNull { it.first == thinkingLevelOverride }
-                                ?.second ?: "Авто"
-                            Text(
-                                text = activeLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+            if (savedAccounts.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    savedAccounts.forEachIndexed { idx, acc ->
+                        val isActive = !isGuestMode && acc.id == activeAccountId
+                        val shape = when {
+                            savedAccounts.size == 1 -> RoundedCornerShape(24.dp)
+                            idx == 0 -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                            idx == savedAccounts.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 24.dp, bottomEnd = 24.dp)
+                            else -> RoundedCornerShape(6.dp)
                         }
-                        Icon(
-                            imageVector = if (thinkingExpanded) {
-                                Icons.Rounded.KeyboardArrowUp
+                        Surface(
+                            shape = shape,
+                            color = if (isActive) {
+                                MaterialTheme.colorScheme.secondaryContainer
                             } else {
-                                Icons.Rounded.KeyboardArrowDown
+                                MaterialTheme.colorScheme.surfaceContainerHigh
                             },
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = thinkingExpanded,
-                        enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
-                        exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
-                    ) {
-                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                .clip(shape)
+                                .clickable {
+                                    if (!isActive) onSwitchAccount(acc.id) else onDismissRequest()
+                                }
                         ) {
-                            THINKING_LEVEL_OPTIONS.forEach { (code, label) ->
-                                val selected = thinkingLevelOverride == code
-                                val pillInteraction = remember { MutableInteractionSource() }
-                                val isPillPressed by pillInteraction.collectIsPressedAsState()
-                                val pillScale by animateFloatAsState(
-                                    targetValue = if (isPillPressed) 0.94f else 1f,
-                                    animationSpec = expressiveFastSpatialSpring(),
-                                    label = "thinking_pill_scale"
-                                )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (selected) {
+                                    shape = CircleShape,
+                                    color = if (isActive) {
                                         MaterialTheme.colorScheme.primaryContainer
                                     } else {
-                                        MaterialTheme.colorScheme.surfaceContainer
+                                        MaterialTheme.colorScheme.surfaceContainerHighest
                                     },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .scale(pillScale)
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable(
-                                            interactionSource = pillInteraction,
-                                            indication = null
-                                        ) {
-                                            onSelectThinkingLevel(if (selected) null else code)
-                                        }
+                                    modifier = Modifier.size(36.dp)
                                 ) {
-                                    Box(
-                                        modifier = Modifier.padding(vertical = 7.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        val letter = acc.displayName.trim().firstOrNull()?.uppercaseChar()
+                                        if (letter != null) {
+                                            Text(
+                                                text = letter.toString(),
+                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = if (isActive) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Person,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = acc.displayName,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (isActive) {
                                         Text(
-                                            text = label,
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                                            ),
-                                            color = if (selected) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            maxLines = 1
+                                            text = "Активный",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
                                         )
                                     }
+                                }
+                                if (isActive) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Активный",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onRemoveAccount(acc.id) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Удалить аккаунт",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                 }
                             }
                         }
                     }
                 }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                DrawerContextMenuRow(
+                    icon = Icons.Rounded.PersonAdd,
+                    label = "Добавить аккаунт Google",
+                    onClick = onAddAccount
+                )
+                if (!isGuestMode) {
+                    DrawerContextMenuRow(
+                        icon = Icons.Rounded.PersonOff,
+                        label = "Без аккаунта (Гость)",
+                        onClick = onEnterGuestMode
+                    )
+                }
+                DrawerContextMenuRow(
+                    icon = Icons.Rounded.Settings,
+                    label = "Настройки",
+                    onClick = onOpenSettings
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun TaskBrowserDialog(
+    initialUrl: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var currentUrl by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var isLoading by remember(initialUrl) { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+            color = MaterialTheme.colorScheme.surface
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Закрыть браузер"
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Браузер задачи",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1
+                        )
+                        Text(
+                            text = currentUrl,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { webViewRef?.reload() }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Обновить"
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInNew,
+                            contentDescription = "Открыть во внешнем браузере"
+                        )
+                    }
+                }
+
+                if (isLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                loadWithOverviewMode = true
+                                useWideViewPort = true
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    isLoading = false
+                                    if (!url.isNullOrBlank()) {
+                                        currentUrl = url
+                                    }
+                                }
+                            }
+                            webViewRef = this
+                            loadUrl(initialUrl)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
             }
         }
     }
@@ -1309,6 +1882,8 @@ private fun AssistantMessageBlock(
     imageLoader: ImageLoader,
     onImageClick: (GeneratedImage) -> Unit,
     onOpenCanvas: (CanvasArtifact) -> Unit,
+    onOpenBrowser: (String) -> Unit,
+    onQuoteText: (String) -> Unit,
     onRegenerate: () -> Unit,
     onReplyToMessage: (ChatMessage) -> Unit,
     onCopied: () -> Unit
@@ -1340,6 +1915,16 @@ private fun AssistantMessageBlock(
                 thoughts = message.thoughts,
                 isStreaming = message.isStreaming && message.text.isBlank(),
                 defaultExpanded = showThoughtsByDefault
+            )
+        }
+
+        if (message.taskStatus != null || message.taskSteps.isNotEmpty() || message.browserUrl != null) {
+            TaskProgressCard(
+                status = message.taskStatus,
+                steps = message.taskSteps,
+                browserUrl = message.browserUrl,
+                isStreaming = message.isStreaming,
+                onOpenBrowser = onOpenBrowser
             )
         }
 
@@ -1389,7 +1974,10 @@ private fun AssistantMessageBlock(
                 }
             }
         } else if (message.text.isNotBlank()) {
-            MarkdownRenderer(content = message.text)
+            MarkdownRenderer(
+                content = message.text,
+                onQuoteSelected = onQuoteText
+            )
         }
 
         if (message.canvasArtifact != null) {
@@ -1404,6 +1992,13 @@ private fun AssistantMessageBlock(
                 images = message.generatedImages,
                 imageLoader = imageLoader,
                 onImageClick = onImageClick
+            )
+        }
+
+        if (message.generatedVideos.isNotEmpty()) {
+            GeneratedVideosList(
+                videos = message.generatedVideos,
+                onOpenExternal = onOpenBrowser
             )
         }
 
@@ -1469,6 +2064,120 @@ private fun AssistantMessageBlock(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskProgressCard(
+    status: String?,
+    steps: List<TaskStep>,
+    browserUrl: String?,
+    isStreaming: Boolean,
+    onOpenBrowser: (String) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (isStreaming) {
+                    GeminiOfficialSparkle(size = 18.dp, isAnimating = true)
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Text(
+                    text = status?.takeIf { it.isNotBlank() }
+                        ?: if (isStreaming) "Выполнение задачи..." else "Задача выполнена",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (steps.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    steps.forEach { step ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .then(
+                                    if (!step.url.isNullOrBlank()) {
+                                        Modifier.clickable { onOpenBrowser(step.url) }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(horizontal = 4.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (!step.url.isNullOrBlank()) {
+                                    Icons.Rounded.Language
+                                } else {
+                                    Icons.Rounded.Check
+                                },
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = step.title,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontWeight = FontWeight.Medium
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!step.url.isNullOrBlank()) {
+                                    Text(
+                                        text = step.url,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!browserUrl.isNullOrBlank()) {
+                FilledTonalButton(
+                    onClick = { onOpenBrowser(browserUrl) },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Language,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Открыть браузер")
                 }
             }
         }
@@ -1932,19 +2641,36 @@ private fun ChatNavigationDrawerContent(
     onSyncChats: () -> Unit,
     onSelectChat: (String) -> Unit,
     onLongClickChat: (ChatSession) -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenDebugLog: () -> Unit
+    isGuestMode: Boolean,
+    onAddAccount: () -> Unit,
+    onOpenLibrary: () -> Unit,
+    onOpenVideos: () -> Unit,
+    onOpenNotebooks: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     var searchVisible by rememberSaveable { mutableStateOf(false) }
+    var filterBarVisible by rememberSaveable { mutableStateOf(false) }
+    var selectedFilter by rememberSaveable { mutableStateOf(ChatHistoryFilter.ALL) }
 
-    val filtered = remember(sessions, searchQuery) {
+    val filtered = remember(sessions, searchQuery, selectedFilter) {
         val q = searchQuery.trim()
-        val matched = if (q.isEmpty()) {
+        val byQuery = if (q.isEmpty()) {
             sessions
         } else {
             sessions.filter { it.title.contains(q, ignoreCase = true) }
         }
-        matched.sortedByDescending { it.isPinned }
+        val byFilter = when (selectedFilter) {
+            ChatHistoryFilter.ALL -> byQuery
+            ChatHistoryFilter.PINNED -> byQuery.filter { it.isPinned }
+            ChatHistoryFilter.TASKS -> byQuery.filter { it.isTaskMode }
+            ChatHistoryFilter.MEDIA -> byQuery.filter { s ->
+                s.messages.any { it.generatedImages.isNotEmpty() || it.generatedVideos.isNotEmpty() }
+            }
+            ChatHistoryFilter.CANVAS -> byQuery.filter { s ->
+                s.messages.any { it.canvasArtifact != null }
+            }
+        }
+        byFilter.sortedByDescending { it.isPinned }
     }
 
     ModalDrawerSheet(
@@ -1970,7 +2696,7 @@ private fun ChatNavigationDrawerContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Gemini",
+                        text = "Nimbus",
                         style = MaterialTheme.typography.headlineSmall.copy(
                             fontWeight = FontWeight.Medium
                         ),
@@ -2038,47 +2764,179 @@ private fun ChatNavigationDrawerContent(
                 }
 
                 DrawerMenuItem(
+                    icon = Icons.Rounded.Apps,
+                    label = "Библиотека",
+                    onClick = onOpenLibrary
+                )
+                DrawerMenuItem(
+                    icon = Icons.Rounded.Movie,
+                    label = "Видео",
+                    onClick = onOpenVideos
+                )
+                DrawerMenuItem(
                     icon = Icons.Rounded.Settings,
                     label = "Настройки",
                     onClick = onOpenSettings
                 )
-                DrawerMenuItem(
-                    icon = Icons.Rounded.BugReport,
-                    label = "Сетевой лог",
-                    onClick = onOpenDebugLog
-                )
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 8.dp, end = 2.dp, bottom = 6.dp),
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable(onClick = onOpenNotebooks)
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Book,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Блокноты",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                if (isGuestMode) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(onClick = onAddAccount)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PersonAdd,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Гостевой режим",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "Войти в аккаунт Google",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, end = 2.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Все",
+                        text = if (selectedFilter == ChatHistoryFilter.ALL) "Все" else selectedFilter.label,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    IconButton(
-                        onClick = onSyncChats,
-                        enabled = !isSyncing,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        if (isSyncing) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { filterBarVisible = !filterBarVisible },
+                            modifier = Modifier.size(36.dp)
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Синхронизировать чаты",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                imageVector = Icons.Rounded.FilterList,
+                                contentDescription = "Фильтр истории",
+                                tint = if (selectedFilter != ChatHistoryFilter.ALL || filterBarVisible) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                                 modifier = Modifier.size(20.dp)
                             )
+                        }
+                        IconButton(
+                            onClick = onSyncChats,
+                            enabled = !isSyncing,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            if (isSyncing) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Синхронизировать чаты",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = filterBarVisible,
+                    enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+                    exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+                ) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(ChatHistoryFilter.entries) { filter ->
+                            val isSelected = selectedFilter == filter
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { selectedFilter = filter }
+                            ) {
+                                Text(
+                                    text = filter.label,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                    ),
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2093,7 +2951,11 @@ private fun ChatNavigationDrawerContent(
                     if (filtered.isEmpty()) {
                         item {
                             Text(
-                                text = if (searchQuery.isBlank()) "Нет сохранённых чатов" else "Ничего не найдено",
+                                text = when {
+                                    searchQuery.isNotBlank() -> "Ничего не найдено"
+                                    selectedFilter != ChatHistoryFilter.ALL -> "Нет чатов в категории «${selectedFilter.label}»"
+                                    else -> "Нет сохранённых чатов"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 18.dp)
@@ -2282,6 +3144,535 @@ private fun DrawerChatRow(
                         .background(MaterialTheme.colorScheme.primary)
                 )
             }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun GeneratedVideosList(
+    videos: List<GeneratedVideo>,
+    onOpenExternal: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        videos.forEach { video ->
+            val escapedUrl = video.url
+                .replace("&", "&amp;")
+                .replace(""", "&quot;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            val html = remember(video.url) {
+                """
+                <!DOCTYPE html>
+                <html>
+                <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <style>
+                  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+                  video { width: 100%; height: 100%; object-fit: contain; }
+                </style>
+                </head>
+                <body>
+                  <video controls playsinline preload="metadata" src="$escapedUrl"></video>
+                </body>
+                </html>
+                """.trimIndent()
+            }
+            val metaText = buildList {
+                video.durationSeconds?.let { add("${it} сек") }
+                if (video.width != null && video.height != null) {
+                    add("${video.width}x${video.height}")
+                }
+            }.joinToString(" · ")
+
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                            .background(Color.Black)
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    CookieManager.getInstance().setAcceptCookie(true)
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                    settings.apply {
+                                        javaScriptEnabled = true
+                                        mediaPlaybackRequiresUserGesture = true
+                                        domStorageEnabled = true
+                                    }
+                                    loadDataWithBaseURL("https://gemini.google.com/", html, "text/html", "UTF-8", null)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Movie,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = video.fileName.ifBlank { "Видео Veo" },
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (metaText.isNotBlank()) {
+                                    Text(
+                                        text = metaText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = { onOpenExternal(video.url) },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Открыть")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachCodeSnippetDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (fileName: String, content: String) -> Unit
+) {
+    var fileName by remember { mutableStateOf("snippet.txt") }
+    var codeText by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Прикрепить код или текст") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = fileName,
+                    onValueChange = { fileName = it },
+                    label = { Text("Имя файла") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = codeText,
+                    onValueChange = { codeText = it },
+                    label = { Text("Содержимое") },
+                    minLines = 4,
+                    maxLines = 8,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = codeText.trim().isNotEmpty(),
+                onClick = { onConfirm(fileName, codeText) }
+            ) {
+                Text("Прикрепить")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Отмена")
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NotebooksSheet(
+    notebooks: List<GeminiNotebook>,
+    isLoading: Boolean,
+    isGuestMode: Boolean,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onCreateNotebook: (String) -> Unit,
+    onOpenNotebook: (GeminiNotebook) -> Unit,
+    onSignIn: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var newTitle by remember { mutableStateOf("") }
+
+    if (showCreateDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateDialog = false },
+            title = { Text("Новый блокнот") },
+            text = {
+                OutlinedTextField(
+                    value = newTitle,
+                    onValueChange = { newTitle = it },
+                    placeholder = { Text("Название блокнота") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = newTitle.trim().isNotEmpty(),
+                    onClick = {
+                        val t = newTitle.trim()
+                        newTitle = ""
+                        showCreateDialog = false
+                        onCreateNotebook(t)
+                    }
+                ) {
+                    Text("Создать")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Блокноты",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!isGuestMode) {
+                        IconButton(onClick = { showCreateDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Создать блокнот"
+                            )
+                        }
+                        IconButton(onClick = onRefresh, enabled = !isLoading) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Обновить блокноты"
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (isGuestMode) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Блокноты Google (NotebookLM) синхронизируются с вашим аккаунтом Google.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FilledTonalButton(onClick = onSignIn, shape = RoundedCornerShape(14.dp)) {
+                            Text("Войти в аккаунт")
+                        }
+                    }
+                }
+            } else if (isLoading && notebooks.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GeminiOfficialSparkle(size = 28.dp, isAnimating = true)
+                }
+            } else if (notebooks.isEmpty()) {
+                Text(
+                    text = "Блокнотов пока нет. Нажмите +, чтобы создать первый блокнот на сервере Google.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp)
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(notebooks.size) { idx ->
+                        val nb = notebooks[idx]
+                        val shape = when {
+                            notebooks.size == 1 -> RoundedCornerShape(22.dp)
+                            idx == 0 -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                            idx == notebooks.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 22.dp, bottomEnd = 22.dp)
+                            else -> RoundedCornerShape(6.dp)
+                        }
+                        Surface(
+                            shape = shape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .clickable { onOpenNotebook(nb) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Book,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = nb.title,
+                                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Источников: ${nb.sourceCount}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInNew,
+                                    contentDescription = "Открыть",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MediaLibrarySheet(
+    sessions: List<ChatSession>,
+    imageLoader: ImageLoader,
+    videosOnly: Boolean,
+    onDismiss: () -> Unit,
+    onImageClick: (GeneratedImage) -> Unit,
+    onVideoClick: (GeneratedVideo) -> Unit,
+    onStartCreateVideo: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val allVideos = remember(sessions) {
+        sessions.flatMap { s -> s.messages.flatMap { it.generatedVideos } }
+            .distinctBy { it.url }
+    }
+    val allImages = remember(sessions, videosOnly) {
+        if (videosOnly) emptyList() else sessions.flatMap { s -> s.messages.flatMap { it.generatedImages } }
+            .distinctBy { it.url }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (videosOnly) "Видео (Veo)" else "Библиотека медиа",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+                FilledTonalButton(
+                    onClick = onStartCreateVideo,
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Создать видео")
+                }
+            }
+
+            if (allVideos.isEmpty() && allImages.isEmpty()) {
+                Text(
+                    text = if (videosOnly) {
+                        "Сгенерированных видео пока нет. Нажмите «Создать видео», чтобы запустить генератор Veo."
+                    } else {
+                        "В синхронизированных чатах пока нет сгенерированных изображений и видео."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 16.dp)
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (allVideos.isNotEmpty()) {
+                        items(allVideos, key = { it.url }) { video ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable { onVideoClick(video) }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Movie,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = video.fileName.ifBlank { "Видео Veo" },
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = video.mimeType,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.OpenInNew,
+                                        contentDescription = "Открыть видео",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (allImages.isNotEmpty()) {
+                        items(allImages.chunked(2)) { rowImgs ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowImgs.forEach { img ->
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(LocalContext.current)
+                                            .data(img.url)
+                                            .crossfade(true)
+                                            .build(),
+                                        imageLoader = imageLoader,
+                                        contentDescription = img.alt,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .aspectRatio(1f)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                            .clickable { onImageClick(img) }
+                                    )
+                                }
+                                if (rowImgs.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
         }
     }
 }

@@ -134,7 +134,8 @@ class MainActivity : ComponentActivity() {
                                     canNavigateBack = uiState.canNavigateBackFromAuth,
                                     onNavigateBack = viewModel::navigateBack,
                                     onCookiesCaptured = viewModel::onCookiesCaptured,
-                                    onImportRawCookies = viewModel::importRawCookies
+                                    onImportRawCookies = viewModel::importRawCookies,
+                                    onContinueAsGuest = viewModel::enterGuestMode
                                 )
                             }
 
@@ -164,7 +165,16 @@ class MainActivity : ComponentActivity() {
                                     onReplyToMessage = viewModel::startReplyTo,
                                     onCancelReply = viewModel::cancelReply,
                                     onEditUserMessage = viewModel::startEditUserMessage,
-                                    onCancelEditUserMessage = viewModel::cancelEditUserMessage
+                                    onCancelEditUserMessage = viewModel::cancelEditUserMessage,
+                                    onQuoteText = viewModel::startReplyWithQuote,
+                                    onSwitchAccount = viewModel::switchToAccount,
+                                    onAddAccount = viewModel::openAuthForAccountSwitch,
+                                    onRemoveAccount = viewModel::removeAccount,
+                                    onEnterGuestMode = viewModel::enterGuestMode,
+                                    onTakePhotoBitmap = viewModel::addCameraBitmapAttachment,
+                                    onAttachCodeSnippet = viewModel::addCodeSnippetAttachment,
+                                    onRefreshNotebooks = viewModel::refreshNotebooks,
+                                    onCreateNotebook = viewModel::createNotebook
                                 )
                             }
 

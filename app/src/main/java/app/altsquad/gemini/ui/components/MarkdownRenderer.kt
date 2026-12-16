@@ -35,7 +35,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import android.content.ClipData
+import android.content.Context
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.TextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -60,13 +72,24 @@ private sealed interface MarkdownBlock {
 @Composable
 fun MarkdownRenderer(
     content: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onQuoteSelected: ((String) -> Unit)? = null
 ) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
     val codeBackground = MaterialTheme.colorScheme.surfaceContainerHighest
     val codeForeground = MaterialTheme.colorScheme.onSurface
     val linkColor = MaterialTheme.colorScheme.primary
+    val view = LocalView.current
+    val defaultToolbar = LocalTextToolbar.current
+    val customToolbar = remember(view, onQuoteSelected) {
+        if (onQuoteSelected != null) {
+            QuoteSelectionTextToolbar(view = view, onQuoteSelected = onQuoteSelected)
+        } else {
+            defaultToolbar
+        }
+    }
 
+    CompositionLocalProvider(LocalTextToolbar provides customToolbar) {
     SelectionContainer(modifier = modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -200,6 +223,104 @@ fun MarkdownRenderer(
                 }
             }
         }
+    }
+    }
+}
+
+private class QuoteSelectionTextToolbar(
+    private val view: View,
+    private val onQuoteSelected: (String) -> Unit
+) : TextToolbar {
+    private var actionMode: ActionMode? = null
+    override var status: TextToolbarStatus = TextToolbarStatus.Hidden
+        private set
+
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?
+    ) {
+        actionMode?.finish()
+        val callback = object : ActionMode.Callback2() {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                if (onCopyRequested != null) {
+                    menu.add(0, MENU_QUOTE_NIMBUS, 0, "Цитировать в Nimbus")
+                        .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    menu.add(0, MENU_COPY, 1, android.R.string.copy)
+                        .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                }
+                if (onSelectAllRequested != null) {
+                    menu.add(0, MENU_SELECT_ALL, 2, android.R.string.selectAll)
+                        .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                }
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                return when (item.itemId) {
+                    MENU_QUOTE_NIMBUS -> {
+                        val cm = view.context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        val previousClip: ClipData? = runCatching { cm?.primaryClip }.getOrNull()
+                        onCopyRequested?.invoke()
+                        val selectedText = runCatching {
+                            cm?.primaryClip?.getItemAt(0)?.coerceToText(view.context)?.toString()
+                        }.getOrNull()?.trim().orEmpty()
+                        if (previousClip != null && cm != null) {
+                            runCatching { cm.setPrimaryClip(previousClip) }
+                        }
+                        if (selectedText.isNotEmpty()) {
+                            onQuoteSelected(selectedText)
+                        }
+                        mode.finish()
+                        true
+                    }
+                    MENU_COPY -> {
+                        onCopyRequested?.invoke()
+                        mode.finish()
+                        true
+                    }
+                    MENU_SELECT_ALL -> {
+                        onSelectAllRequested?.invoke()
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {
+                if (actionMode === mode) {
+                    actionMode = null
+                    status = TextToolbarStatus.Hidden
+                }
+            }
+
+            override fun onGetContentRect(mode: ActionMode, view: View, outRect: android.graphics.Rect) {
+                outRect.set(
+                    rect.left.toInt(),
+                    rect.top.toInt(),
+                    rect.right.toInt(),
+                    rect.bottom.toInt()
+                )
+            }
+        }
+        status = TextToolbarStatus.Shown
+        actionMode = view.startActionMode(callback, ActionMode.TYPE_FLOATING)
+    }
+
+    override fun hide() {
+        status = TextToolbarStatus.Hidden
+        actionMode?.finish()
+        actionMode = null
+    }
+
+    companion object {
+        private const val MENU_QUOTE_NIMBUS = 1001
+        private const val MENU_COPY = 1002
+        private const val MENU_SELECT_ALL = 1003
     }
 }
 

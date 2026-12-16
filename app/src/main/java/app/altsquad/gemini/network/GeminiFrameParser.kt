@@ -2,6 +2,8 @@ package app.altsquad.gemini.network
 
 import app.altsquad.gemini.data.CanvasArtifact
 import app.altsquad.gemini.data.GeneratedImage
+import app.altsquad.gemini.data.GeneratedVideo
+import app.altsquad.gemini.data.TaskStep
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -210,9 +212,12 @@ internal object GeminiFrameParser {
             ?: return null
 
         val meta = payload.arrAt(1)
-        val asyncStatusNode = payload.arrAt(6)?.arrAt(12)?.arrAt(4)
-        val isAsyncTaskRunning = asyncStatusNode?.intAt(0) == 4
+        val progressNode = payload.arrAt(6)
+        val asyncStatusNode = progressNode?.arrAt(12)?.arrAt(4)
+        val isVideoGenProgress = progressNode?.arrAt(1)?.strAt(0).equals("video_generation", ignoreCase = true)
+        val isAsyncTaskRunning = asyncStatusNode?.intAt(0) == 4 || isVideoGenProgress
         val asyncCid = asyncStatusNode?.strAt(1)?.takeIf { it.isNotBlank() }
+        val streamTaskStatus = extractStreamTaskStatus(progressNode)
 
         val cid = meta?.strAt(0)?.takeIf { it.isNotBlank() } ?: asyncCid
         val rid = meta?.strAt(1)?.takeIf { it.isNotBlank() }
@@ -228,7 +233,8 @@ internal object GeminiFrameParser {
             rid == null &&
             contextToken == null &&
             controlToken == null &&
-            !isAsyncTaskRunning
+            !isAsyncTaskRunning &&
+            streamTaskStatus == null
         ) {
             return null
         }
@@ -243,7 +249,11 @@ internal object GeminiFrameParser {
             controlToken = controlToken,
             isAsyncTaskRunning = isAsyncTaskRunning,
             generatedImages = parsedCandidate?.generatedImages.orEmpty(),
+            generatedVideos = parsedCandidate?.generatedVideos.orEmpty(),
             canvasArtifact = parsedCandidate?.canvasArtifact,
+            taskStatus = streamTaskStatus ?: parsedCandidate?.taskStatus,
+            taskSteps = parsedCandidate?.taskSteps.orEmpty(),
+            browserUrl = parsedCandidate?.browserUrl,
             isComplete = parsedCandidate?.isComplete == true
         )
     }
@@ -265,22 +275,291 @@ internal object GeminiFrameParser {
 
         val richContent = candidate.getOrNull(12)
         val images = extractImages(richContent)
+        val videos = extractVideos(richContent)
+        val taskExtraction = extractTaskStepsAndBrowser(candidate, richContent)
+        var resolvedText = cleanedText
+        if (resolvedText.length < 120) {
+            val docReport = extractCandidateDocumentMarkdown(candidate)
+            if (!docReport.isNullOrBlank() && docReport.length > resolvedText.length) {
+                resolvedText = if (resolvedText.isBlank()) docReport else "$resolvedText\n\n$docReport"
+            }
+        }
         val canvasArtifact = extractCanvasArtifact(
             richContent = richContent,
             candidate = candidate,
             rawText = rawText,
-            cleanedText = cleanedText,
+            cleanedText = resolvedText,
             thoughts = thoughts
         )
 
         return ParsedCandidate(
             rcid = rcid,
-            text = cleanedText,
+            text = resolvedText,
             thoughts = thoughts,
             generatedImages = images,
+            generatedVideos = videos,
             canvasArtifact = canvasArtifact,
+            taskStatus = taskExtraction.status,
+            taskSteps = taskExtraction.steps,
+            browserUrl = taskExtraction.browserUrl,
             isComplete = isComplete
         )
+    }
+
+
+    private fun extractVideos(richContent: JsonElement?): List<GeneratedVideo> {
+        if (richContent == null || richContent is JsonNull) return emptyList()
+        val found = mutableListOf<GeneratedVideo>()
+        val seenUrls = linkedSetOf<String>()
+
+        fun addVideo(
+            url: String?,
+            mimeType: String? = null,
+            fileName: String? = null,
+            durationSeconds: Int? = null,
+            width: Int? = null,
+            height: Int? = null
+        ) {
+            val clean = url?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: return
+            if (!seenUrls.add(clean)) return
+            found.add(
+                GeneratedVideo(
+                    url = clean,
+                    mimeType = mimeType?.takeIf { it.isNotBlank() } ?: "video/mp4",
+                    fileName = fileName?.takeIf { it.isNotBlank() } ?: "video.mp4",
+                    durationSeconds = durationSeconds,
+                    width = width,
+                    height = height
+                )
+            )
+        }
+
+        // Official Veo video payload: candidate[12] sparse key "60" -> [0][0][0][0]
+        // [2] = fileName, [7][1] = downloadUrl, [11] = mimeType, [17] = [[seconds], width, height]
+        val card60 = sparseField(richContent, arrayIndex = 59, objectKey = "60")
+        val videoRoot = (card60 as? JsonArray)?.arrAt(0)?.arrAt(0)?.arrAt(0)
+        if (videoRoot != null) {
+            for (itemEl in videoRoot) {
+                val item = itemEl as? JsonArray ?: continue
+                val fileName = item.strAt(2)
+                val downloadUrl = item.arrAt(7)?.strAt(1) ?: item.arrAt(7)?.strAt(0)
+                val mime = item.strAt(11)
+                val meta17 = item.arrAt(17)
+                val duration = meta17?.arrAt(0)?.intAt(0) ?: meta17?.intAt(0)
+                val width = meta17?.intAt(1)
+                val height = meta17?.intAt(2)
+                if (!downloadUrl.isNullOrBlank()) {
+                    addVideo(
+                        url = downloadUrl,
+                        mimeType = mime,
+                        fileName = fileName,
+                        durationSeconds = duration,
+                        width = width,
+                        height = height
+                    )
+                }
+            }
+        }
+
+        if (found.isEmpty()) {
+            fun scanElement(el: JsonElement, depth: Int) {
+                if (depth > 16 || found.size >= 4) return
+                when (el) {
+                    is JsonPrimitive -> {
+                        val s = el.contentOrNull?.trim().orEmpty()
+                        if (s.startsWith("https://") &&
+                            s.contains("usercontent.google.com/download", ignoreCase = true) &&
+                            (s.contains("video", ignoreCase = true) || s.contains(".mp4", ignoreCase = true))
+                        ) {
+                            addVideo(url = s)
+                        }
+                    }
+                    is JsonArray -> el.forEach { scanElement(it, depth + 1) }
+                    is JsonObject -> el.values.forEach { scanElement(it, depth + 1) }
+                }
+            }
+            scanElement(richContent, 0)
+        }
+
+        return found
+    }
+
+    private data class TaskExtractionResult(
+        val status: String? = null,
+        val steps: List<TaskStep> = emptyList(),
+        val browserUrl: String? = null
+    )
+
+    private fun extractStreamTaskStatus(progressNode: JsonArray?): String? {
+        if (progressNode == null) return null
+        val direct = progressNode.strAt(0)?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("http") }
+        if (direct != null) return direct
+        val toolNode = progressNode.arrAt(1)
+        val toolLabel = toolNode?.arrAt(1)?.strAt(2)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: toolNode?.strAt(0)?.trim()?.takeIf { it.isNotEmpty() }
+        if (toolLabel != null) return toolLabel
+        return null
+    }
+
+    private fun extractCandidateDocumentMarkdown(candidate: JsonArray): String? {
+        val docs = candidate.arrAt(30) ?: return null
+        for (docEl in docs) {
+            val doc = docEl as? JsonArray ?: continue
+            val content = doc.strAt(4)?.trim()
+            if (!content.isNullOrEmpty() && content.length > 100 && !content.startsWith("```")) {
+                return content
+            }
+        }
+        return null
+    }
+
+    private fun extractTaskStepsAndBrowser(
+        candidate: JsonArray,
+        richContent: JsonElement?
+    ): TaskExtractionResult {
+        val steps = mutableListOf<TaskStep>()
+        val seenKeys = linkedSetOf<String>()
+        var detectedStatus: String? = null
+        var detectedBrowserUrl: String? = null
+
+        fun addStep(title: String, url: String? = null, status: String = "") {
+            val cleanTitle = title.trim()
+            val cleanUrl = url?.trim()?.takeIf {
+                (it.startsWith("https://") || it.startsWith("http://")) &&
+                    !it.contains("googleusercontent.com", ignoreCase = true)
+            }
+            if (cleanTitle.isEmpty() && cleanUrl == null) return
+            val key = "${cleanTitle.lowercase()}|${cleanUrl.orEmpty()}"
+            if (!seenKeys.add(key)) return
+            if (cleanUrl != null && detectedBrowserUrl == null) {
+                detectedBrowserUrl = cleanUrl
+            }
+            steps.add(
+                TaskStep(
+                    title = cleanTitle.ifEmpty { cleanUrl ?: "Шаг задачи" },
+                    url = cleanUrl,
+                    status = status.trim()
+                )
+            )
+        }
+
+        // 1. Structured Deep Research / Task step cards (sparse keys "58" and "56")
+        if (richContent != null && richContent !is JsonNull) {
+            val card58 = sparseField(richContent, arrayIndex = 57, objectKey = "58")
+            val stepList58 = (card58 as? JsonArray)?.arrAt(1)?.arrAt(4)?.arrAt(2)
+            if (stepList58 != null) {
+                for (stepEl in stepList58) {
+                    val stepArr = stepEl as? JsonArray ?: continue
+                    val info = stepArr.arrAt(4) ?: continue
+                    val stepLabel = info.strAt(1).orEmpty()
+                    if (stepLabel.isNotBlank() && detectedStatus == null) {
+                        detectedStatus = stepLabel
+                    }
+                    val sources = info.arrAt(2)
+                    if (sources != null && sources.isNotEmpty()) {
+                        for (srcEl in sources) {
+                            val src = srcEl as? JsonArray ?: continue
+                            val url = src.strAt(1)
+                            val title = src.strAt(2) ?: stepLabel
+                            addStep(title = title, url = url, status = stepLabel)
+                        }
+                    } else if (stepLabel.isNotBlank()) {
+                        addStep(title = stepLabel)
+                    }
+                }
+            }
+
+            val card56 = sparseField(richContent, arrayIndex = 55, objectKey = "56") as? JsonArray
+            if (card56 != null) {
+                val planTitle = card56.strAt(0)
+                if (!planTitle.isNullOrBlank() && detectedStatus == null) {
+                    detectedStatus = planTitle
+                }
+                val planItems = card56.arrAt(1)
+                if (planItems != null) {
+                    for (itemEl in planItems) {
+                        val item = itemEl as? JsonArray ?: continue
+                        val label = item.strAt(1) ?: continue
+                        addStep(title = label)
+                    }
+                }
+            }
+
+            // 2. Citations / browser visited pages in candidate[2][1]
+            val citationGroups = candidate.arrAt(2)?.arrAt(1)
+            if (citationGroups != null) {
+                for (groupEl in citationGroups) {
+                    val group = groupEl as? JsonArray ?: continue
+                    val entries = group.arrAt(2) ?: continue
+                    for (entryEl in entries) {
+                        val entry = entryEl as? JsonArray ?: continue
+                        val url = entry.strAt(0) ?: continue
+                        val title = entry.strAt(1) ?: entry.strAt(6) ?: url
+                        addStep(title = title, url = url, status = "Браузер")
+                    }
+                }
+            }
+
+            // 3. Generic scan of richContent for browser/agent visited URLs (max 12)
+            if (steps.isEmpty()) {
+                collectBrowserSteps(richContent, maxItems = 12) { title, url ->
+                    addStep(title = title, url = url, status = "Браузер")
+                }
+            }
+        }
+
+        return TaskExtractionResult(
+            status = detectedStatus,
+            steps = steps.take(20),
+            browserUrl = detectedBrowserUrl
+        )
+    }
+
+    private fun collectBrowserSteps(
+        element: JsonElement,
+        maxItems: Int,
+        onFound: (String, String) -> Unit
+    ) {
+        var count = 0
+        fun walk(el: JsonElement) {
+            if (count >= maxItems) return
+            when (el) {
+                is JsonArray -> {
+                    var url: String? = null
+                    var title: String? = null
+                    for (child in el) {
+                        val s = (child as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
+                        if (url == null && (s.startsWith("https://") || s.startsWith("http://")) &&
+                            !s.contains("googleusercontent.com", ignoreCase = true) &&
+                            !s.contains("gstatic.com", ignoreCase = true) &&
+                            !s.endsWith(".png", ignoreCase = true) &&
+                            !s.endsWith(".jpg", ignoreCase = true) &&
+                            !s.endsWith(".webp", ignoreCase = true)
+                        ) {
+                            url = s
+                        } else if (title == null && s.length in 3..140 && !s.startsWith("http")) {
+                            title = s
+                        }
+                    }
+                    if (url != null) {
+                        onFound(title ?: url, url)
+                        count++
+                    }
+                    for (child in el) {
+                        if (count >= maxItems) break
+                        walk(child)
+                    }
+                }
+                is JsonObject -> {
+                    for (v in el.values) {
+                        if (count >= maxItems) break
+                        walk(v)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        walk(element)
     }
 
     private fun cleanMessageText(rawText: String): String {

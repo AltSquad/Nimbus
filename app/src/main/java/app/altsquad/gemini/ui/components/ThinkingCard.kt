@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -70,10 +71,19 @@ fun ThinkingCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                GeminiSparkle(
-                    size = 18.dp,
-                    isAnimating = isStreaming
-                )
+                if (isStreaming) {
+                    GeminiOfficialSparkle(
+                        size = 18.dp,
+                        isAnimating = true
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Psychology,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
                 Text(
                     text = if (isStreaming) "Думаю..." else "Размышления",
                     style = MaterialTheme.typography.titleSmall,

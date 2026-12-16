@@ -58,7 +58,9 @@ class VaultCookieJar(private val cookieVault: CookieVault) : CookieJar {
             inMemoryCookies[name] = value
             val domainBucket = hostCookies.computeIfAbsent(cookieDomain) { ConcurrentHashMap() }
             domainBucket[name] = cookie
-            cookieVault.updateCookie(name, value)
+            if (!cookieVault.isGuestMode()) {
+                cookieVault.updateCookie(name, value)
+            }
         }
     }
 
