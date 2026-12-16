@@ -1379,7 +1379,7 @@ private fun GeneratedImagesGrid(
 private fun buildContainedImageHtml(url: String): String {
     val escapedUrl = url
         .replace("&", "&amp;")
-        .replace(""", "&quot;")
+        .replace("\"", "&quot;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     return """
