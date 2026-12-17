@@ -174,6 +174,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<GeminiUiState> = _uiState.asStateFlow()
 
     private var streamingJob: Job? = null
+    private var taskPollJob: Job? = null
     private var activeControlToken: String? = null
     private var activeStreamCid: String? = null
     private var activeStreamRid: String? = null
@@ -880,6 +881,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createNewChat() {
+        taskPollJob?.cancel()
+        taskPollJob = null
         stopGeneration()
         stashCurrentDraft(_uiState.value)
         val currentSettings = _uiState.value.settings
@@ -949,6 +952,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectChat(sessionId: String) {
+        taskPollJob?.cancel()
+        taskPollJob = null
         val isSameActive = !_uiState.value.isTemporaryChat && _uiState.value.activeSessionId == sessionId
         val targetPreview = _uiState.value.sessions.firstOrNull { it.id == sessionId }
         if (!isSameActive) {
@@ -2213,8 +2218,62 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
+                val activeAfterStream = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                val finalAssistantMsg = activeAfterStream?.messages?.firstOrNull { it.id == assistantMessageId }
+                val lowText = finalAssistantMsg?.text.orEmpty().lowercase()
+                val lowThoughts = finalAssistantMsg?.thoughts.orEmpty().lowercase()
+                val mentionsSubagents = lowText.contains("субагент") || lowText.contains("subagent") ||
+                    lowThoughts.contains("субагент") || lowThoughts.contains("subagent")
+                val hasSubagentSteps = finalAssistantMsg?.taskSteps?.any { it.isSubagent } == true
+                val shouldPollBackgroundTask = (stateSnapshot.isTaskMode || activeAfterStream?.isTaskMode == true) &&
+                    !activeAfterStream?.cid.isNullOrBlank() &&
+                    (hasSubagentSteps || mentionsSubagents)
+
                 updateMessage(sessionId, assistantMessageId) { msg ->
-                    msg.copy(isStreaming = false)
+                    val nextSteps = if (shouldPollBackgroundTask) {
+                        val existingSubs = msg.taskSteps.filter { it.isSubagent }
+                        if (existingSubs.isNotEmpty()) {
+                            msg.taskSteps.map { step ->
+                                if (step.isSubagent) step.copy(isRunning = true) else step.copy(isRunning = false)
+                            }
+                        } else if (mentionsSubagents) {
+                            val inferredCount = when {
+                                Regex("(?:двух|2|двое)\s+субагент").containsMatchIn(lowText) -> 2
+                                Regex("(?:тр[её]х|3|трое)\s+субагент").containsMatchIn(lowText) -> 3
+                                Regex("(?:четыр[её]х|4)\s+субагент").containsMatchIn(lowText) -> 4
+                                else -> 1
+                            }
+                            msg.taskSteps + (1..inferredCount).map { idx ->
+                                TaskStep(
+                                    title = if (inferredCount == 1) "Фоновый субагент" else "Субагент $idx",
+                                    status = "Работает",
+                                    isSubagent = true,
+                                    isRunning = true
+                                )
+                            }
+                        } else {
+                            msg.taskSteps
+                        }
+                    } else {
+                        msg.taskSteps.map { it.copy(isRunning = false) }
+                    }
+                    msg.copy(
+                        isStreaming = false,
+                        taskSteps = nextSteps
+                    )
+                }
+
+                if (shouldPollBackgroundTask) {
+                    val pollCid = activeAfterStream?.cid
+                    val baselineCount = activeAfterStream?.messages?.size ?: 0
+                    if (!pollCid.isNullOrBlank()) {
+                        startTaskBackgroundPolling(
+                            sessionId = sessionId,
+                            cid = pollCid,
+                            assistantMessageId = assistantMessageId,
+                            baselineMessageCount = baselineCount
+                        )
+                    }
                 }
                 if (cookieVault.hasSession()) {
                     refreshUsageLimits()
@@ -2274,6 +2333,68 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun startTaskBackgroundPolling(
+        sessionId: String,
+        cid: String,
+        assistantMessageId: String,
+        baselineMessageCount: Int
+    ) {
+        taskPollJob?.cancel()
+        taskPollJob = viewModelScope.launch {
+            repeat(36) {
+                kotlinx.coroutines.delay(5_000L)
+                val currentSession = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return@launch
+                if (_uiState.value.activeSessionId != sessionId) return@launch
+
+                val remoteMessages = webClient.loadChatHistory(cid, limit = 60).getOrNull() ?: return@repeat
+                if (remoteMessages.size > baselineMessageCount) {
+                    val updated = remoteMessages.map { m ->
+                        if (m.taskSteps.any { it.isRunning }) {
+                            m.copy(taskSteps = m.taskSteps.map { it.copy(isRunning = false) })
+                        } else {
+                            m
+                        }
+                    }
+                    updateSession(sessionId) { session ->
+                        session.copy(
+                            messages = updated,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    }
+                    if (!_uiState.value.isTemporaryChat && _uiState.value.settings.saveHistory) {
+                        persistSessions()
+                    }
+                    return@launch
+                }
+
+                val latestRemoteAssistant = remoteMessages.lastOrNull { !it.isUser }
+                if (latestRemoteAssistant != null) {
+                    val remoteSubagents = latestRemoteAssistant.taskSteps.filter { it.isSubagent }
+                    if (remoteSubagents.isNotEmpty() || !latestRemoteAssistant.browserUrl.isNullOrBlank()) {
+                        updateMessage(sessionId, assistantMessageId) { msg ->
+                            val mergedSteps = if (remoteSubagents.isNotEmpty()) {
+                                val nonSubs = msg.taskSteps.filterNot { it.isSubagent }
+                                nonSubs + remoteSubagents.map { it.copy(isRunning = true) }
+                            } else {
+                                msg.taskSteps
+                            }
+                            msg.copy(
+                                taskSteps = mergedSteps,
+                                taskStatus = latestRemoteAssistant.taskStatus ?: msg.taskStatus,
+                                browserUrl = latestRemoteAssistant.browserUrl ?: msg.browserUrl,
+                                browserScreenshotUrl = latestRemoteAssistant.browserScreenshotUrl ?: msg.browserScreenshotUrl
+                            )
+                        }
+                    }
+                }
+            }
+            // Polling window elapsed: mark subagents completed
+            updateMessage(sessionId, assistantMessageId) { msg ->
+                msg.copy(taskSteps = msg.taskSteps.map { it.copy(isRunning = false) })
+            }
+        }
+    }
+
     fun stopGeneration() {
         val token = activeControlToken
         val active = _uiState.value.activeSession
@@ -2285,6 +2406,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
         streamingJob?.cancel()
         streamingJob = null
+        taskPollJob?.cancel()
+        taskPollJob = null
 
         if (!token.isNullOrBlank() && !cid.isNullOrBlank() && !rid.isNullOrBlank()) {
             viewModelScope.launch {

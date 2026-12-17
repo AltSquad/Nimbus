@@ -182,7 +182,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         mapsEnabled = settings.mapsEnabled,
                         onDismiss = { hide() },
                         onLaunchMain = { prompt, toolMode, action, attachScreenshot, cid, title ->
-                            launchMainFromAssistant(
+                            val mainIntent = buildMainAssistantIntent(
                                 context = context,
                                 prompt = prompt,
                                 toolMode = toolMode,
@@ -191,6 +191,13 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                                 conversationCid = cid,
                                 conversationTitle = title
                             )
+                            val started = runCatching {
+                                startAssistantActivity(mainIntent)
+                                true
+                            }.getOrDefault(false)
+                            if (!started) {
+                                runCatching { context.startActivity(mainIntent) }
+                            }
                             hide()
                         }
                     )

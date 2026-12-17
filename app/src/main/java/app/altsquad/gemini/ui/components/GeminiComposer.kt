@@ -89,7 +89,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
-import androidx.compose.material.icons.outlined.AddToDrive
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Book
@@ -120,7 +119,6 @@ import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
-import androidx.compose.material.icons.rounded.AddToDrive
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MusicNote
@@ -151,6 +149,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -1231,7 +1232,7 @@ fun NimbusAttachSheetContent(
             }
             item {
                 AttachSquircleTile(
-                    icon = Icons.Outlined.AddToDrive,
+                    icon = DriveExportIcon,
                     label = "Диск",
                     onClick = onPickDrive,
                     modifier = Modifier.width(112.dp).height(112.dp)
@@ -1907,4 +1908,82 @@ private fun MentionSuggestionsCard(
             }
         }
     }
+}
+
+
+/**
+ * Material Symbols Outlined "drive_export" (24x24 viewport) matching 8618.png:
+ * rounded Google Drive triangle with diagonal export arrow in bottom-right corner.
+ */
+private val DriveExportIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "DriveExport",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        path(
+            fill = SolidColor(Color.Black),
+            stroke = null
+        ) {
+            // Bottom-right diagonal export arrow (pointing up-right)
+            moveTo(16.9f, 22.5f)
+            lineTo(15.5f, 21.1f)
+            lineTo(18.6f, 18.0f)
+            horizontalLineTo(16.0f)
+            verticalLineTo(16.0f)
+            horizontalLineTo(22.0f)
+            verticalLineTo(22.0f)
+            horizontalLineTo(20.0f)
+            verticalLineTo(19.4f)
+            lineTo(16.9f, 22.5f)
+            close()
+
+            // Rounded Google Drive triangle body with cut-out for export arrow
+            moveTo(6.5f, 20.5f)
+            quadTo(5.125f, 20.5f, 4.1f, 19.65f)
+            quadTo(3.075f, 18.8f, 2.725f, 17.45f)
+            quadTo(2.45f, 16.4f, 2.675f, 15.35f)
+            quadTo(2.9f, 14.3f, 3.45f, 13.35f)
+            lineTo(8.55f, 4.5f)
+            quadTo(9.125f, 3.5f, 10.075f, 2.975f)
+            quadTo(11.025f, 2.45f, 12.1f, 2.45f)
+            quadTo(13.175f, 2.45f, 14.125f, 2.975f)
+            quadTo(15.075f, 3.5f, 15.65f, 4.5f)
+            lineTo(20.1f, 12.2f)
+            lineTo(18.35f, 13.2f)
+            lineTo(16.85f, 10.6f)
+            horizontalLineTo(11.35f)
+            lineTo(13.5f, 14.35f)
+            lineTo(14.0f, 14.0f)
+            verticalLineTo(16.3f)
+            lineTo(12.2f, 19.4f)
+            lineTo(11.55f, 20.5f)
+            horizontalLineTo(6.5f)
+            close()
+
+            // Upper inner triangle cutout
+            moveTo(10.2f, 8.6f)
+            horizontalLineTo(15.7f)
+            lineTo(13.9f, 5.5f)
+            quadTo(13.6f, 4.975f, 13.125f, 4.7125f)
+            quadTo(12.65f, 4.45f, 12.1f, 4.45f)
+            quadTo(11.55f, 4.45f, 11.075f, 4.7125f)
+            quadTo(10.6f, 4.975f, 10.3f, 5.5f)
+            lineTo(10.2f, 8.6f)
+            close()
+
+            // Lower-left inner triangle cutout
+            moveTo(6.5f, 18.5f)
+            horizontalLineTo(10.4f)
+            lineTo(12.35f, 15.1f)
+            lineTo(8.55f, 8.55f)
+            lineTo(5.2f, 14.35f)
+            quadTo(4.75f, 15.15f, 4.65f, 16.05f)
+            quadTo(4.55f, 16.95f, 5.05f, 17.725f)
+            quadTo(5.55f, 18.5f, 6.5f, 18.5f)
+            close()
+        }
+    }.build()
 }

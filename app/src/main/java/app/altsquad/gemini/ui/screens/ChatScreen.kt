@@ -28,7 +28,14 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebSettings
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
+import androidx.compose.ui.draw.rotate
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -456,6 +463,7 @@ fun ChatScreen(
     var showAttachCodeDialog by remember { mutableStateOf(false) }
     var showDrivePickerDialog by remember { mutableStateOf(false) }
     var activeBrowserUrl by remember { mutableStateOf<String?>(null) }
+    var showTaskOverviewSheet by remember { mutableStateOf(false) }
     var contextMenuSession by remember { mutableStateOf<ChatSession?>(null) }
     var chatPendingRename by remember { mutableStateOf<ChatSession?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -700,6 +708,24 @@ fun ChatScreen(
         TaskBrowserDialog(
             initialUrl = activeBrowserUrl!!,
             onDismiss = { activeBrowserUrl = null }
+        )
+    }
+
+    if (showTaskOverviewSheet) {
+        val allTaskSteps = remember(activeMessages) {
+            activeMessages.flatMap { it.taskSteps }
+        }
+        val anyStreaming = remember(activeMessages) {
+            activeMessages.any { it.isStreaming }
+        }
+        TaskOverviewSheet(
+            steps = allTaskSteps,
+            isStreaming = anyStreaming,
+            onOpenBrowser = { url ->
+                showTaskOverviewSheet = false
+                activeBrowserUrl = url
+            },
+            onDismiss = { showTaskOverviewSheet = false }
         )
     }
 
@@ -1218,6 +1244,23 @@ fun ChatScreen(
                                     }
                                 },
                                 actions = {
+                                    val hasChatTaskSteps = remember(activeMessages) {
+                                        activeMessages.any { it.taskSteps.isNotEmpty() }
+                                    }
+                                    if (hasChatTaskSteps) {
+                                        IconButton(
+                                            onClick = {
+                                                NimbusHaptics.tick(context)
+                                                showTaskOverviewSheet = true
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Checklist,
+                                                contentDescription = "Задачи и субагенты",
+                                                tint = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
                                     // Compact circular active-mode badges to the left of thinking level button
                                     if (effectiveTaskMode && activeMessages.isNotEmpty() && uiState.selectedToolMode == null) {
                                         Surface(
@@ -2343,10 +2386,28 @@ private fun TaskBrowserDialog(
     initialUrl: String,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
+    val activityContext = LocalContext.current
     var currentUrl by remember(initialUrl) { mutableStateOf(initialUrl) }
     var isLoading by remember(initialUrl) { mutableStateOf(true) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var loadError by remember(initialUrl) { mutableStateOf<String?>(null) }
+    var webViewRef by remember(initialUrl) { mutableStateOf<WebView?>(null) }
+    var reloadToken by remember(initialUrl) { mutableIntStateOf(0) }
+
+    DisposableEffect(initialUrl, reloadToken) {
+        onDispose {
+            runCatching {
+                webViewRef?.apply {
+                    stopLoading()
+                    webChromeClient = null
+                    webViewClient = WebViewClient()
+                    loadUrl("about:blank")
+                    (parent as? ViewGroup)?.removeView(this)
+                    destroy()
+                }
+            }
+            webViewRef = null
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -2390,7 +2451,17 @@ private fun TaskBrowserDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = { webViewRef?.reload() }) {
+                    IconButton(
+                        onClick = {
+                            if (loadError != null) {
+                                loadError = null
+                                isLoading = true
+                                reloadToken++
+                            } else {
+                                runCatching { webViewRef?.reload() }
+                            }
+                        }
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Обновить"
@@ -2399,7 +2470,7 @@ private fun TaskBrowserDialog(
                     IconButton(
                         onClick = {
                             runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                                activityContext.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
                             }
                         }
                     ) {
@@ -2410,43 +2481,159 @@ private fun TaskBrowserDialog(
                     }
                 }
 
-                if (isLoading) {
+                if (isLoading && loadError == null) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
 
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                            CookieManager.getInstance().setAcceptCookie(true)
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                            settings.apply {
-                                javaScriptEnabled = true
-                                domStorageEnabled = true
-                                loadWithOverviewMode = true
-                                useWideViewPort = true
-                                builtInZoomControls = true
-                                displayZoomControls = false
-                            }
-                            webViewClient = object : WebViewClient() {
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    isLoading = false
-                                    if (!url.isNullOrBlank()) {
-                                        currentUrl = url
+                if (loadError != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                                Text(
+                                    text = loadError ?: "Не удалось открыть браузер",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            loadError = null
+                                            isLoading = true
+                                            reloadToken++
+                                        }
+                                    ) {
+                                        Text("Повторить")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            runCatching {
+                                                activityContext.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl))
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        Text("В браузере")
                                     }
                                 }
                             }
-                            webViewRef = this
-                            loadUrl(initialUrl)
                         }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                )
+                    }
+                } else {
+                    key(initialUrl, reloadToken) {
+                        AndroidView(
+                            factory = {
+                                runCatching {
+                                    WebView(activityContext).apply {
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                        runCatching {
+                                            val cm = CookieManager.getInstance()
+                                            cm.setAcceptCookie(true)
+                                            cm.setAcceptThirdPartyCookies(this, true)
+                                            cm.flush()
+                                        }
+                                        settings.apply {
+                                            javaScriptEnabled = true
+                                            domStorageEnabled = true
+                                            databaseEnabled = true
+                                            loadWithOverviewMode = true
+                                            useWideViewPort = true
+                                            builtInZoomControls = false
+                                            displayZoomControls = false
+                                            javaScriptCanOpenWindowsAutomatically = true
+                                            setSupportMultipleWindows(false)
+                                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                            userAgentString = userAgentString
+                                                .replace("; wv", "")
+                                                .replace("Version/4.0 ", "")
+                                        }
+                                        webChromeClient = object : WebChromeClient() {
+                                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                                isLoading = newProgress < 100
+                                            }
+                                        }
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(
+                                                view: WebView?,
+                                                request: WebResourceRequest?
+                                            ): Boolean {
+                                                val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                                return scheme != "http" && scheme != "https"
+                                            }
+
+                                            override fun onPageFinished(view: WebView?, url: String?) {
+                                                isLoading = false
+                                                if (!url.isNullOrBlank()) {
+                                                    currentUrl = url
+                                                }
+                                            }
+
+                                            override fun onReceivedError(
+                                                view: WebView?,
+                                                request: WebResourceRequest?,
+                                                error: WebResourceError?
+                                            ) {
+                                                if (request?.isForMainFrame == true) {
+                                                    isLoading = false
+                                                    loadError = error?.description?.toString()
+                                                        ?.takeIf { it.isNotBlank() }
+                                                        ?: "Ошибка загрузки страницы"
+                                                }
+                                            }
+
+                                            override fun onRenderProcessGone(
+                                                view: WebView?,
+                                                detail: RenderProcessGoneDetail?
+                                            ): Boolean {
+                                                runCatching {
+                                                    (view?.parent as? ViewGroup)?.removeView(view)
+                                                    view?.destroy()
+                                                }
+                                                webViewRef = null
+                                                isLoading = false
+                                                loadError = "Процесс браузера был перезапущен системой"
+                                                return true
+                                            }
+                                        }
+                                        post { webViewRef = this }
+                                        loadUrl(initialUrl)
+                                    }
+                                }.getOrElse { err ->
+                                    isLoading = false
+                                    loadError = err.message ?: "WebView недоступен на устройстве"
+                                    android.view.View(activityContext)
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        )
+                    }
+                }
             }
         }
     }
@@ -2908,21 +3095,28 @@ private fun AssistantMessageBlock(
             }
         }
 
+        val subagentSteps = remember(message.taskSteps) {
+            message.taskSteps.filter { it.isSubagent }
+        }
+        val regularTaskSteps = remember(message.taskSteps) {
+            message.taskSteps.filterNot { it.isSubagent }
+        }
+
         if (!message.thoughts.isNullOrBlank()) {
-            val hasDedicatedTaskCard = message.taskStatus != null || message.taskSteps.isNotEmpty()
+            val hasDedicatedTaskCard = message.taskStatus != null || regularTaskSteps.isNotEmpty()
             ThinkingCard(
                 thoughts = message.thoughts,
                 isStreaming = message.isStreaming && message.text.isBlank(),
                 defaultExpanded = showThoughtsByDefault,
-                taskSteps = if (hasDedicatedTaskCard) emptyList() else message.taskSteps,
+                taskSteps = if (hasDedicatedTaskCard) emptyList() else regularTaskSteps,
                 taskStatus = if (hasDedicatedTaskCard) null else message.taskStatus
             )
         }
 
-        if (message.taskStatus != null || message.taskSteps.isNotEmpty()) {
+        if (message.taskStatus != null || regularTaskSteps.isNotEmpty()) {
             TaskProgressCard(
                 status = message.taskStatus,
-                steps = message.taskSteps,
+                steps = regularTaskSteps,
                 browserUrl = message.browserUrl,
                 isStreaming = message.isStreaming,
                 onOpenBrowser = onOpenBrowser
@@ -3045,6 +3239,14 @@ private fun AssistantMessageBlock(
                 imageLoader = imageLoader,
                 httpClient = httpClient,
                 onOpenExternal = onOpenBrowser
+            )
+        }
+
+        if (subagentSteps.isNotEmpty()) {
+            SubagentsLiveStatusSection(
+                subagents = subagentSteps,
+                isStreaming = message.isStreaming,
+                onOpenBrowser = onOpenBrowser
             )
         }
 
@@ -3321,95 +3523,7 @@ private fun TaskProgressCard(
                 )
             }
 
-            val subagentSteps = remember(steps) { steps.filter { it.isSubagent } }
             val regularSteps = remember(steps) { steps.filterNot { it.isSubagent } }
-
-            if (subagentSteps.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Субагенты (${subagentSteps.size})",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    subagentSteps.forEach { agent ->
-                        var expanded by remember(agent.title, agent.subagentId) { mutableStateOf(false) }
-                        Surface(
-                            onClick = { expanded = !expanded },
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    if (agent.isRunning && isStreaming) {
-                                        GeminiOfficialSparkle(size = 15.dp, isAnimating = true)
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                    Text(
-                                        text = agent.title,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = if (expanded) 4 else 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = if (agent.isRunning && isStreaming) {
-                                            MaterialTheme.colorScheme.primaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceContainerHigh
-                                        }
-                                    ) {
-                                        Text(
-                                            text = if (agent.isRunning && isStreaming) "Работает" else "Готово",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (agent.isRunning && isStreaming) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                                if (expanded && !agent.details.isNullOrBlank()) {
-                                    Text(
-                                        text = agent.details,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                if (expanded && !agent.url.isNullOrBlank()) {
-                                    Text(
-                                        text = agent.url,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.clickable { onOpenBrowser(agent.url) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
 
             if (regularSteps.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -5799,6 +5913,339 @@ private fun VideoPlayerDialog(
                     contentDescription = "Закрыть",
                     tint = Color.White
                 )
+            }
+        }
+    }
+}
+
+
+private fun formatSubagentsStatusLabel(count: Int, isActive: Boolean): String {
+    val mod100 = count % 100
+    val mod10 = count % 10
+    val noun = when {
+        mod100 in 11..14 -> "субагентов"
+        mod10 == 1 -> "субагент"
+        mod10 in 2..4 -> "субагента"
+        else -> "субагентов"
+    }
+    return if (isActive) {
+        if (count == 1) "Работает 1 субагент" else "Работает $count $noun"
+    } else {
+        if (count == 1) "Завершён 1 субагент" else "Завершено $count $noun"
+    }
+}
+
+@Composable
+private fun SubagentClusterIcon(
+    isActive: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier.size(16.dp)
+) {
+    val transition = rememberInfiniteTransition(label = "subagent_dots")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "subagent_dot_phase"
+    )
+    Canvas(modifier = modifier) {
+        val r = size.minDimension * 0.145f
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val dx = size.minDimension * 0.25f
+        val dy = size.minDimension * 0.22f
+        val centers = listOf(
+            Offset(cx - dx, cy - dy),
+            Offset(cx + dx, cy),
+            Offset(cx - dx, cy + dy)
+        )
+        centers.forEachIndexed { idx, pt ->
+            val alpha = if (isActive) {
+                val dist = kotlin.math.abs(((phase - idx + 3f) % 3f) - 1.5f) / 1.5f
+                0.38f + 0.62f * (1f - dist)
+            } else {
+                0.85f
+            }
+            drawCircle(
+                color = color.copy(alpha = alpha.coerceIn(0.3f, 1f)),
+                radius = r,
+                center = pt
+            )
+        }
+    }
+}
+
+@Composable
+private fun SubagentsLiveStatusSection(
+    subagents: List<TaskStep>,
+    isStreaming: Boolean,
+    onOpenBrowser: (String) -> Unit
+) {
+    if (subagents.isEmpty()) return
+    val runningCount = remember(subagents, isStreaming) {
+        subagents.count { it.isRunning || isStreaming }
+    }
+    val hasActive = runningCount > 0
+    val headerCount = if (hasActive) runningCount else subagents.size
+    var expanded by remember { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        label = "subagents_chevron"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, bottom = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { expanded = !expanded }
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SubagentClusterIcon(
+                isActive = hasActive,
+                color = if (hasActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = formatSubagentsStatusLabel(headerCount, hasActive),
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Icon(
+                imageVector = Icons.Rounded.ExpandMore,
+                contentDescription = if (expanded) "Свернуть субагентов" else "Показать субагентов",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .size(18.dp)
+                    .rotate(chevronRotation)
+            )
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                subagents.forEachIndexed { index, agent ->
+                    val active = agent.isRunning || isStreaming
+                    val shape = when {
+                        subagents.size == 1 -> RoundedCornerShape(18.dp)
+                        index == 0 -> RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                        index == subagents.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                        else -> RoundedCornerShape(6.dp)
+                    }
+                    Surface(
+                        shape = shape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                SubagentClusterIcon(
+                                    isActive = active,
+                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = agent.title,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (active) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHighest
+                                    }
+                                ) {
+                                    Text(
+                                        text = if (active) "Работает" else "Готово",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (active) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            if (!agent.details.isNullOrBlank()) {
+                                Text(
+                                    text = agent.details,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (!agent.url.isNullOrBlank()) {
+                                Text(
+                                    text = agent.url,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable { onOpenBrowser(agent.url) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TaskOverviewSheet(
+    steps: List<TaskStep>,
+    isStreaming: Boolean,
+    onOpenBrowser: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val subagents = remember(steps) { steps.filter { it.isSubagent } }
+    val regular = remember(steps) { steps.filterNot { it.isSubagent } }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Задачи и субагенты",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (subagents.isNotEmpty()) {
+                Text(
+                    text = "Субагенты (${subagents.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    subagents.forEachIndexed { idx, agent ->
+                        val active = agent.isRunning || isStreaming
+                        val shape = when {
+                            subagents.size == 1 -> RoundedCornerShape(18.dp)
+                            idx == 0 -> RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                            idx == subagents.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                            else -> RoundedCornerShape(6.dp)
+                        }
+                        Surface(
+                            shape = shape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SubagentClusterIcon(
+                                    isActive = active,
+                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = agent.title,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (!agent.details.isNullOrBlank()) {
+                                        Text(
+                                            text = agent.details,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (active) "Работает" else "Готово",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (regular.isNotEmpty()) {
+                Text(
+                    text = "Шаги (${regular.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    regular.forEachIndexed { idx, step ->
+                        val shape = when {
+                            regular.size == 1 -> RoundedCornerShape(18.dp)
+                            idx == 0 -> RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                            idx == regular.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                            else -> RoundedCornerShape(6.dp)
+                        }
+                        Surface(
+                            shape = shape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (!step.url.isNullOrBlank()) {
+                                        Modifier.clickable { onOpenBrowser(step.url) }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = step.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

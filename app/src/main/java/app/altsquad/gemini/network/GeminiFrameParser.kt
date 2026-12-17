@@ -231,7 +231,7 @@ internal object GeminiFrameParser {
 
         val candidates = payload.arrAt(4)
         val firstCandidate = candidates?.arrAt(0)
-        val parsedCandidate = firstCandidate?.let { parseCandidate(it) }
+        val parsedCandidate = firstCandidate?.let { parseCandidate(it, parentCid = cid) }
 
         if (parsedCandidate == null &&
             cid == null &&
@@ -266,7 +266,7 @@ internal object GeminiFrameParser {
         )
     }
 
-    fun parseCandidate(candidate: JsonArray): ParsedCandidate {
+    fun parseCandidate(candidate: JsonArray, parentCid: String? = null): ParsedCandidate {
         val rcid = candidate.strAt(0)?.takeIf { it.isNotBlank() }
 
         var rawText = candidate.arrAt(1)?.strAt(0).orEmpty()
@@ -289,7 +289,7 @@ internal object GeminiFrameParser {
                 browserScreenshotUrl.substringBefore('?').substringBefore('=')
         }
         val videos = extractVideos(richContent)
-        val taskExtraction = extractTaskStepsAndBrowser(candidate, richContent, cleanedText)
+        val taskExtraction = extractTaskStepsAndBrowser(candidate, richContent, cleanedText, parentCid)
         var resolvedText = cleanedText
         if (resolvedText.length < 120) {
             val docReport = extractCandidateDocumentMarkdown(candidate)
@@ -573,7 +573,8 @@ internal object GeminiFrameParser {
     private fun extractTaskStepsAndBrowser(
         candidate: JsonArray,
         richContent: JsonElement?,
-        cleanedText: String = ""
+        cleanedText: String = "",
+        parentCid: String? = null
     ): TaskExtractionResult {
         val steps = mutableListOf<TaskStep>()
         val seenKeys = linkedSetOf<String>()
@@ -717,30 +718,56 @@ internal object GeminiFrameParser {
                 }
             }
 
-            // 2c. Subagent node scanner across richContent (detects c_<hex> subagent conversations & role/status cards)
+            // 2c. Subagent node scanner across candidate & richContent (detects c_<hex> subagent conversations & role/status cards)
             val subagentIdRegex = Regex("^c_[0-9a-fA-F]{12,}$")
+            val seenSubagentIds = linkedSetOf<String>()
+            val normalizedParentCid = parentCid?.trim()
+
+            fun collectReadableStrings(node: JsonElement, maxDepth: Int): List<String> {
+                val out = mutableListOf<String>()
+                fun visit(cur: JsonElement, d: Int) {
+                    if (d > maxDepth || out.size >= 6) return
+                    when (cur) {
+                        is JsonPrimitive -> {
+                            val v = cur.contentOrNull?.trim().orEmpty()
+                            if (v.length in 3..180 &&
+                                !subagentIdRegex.matches(v) &&
+                                !v.startsWith("http") &&
+                                !v.startsWith("r_") &&
+                                !v.startsWith("rc_") &&
+                                !v.all { it.isDigit() || it == '-' || it == '_' }
+                            ) {
+                                out.add(v)
+                            }
+                        }
+                        is JsonArray -> cur.forEach { visit(it, d + 1) }
+                        is JsonObject -> cur.values.forEach { visit(it, d + 1) }
+                    }
+                }
+                visit(node, 0)
+                return out.distinct()
+            }
+
             fun walkSubagents(el: JsonElement, depth: Int) {
-                if (depth > 9) return
+                if (depth > 10) return
                 when (el) {
                     is JsonArray -> {
-                        val strings = el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
-                        val foundId = strings.firstOrNull { subagentIdRegex.matches(it) }
-                        if (foundId != null) {
-                            val readable = strings.filter { s ->
-                                !subagentIdRegex.matches(s) && !s.startsWith("http") &&
-                                    !s.startsWith("r_") && !s.startsWith("rc_") && s.length in 3..180
-                            }
-                            if (readable.isNotEmpty()) {
-                                val title = readable[0]
-                                val details = readable.getOrNull(1)
-                                addStep(
-                                    title = title,
-                                    status = "Субагент",
-                                    isSubagent = true,
-                                    subagentId = foundId,
-                                    details = details
-                                )
-                            }
+                        val directStrings = el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                        val foundId = directStrings.firstOrNull { id ->
+                            subagentIdRegex.matches(id) && id != normalizedParentCid
+                        }
+                        if (foundId != null && seenSubagentIds.add(foundId)) {
+                            val readable = collectReadableStrings(el, maxDepth = 2)
+                            val title = readable.firstOrNull() ?: "Субагент"
+                            val details = readable.getOrNull(1)
+                            addStep(
+                                title = title,
+                                status = "Субагент",
+                                isSubagent = true,
+                                subagentId = foundId,
+                                isRunning = true,
+                                details = details
+                            )
                         }
                         el.forEach { walkSubagents(it, depth + 1) }
                     }
@@ -749,6 +776,10 @@ internal object GeminiFrameParser {
                 }
             }
             walkSubagents(richContent, 0)
+            for (cIdx in candidate.indices) {
+                if (cIdx == 0 || cIdx == 1 || cIdx == 12 || cIdx == 37) continue
+                walkSubagents(candidate[cIdx], 0)
+            }
 
             // 3. Generic scan of richContent for browser/agent visited URLs (max 12)
             if (steps.isEmpty()) {
