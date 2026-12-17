@@ -723,19 +723,26 @@ internal object GeminiFrameParser {
             val seenSubagentIds = linkedSetOf<String>()
             val normalizedParentCid = parentCid?.trim()
 
+            val ignoredSubagentTokens = setOf("true", "false", "null", "none", "unknown", "default", "active", "completed")
+            val isCandidateComplete = candidate.arrAt(8)?.intAt(0) == 2
+
             fun collectReadableStrings(node: JsonElement, maxDepth: Int): List<String> {
                 val out = mutableListOf<String>()
                 fun visit(cur: JsonElement, d: Int) {
                     if (d > maxDepth || out.size >= 6) return
                     when (cur) {
                         is JsonPrimitive -> {
+                            if (!cur.isString) return
                             val v = cur.contentOrNull?.trim().orEmpty()
+                            val low = v.lowercase()
                             if (v.length in 3..180 &&
+                                low !in ignoredSubagentTokens &&
                                 !subagentIdRegex.matches(v) &&
-                                !v.startsWith("http") &&
+                                !v.startsWith("http", ignoreCase = true) &&
                                 !v.startsWith("r_") &&
                                 !v.startsWith("rc_") &&
-                                !v.all { it.isDigit() || it == '-' || it == '_' }
+                                !v.startsWith("CONVERSATION_", ignoreCase = true) &&
+                                !v.all { it.isDigit() || it == '-' || it == '_' || it == '.' }
                             ) {
                                 out.add(v)
                             }
@@ -752,12 +759,16 @@ internal object GeminiFrameParser {
                 if (depth > 10) return
                 when (el) {
                     is JsonArray -> {
-                        val directStrings = el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                        val directStrings = el.mapNotNull { item ->
+                            val prim = item as? JsonPrimitive ?: return@mapNotNull null
+                            if (!prim.isString) return@mapNotNull null
+                            prim.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() }
+                        }
                         val foundId = directStrings.firstOrNull { id ->
                             subagentIdRegex.matches(id) && id != normalizedParentCid
                         }
                         if (foundId != null && seenSubagentIds.add(foundId)) {
-                            val readable = collectReadableStrings(el, maxDepth = 2)
+                            val readable = collectReadableStrings(el, maxDepth = 3)
                             val title = readable.firstOrNull() ?: "Субагент"
                             val details = readable.getOrNull(1)
                             addStep(
@@ -765,7 +776,7 @@ internal object GeminiFrameParser {
                                 status = "Субагент",
                                 isSubagent = true,
                                 subagentId = foundId,
-                                isRunning = true,
+                                isRunning = !isCandidateComplete,
                                 details = details
                             )
                         }

@@ -703,7 +703,14 @@ private fun parseInlineMarkdown(
                 val delimiter = "`".repeat(tickCount)
                 val end = text.indexOf(delimiter, idx + tickCount)
                 if (end != -1) {
-                    val codeContent = text.substring(idx + tickCount, end)
+                    val rawCode = text.substring(idx + tickCount, end)
+                    val codeContent = if (tickCount >= 2 && rawCode.length >= 2 &&
+                        rawCode.startsWith(' ') && rawCode.endsWith(' ') && rawCode.isNotBlank()
+                    ) {
+                        rawCode.substring(1, rawCode.length - 1)
+                    } else {
+                        rawCode
+                    }
                     appendInlineCodeSpan(
                         codeContent = codeContent,
                         codeBg = codeBg,

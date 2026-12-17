@@ -12,6 +12,7 @@ import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
+import android.view.ContextThemeWrapper
 import android.view.View
 import android.view.WindowManager
 import androidx.compose.runtime.getValue
@@ -74,12 +75,20 @@ private class SessionComposeOwner : LifecycleOwner, SavedStateRegistryOwner, Vie
         get() = savedStateController.savedStateRegistry
 
     fun onCreate() {
-        savedStateController.performAttach()
-        savedStateController.performRestore(null)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        if (lifecycleRegistry.currentState == Lifecycle.State.INITIALIZED) {
+            runCatching {
+                savedStateController.performAttach()
+                savedStateController.performRestore(null)
+            }
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        }
     }
 
     fun onResume() {
+        if (lifecycleRegistry.currentState == Lifecycle.State.DESTROYED) return
+        if (lifecycleRegistry.currentState == Lifecycle.State.INITIALIZED) {
+            onCreate()
+        }
         if (lifecycleRegistry.currentState < Lifecycle.State.STARTED) {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         }
@@ -98,7 +107,11 @@ private class SessionComposeOwner : LifecycleOwner, SavedStateRegistryOwner, Vie
     }
 
     fun onDestroy() {
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED &&
+            lifecycleRegistry.currentState != Lifecycle.State.INITIALIZED
+        ) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        }
         viewModelStore.clear()
     }
 }
@@ -155,14 +168,28 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             win.navigationBarColor = Color.TRANSPARENT
             win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             WindowCompat.setDecorFitsSystemWindows(win, false)
-            win.decorView.setViewTreeLifecycleOwner(composeOwner)
-            win.decorView.setViewTreeSavedStateRegistryOwner(composeOwner)
-            win.decorView.setViewTreeViewModelStoreOwner(composeOwner)
+            attachViewTreeOwners()
+        }
+    }
+
+    private fun attachViewTreeOwners() {
+        val win = window?.window ?: return
+        val decor = win.decorView
+        decor.setViewTreeLifecycleOwner(composeOwner)
+        decor.setViewTreeSavedStateRegistryOwner(composeOwner)
+        decor.setViewTreeViewModelStoreOwner(composeOwner)
+        decor.findViewById<View>(android.R.id.content)?.let { contentRoot ->
+            contentRoot.setViewTreeLifecycleOwner(composeOwner)
+            contentRoot.setViewTreeSavedStateRegistryOwner(composeOwner)
+            contentRoot.setViewTreeViewModelStoreOwner(composeOwner)
         }
     }
 
     override fun onCreateContentView(): View {
-        return ComposeView(context).apply {
+        // Attach ViewTree owners to decorView + android.R.id.content BEFORE ComposeView attaches
+        attachViewTreeOwners()
+        val themedContext = ContextThemeWrapper(context, app.altsquad.gemini.R.style.Theme_Nimbus_Overlay)
+        return ComposeView(themedContext).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(composeOwner))
             setViewTreeLifecycleOwner(composeOwner)
             setViewTreeSavedStateRegistryOwner(composeOwner)

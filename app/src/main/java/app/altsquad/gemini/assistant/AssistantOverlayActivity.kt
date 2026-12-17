@@ -374,7 +374,7 @@ half4 main(float2 fragCoord) {
     float bottomEdge = exp(-dBottom / 0.14) * 0.42 * iBottomHalo;
 
     float alpha = clamp(perimeter * 0.62 + bottomBloom + bottomEdge, 0.0, 0.78);
-    return half4(col * alpha, alpha);
+    return half4(half3(col * alpha), half(alpha));
 }
 """
 
@@ -389,7 +389,17 @@ private fun EntranceAuroraShader(
     modifier: Modifier = Modifier
 ) {
     if (sweepAlpha <= 0.004f && bottomHaloAlpha <= 0.004f) return
-    val shader = remember { RuntimeShader(ENTRANCE_AURORA_AGSL) }
+    val shader = remember { runCatching { RuntimeShader(ENTRANCE_AURORA_AGSL) }.getOrNull() }
+    if (shader == null) {
+        EntranceAuroraFallback(
+            sweepAlpha = sweepAlpha,
+            bottomHaloAlpha = bottomHaloAlpha,
+            colorA = colorA,
+            colorB = colorB,
+            modifier = modifier
+        )
+        return
+    }
     var timeSec by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(Unit) {
@@ -404,14 +414,16 @@ private fun EntranceAuroraShader(
 
     Canvas(modifier = modifier.fillMaxSize()) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
-        shader.setFloatUniform("iResolution", size.width, size.height)
-        shader.setFloatUniform("iTime", timeSec)
-        shader.setFloatUniform("iSweep", sweepAlpha.coerceIn(0f, 1f))
-        shader.setFloatUniform("iBottomHalo", bottomHaloAlpha.coerceIn(0f, 1f))
-        shader.setFloatUniform("iColorA", colorA.red, colorA.green, colorA.blue)
-        shader.setFloatUniform("iColorB", colorB.red, colorB.green, colorB.blue)
-        shader.setFloatUniform("iColorC", colorC.red, colorC.green, colorC.blue)
-        drawRect(brush = ShaderBrush(shader))
+        runCatching {
+            shader.setFloatUniform("iResolution", size.width, size.height)
+            shader.setFloatUniform("iTime", timeSec)
+            shader.setFloatUniform("iSweep", sweepAlpha.coerceIn(0f, 1f))
+            shader.setFloatUniform("iBottomHalo", bottomHaloAlpha.coerceIn(0f, 1f))
+            shader.setFloatUniform("iColorA", colorA.red, colorA.green, colorA.blue)
+            shader.setFloatUniform("iColorB", colorB.red, colorB.green, colorB.blue)
+            shader.setFloatUniform("iColorC", colorC.red, colorC.green, colorC.blue)
+            drawRect(brush = ShaderBrush(shader))
+        }
     }
 }
 
