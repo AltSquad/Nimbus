@@ -2897,18 +2897,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val items = mutableListOf<SavedInfoItem>()
             val seenIds = linkedSetOf<String>()
 
-            val wvPage = GeminiWebMediaBridge.warmUpAndFetchHtml("https://gemini.google.com/saved-info?hl=$hl")
-            if (wvPage != null) {
-                val html = wvPage.second
-                val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
-                for (m in dataRegex.findAll(html)) {
-                    val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
-                    extractSavedInfoFromJson(el, items, seenIds)
-                }
-                if (items.isNotEmpty()) return@runCatching items
-            }
-
-            // 2. Fallback: fetch https://gemini.google.com/saved-info HTML & parse AF_initDataCallback
+            // Fetch https://gemini.google.com/saved-info directly via saved account cookies (no WebView)
             val req = Request.Builder()
                 .url("https://gemini.google.com/saved-info?hl=$hl")
                 .get()
@@ -3033,38 +3022,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun fetchGeminiActivity(): Result<GeminiActivitySummary> = withContext(Dispatchers.IO) {
         runCatching {
-            val wvResult = GeminiWebMediaBridge.warmUpAndFetchHtml("https://myactivity.google.com/product/gemini?hl=ru")
-            if (wvResult != null) {
-                val finalUrl = wvResult.first.orEmpty()
-                val html = wvResult.second
-                if (finalUrl.contains("accounts.google.com/ServiceLogin", ignoreCase = true) ||
-                    finalUrl.contains("accounts.google.com/v3/signin", ignoreCase = true)
-                ) {
-                    return@runCatching GeminiActivitySummary(requiresWebAuth = true)
-                }
-                val isPaused = html.contains("Приостановлено", ignoreCase = true) ||
-                    html.contains("Paused", ignoreCase = true) ||
-                    html.contains("История приостановлена", ignoreCase = true)
-                val autoDelete = when {
-                    html.contains("3 мес", ignoreCase = true) -> "Автоудаление: 3 мес."
-                    html.contains("18 мес", ignoreCase = true) -> "Автоудаление: 18 мес."
-                    html.contains("36 мес", ignoreCase = true) -> "Автоудаление: 36 мес."
-                    else -> ""
-                }
-                val items = mutableListOf<GeminiActivityItem>()
-                val seen = linkedSetOf<String>()
-                val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
-                for (m in dataRegex.findAll(html)) {
-                    val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
-                    extractActivityItemsFromJson(el, items, seen)
-                }
-                return@runCatching GeminiActivitySummary(
-                    isTrackingEnabled = !isPaused,
-                    autoDeleteLabel = autoDelete,
-                    items = items.take(40),
-                    requiresWebAuth = false
-                )
-            }
+            // Fetch directly via OkHttp using the account's saved Google cookies (no WebView)
             val client = buildMyActivityClient()
             val req = Request.Builder()
                 .url("https://myactivity.google.com/product/gemini?hl=ru")

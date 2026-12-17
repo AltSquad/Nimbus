@@ -173,6 +173,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -864,7 +865,8 @@ fun ChatScreen(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.surface)
         ) {
-            if (activeMessages.isEmpty()) {
+            val resolvedHeaderStyle = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle)
+            if (activeMessages.isEmpty() && resolvedHeaderStyle != ChatHeaderStyle.HUG) {
                 AmbientBottomGlow(
                     isTaskMode = effectiveTaskMode,
                     isTemporaryChat = uiState.isTemporaryChat,
@@ -1016,13 +1018,12 @@ fun ChatScreen(
                         .fillMaxSize()
                         .padding(bottom = innerPadding.calculateBottomPadding())
                 ) {
-                    val chatSurfaceColor = MaterialTheme.colorScheme.surface
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .drawWithContent {
                                 chatBackdropLayer.record {
-                                    drawRect(chatSurfaceColor)
+                                    drawRect(Color.Transparent, blendMode = BlendMode.Clear)
                                     this@drawWithContent.drawContent()
                                 }
                                 drawLayer(chatBackdropLayer)
@@ -1182,7 +1183,7 @@ fun ChatScreen(
                                             color = if (showModelMenu) {
                                                 MaterialTheme.colorScheme.surfaceContainerHighest
                                             } else {
-                                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f)
+                                                MaterialTheme.colorScheme.surfaceContainerHigh
                                             },
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))

@@ -76,6 +76,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.placeCursorAtEnd
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
@@ -769,9 +779,15 @@ fun GeminiComposer(
                     .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 if (attachments.isNotEmpty()) {
+                    val attStripAlpha by animateFloatAsState(
+                        targetValue = if (isHoldingQuickMedia) 0.22f else 1f,
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "att_strip_alpha"
+                    )
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .alpha(attStripAlpha)
                             .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(horizontal = 2.dp)
@@ -792,6 +808,9 @@ fun GeminiComposer(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     val latestQuickMedia by rememberUpdatedState(quickMediaItems)
+                    val latestHasAttachments by rememberUpdatedState(attachments.isNotEmpty())
+                    val latestOnAddQuickMediaUri by rememberUpdatedState(onAddQuickMediaUri)
+                    val attachedUris = remember(attachments) { attachments.map { it.localUri }.toSet() }
                     Box(contentAlignment = Alignment.Center) {
                         Box(
                             modifier = Modifier
@@ -842,7 +861,8 @@ fun GeminiComposer(
                                                 }
                                                 change.consume()
                                                 val dxDp = with(density) { change.position.x.toDp().value }
-                                                val dyDp = with(density) { change.position.y.toDp().value }
+                                                val dyShift = if (latestHasAttachments) 76f else 0f
+                                                val dyDp = with(density) { change.position.y.toDp().value } + dyShift
                                                 val nextAll = dyDp < -104f
                                                 val curItems = latestQuickMedia
                                                 val nextIdx = if (!nextAll && dyDp in -104f..-8f && dxDp >= -14f && curItems.isNotEmpty()) {
@@ -875,7 +895,7 @@ fun GeminiComposer(
 
                         if (isHoldingQuickMedia) {
                             val popupOffsetX = with(density) { (-12).dp.roundToPx() }
-                            val popupOffsetY = with(density) { (-56).dp.roundToPx() }
+                            val popupOffsetY = with(density) { (if (attachments.isNotEmpty()) (-134).dp else (-56).dp).roundToPx() }
                             Popup(
                                 alignment = Alignment.BottomStart,
                                 offset = IntOffset(popupOffsetX, popupOffsetY),
@@ -892,7 +912,8 @@ fun GeminiComposer(
                                 QuickMediaHoldRowOverlay(
                                     items = quickMediaItems,
                                     hoveredIndex = hoveredMediaIndex,
-                                    showAllMediaPill = isHoveringAllMedia
+                                    showAllMediaPill = isHoveringAllMedia,
+                                    attachedUris = attachedUris
                                 )
                             }
                         }
@@ -922,15 +943,52 @@ fun GeminiComposer(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        val textFieldState = rememberTextFieldState(initialText = text)
+                        val latestText by rememberUpdatedState(text)
+                        val latestOnTextChange by rememberUpdatedState(onTextChange)
+                        LaunchedEffect(text) {
+                            if (textFieldState.text.toString() != text) {
+                                textFieldState.edit {
+                                    replace(0, length, text)
+                                    placeCursorAtEnd()
+                                }
+                            }
+                        }
+                        LaunchedEffect(textFieldState) {
+                            snapshotFlow { textFieldState.text.toString() }
+                                .collect { cur ->
+                                    if (cur != latestText) {
+                                        latestOnTextChange(cur)
+                                    }
+                                }
+                        }
+                        val receiveContentListener = remember {
+                            ReceiveContentListener { transferableContent ->
+                                if (!transferableContent.hasMediaType(MediaType.Image)) {
+                                    return@ReceiveContentListener transferableContent
+                                }
+                                transferableContent.consume { item ->
+                                    val uri = item.uri
+                                    if (uri != null) {
+                                        NimbusHaptics.confirm(context)
+                                        latestOnAddQuickMediaUri(uri)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            }
+                        }
                         BasicTextField(
-                            value = text,
-                            onValueChange = onTextChange,
-                            modifier = Modifier.fillMaxWidth(),
+                            state = textFieldState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .contentReceiver(receiveContentListener),
                             textStyle = MaterialTheme.typography.bodyLarge.copy(
                                 color = MaterialTheme.colorScheme.onSurface
                             ),
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            maxLines = 6,
+                            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
                             keyboardOptions = KeyboardOptions(
                                 capitalization = KeyboardCapitalization.Sentences
                             )
@@ -1549,7 +1607,8 @@ private fun formatVideoDuration(durationMs: Long): String {
 private fun QuickMediaHoldRowOverlay(
     items: List<QuickMediaEntry>,
     hoveredIndex: Int?,
-    showAllMediaPill: Boolean
+    showAllMediaPill: Boolean,
+    attachedUris: Set<String> = emptySet()
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1638,6 +1697,25 @@ private fun QuickMediaHoldRowOverlay(
                                     contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
+                            }
+                            val alreadyAttached = entry.uri.toString() in attachedUris
+                            if (alreadyAttached) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Уже прикреплено",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
                             }
                             if (entry.isVideo) {
                                 Surface(
