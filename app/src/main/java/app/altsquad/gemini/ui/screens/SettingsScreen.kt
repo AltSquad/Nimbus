@@ -878,15 +878,6 @@ private fun AccountSubPage(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Text(
-                                    text = if (isActive) "Активный • Удержите для удаления" else "Нажмите для входа • Удержите для удаления",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (isActive) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                )
                             }
                             if (isActive) {
                                 Icon(

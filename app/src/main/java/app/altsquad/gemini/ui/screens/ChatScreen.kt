@@ -2363,13 +2363,6 @@ private fun QuickAccountSwitcherPopover(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (isActive) {
-                                    Text(
-                                        text = "Активный • Удержите для удаления",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
                             }
                             if (isActive) {
                                 Icon(
