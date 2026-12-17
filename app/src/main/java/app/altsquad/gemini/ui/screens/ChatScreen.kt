@@ -219,6 +219,9 @@ import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.Hero3DBadge
 import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.components.MarkdownRenderer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.zIndex
 import app.altsquad.gemini.ui.components.ChatHeaderContainer
 import app.altsquad.gemini.ui.components.ChatHeaderStyle
 import app.altsquad.gemini.ui.components.ThinkingCard
@@ -861,6 +864,12 @@ fun ChatScreen(
             )
         }
     ) {
+        val effectiveTaskMode = if (activeMessages.isNotEmpty()) {
+            uiState.activeSession?.isTaskMode == true
+        } else {
+            uiState.isTaskMode
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -868,7 +877,7 @@ fun ChatScreen(
         ) {
             if (activeMessages.isEmpty()) {
                 AmbientBottomGlow(
-                    isTaskMode = uiState.isTaskMode,
+                    isTaskMode = effectiveTaskMode,
                     isTemporaryChat = uiState.isTemporaryChat,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -876,174 +885,6 @@ fun ChatScreen(
 
             Scaffold(
                 containerColor = Color.Transparent,
-                topBar = {
-                    val haptics = LocalHapticFeedback.current
-                    val headerToolLabel = activeToolLabel(uiState.selectedToolMode)
-                        ?: if (uiState.isTaskMode && activeMessages.isNotEmpty()) "Задача" else null
-                    val modelDisplayTitle = stripGeminiPrefix(
-                        uiState.selectedModel?.displayName?.ifBlank { uiState.selectedModel?.shortName }
-                    ).ifEmpty { "Модель" }
-
-                    ChatHeaderContainer(
-                        style = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle)
-                    ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        TopAppBar(
-                            navigationIcon = {
-                                IconButton(onClick = {
-                                    NimbusHaptics.tap(context)
-                                    scope.launch { drawerState.open() }
-                                }) {
-                                    TwoLineMenuIcon(
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                            },
-                            title = {
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable {
-                                            NimbusHaptics.tick(context)
-                                            showModelMenu = true
-                                        }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            text = modelDisplayTitle,
-                                            style = MaterialTheme.typography.titleMedium.copy(
-                                                fontWeight = FontWeight.SemiBold
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.widthIn(max = 152.dp)
-                                        )
-                                        Icon(
-                                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = "Выбрать модель",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            },
-                            actions = {
-                                ThinkingSpeedometerButton(
-                                    thinkingLevel = uiState.thinkingLevelOverride,
-                                    onClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val next = nextThinkingLevel(uiState.thinkingLevelOverride)
-                                        onSetThinkingLevel(next)
-                                        scope.launch {
-                                            snackbarHostState.currentSnackbarData?.dismiss()
-                                            snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next)}")
-                                        }
-                                    }
-                                )
-
-                                if (!uiState.isGuestMode) {
-                                    IconButton(onClick = onToggleTemporaryChat) {
-                                        if (uiState.isTemporaryChat) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Close,
-                                                contentDescription = "Закрыть временный чат",
-                                                tint = MaterialTheme.colorScheme.primary
-                                            )
-                                        } else {
-                                            GhostIcon(
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.width(2.dp))
-
-                                WavyAvatarLimitRing(
-                                    ringMode = if (uiState.isGuestMode) {
-                                        AvatarLimitRingMode.HIDDEN
-                                    } else {
-                                        uiState.settings.avatarLimitRingMode
-                                    },
-                                    usageLimits = uiState.realUsageLimits,
-                                    modifier = Modifier.padding(end = 8.dp)
-                                ) {
-                                    AccountAvatarButton(
-                                        accountEmail = if (uiState.isGuestMode) null else uiState.accountEmail,
-                                        avatarUrl = if (uiState.isGuestMode) null else uiState.accountAvatarUrl,
-                                        imageLoader = authenticatedImageLoader,
-                                        isGuestMode = uiState.isGuestMode,
-                                        onClick = { showAccountSheet = true }
-                                    )
-                                }
-                            },
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = Color.Transparent
-                            )
-                        )
-
-                        AnimatedVisibility(
-                            visible = headerToolLabel != null,
-                            enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
-                            exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
-                        ) {
-                            if (headerToolLabel != null) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 2.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = MaterialTheme.colorScheme.secondaryContainer
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(
-                                                start = 12.dp,
-                                                end = if (uiState.selectedToolMode != null) 6.dp else 12.dp,
-                                                top = 4.dp,
-                                                bottom = 4.dp
-                                            ),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = "Режим: $headerToolLabel",
-                                                style = MaterialTheme.typography.labelMedium.copy(
-                                                    fontWeight = FontWeight.SemiBold
-                                                ),
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                                            )
-                                            if (uiState.selectedToolMode != null) {
-                                                IconButton(
-                                                    onClick = { onSetToolMode(null) },
-                                                    modifier = Modifier.size(20.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Close,
-                                                        contentDescription = "Отключить режим",
-                                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                        modifier = Modifier.size(14.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    }
-                },
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 bottomBar = {
                     GeminiComposer(
@@ -1085,7 +926,7 @@ fun ChatScreen(
                         personalIntelligenceEnabled = uiState.settings.personalIntelligenceEnabled,
                         onTogglePersonalIntelligence = onTogglePersonalIntelligence,
                         hasProSubscription = uiState.hasProSubscription,
-                        isTaskMode = uiState.isTaskMode,
+                        isTaskMode = effectiveTaskMode,
                         onSetTaskMode = onSetTaskMode,
                         isTemporaryChat = uiState.isTemporaryChat,
                         selectedToolMode = uiState.selectedToolMode,
@@ -1111,20 +952,25 @@ fun ChatScreen(
                     )
                 }
             ) { innerPadding ->
-                Column(
+                var headerHeightPx by remember { mutableIntStateOf(0) }
+                val density = LocalDensity.current
+                val headerClearanceDp = remember(headerHeightPx, density) {
+                    val measured = with(density) { headerHeightPx.toDp() }
+                    if (headerHeightPx > 0) (measured - 24.dp).coerceAtLeast(80.dp) else 96.dp
+                }
+
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
+                        .padding(bottom = innerPadding.calculateBottomPadding())
                 ) {
-                    if (uiState.isInitializing) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-
                     if (activeMessages.isEmpty()) {
                         EmptyChatGreeting(
-                            isTaskMode = uiState.isTaskMode,
+                            isTaskMode = effectiveTaskMode,
                             isTemporaryChat = uiState.isTemporaryChat,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(top = headerClearanceDp)
                         )
                     } else {
                         var visibleMessageCount by remember(uiState.activeSessionId, uiState.isTemporaryChat) {
@@ -1160,10 +1006,13 @@ fun ChatScreen(
                         val activeSessionCid = uiState.activeSession?.cid
                         LazyColumn(
                             state = listState,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = headerClearanceDp + 10.dp,
+                                bottom = 12.dp
+                            ),
                             verticalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
                             if (hasOlderMessages) {
@@ -1226,6 +1075,188 @@ fun ChatScreen(
                                 }
                             }
                         }
+                    }
+
+                    // Full-bleed overlaid header so messages scroll behind HUG / PROGRESSIVE_BLUR / GRADIENT
+                    val haptics = LocalHapticFeedback.current
+                    val headerToolLabel = activeToolLabel(uiState.selectedToolMode)
+                        ?: if (effectiveTaskMode && activeMessages.isNotEmpty()) "Задача" else null
+                    val modelDisplayTitle = stripGeminiPrefix(
+                        uiState.selectedModel?.displayName?.ifBlank { uiState.selectedModel?.shortName }
+                    ).ifEmpty { "Модель" }
+
+                    ChatHeaderContainer(
+                        style = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(10f)
+                            .onSizeChanged { headerHeightPx = it.height }
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            TopAppBar(
+                                navigationIcon = {
+                                    IconButton(onClick = {
+                                        NimbusHaptics.tap(context)
+                                        scope.launch { drawerState.open() }
+                                    }) {
+                                        TwoLineMenuIcon(
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                },
+                                title = {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable {
+                                                NimbusHaptics.tick(context)
+                                                showModelMenu = true
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = modelDisplayTitle,
+                                                style = MaterialTheme.typography.titleMedium.copy(
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.widthIn(max = 152.dp)
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                                contentDescription = "Выбрать модель",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                actions = {
+                                    ThinkingSpeedometerButton(
+                                        thinkingLevel = uiState.thinkingLevelOverride,
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            val next = nextThinkingLevel(uiState.thinkingLevelOverride)
+                                            onSetThinkingLevel(next)
+                                            scope.launch {
+                                                snackbarHostState.currentSnackbarData?.dismiss()
+                                                snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next)}")
+                                            }
+                                        }
+                                    )
+
+                                    if (!uiState.isGuestMode) {
+                                        IconButton(onClick = onToggleTemporaryChat) {
+                                            if (uiState.isTemporaryChat) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Закрыть временный чат",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            } else {
+                                                GhostIcon(
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(2.dp))
+
+                                    WavyAvatarLimitRing(
+                                        ringMode = if (uiState.isGuestMode) {
+                                            AvatarLimitRingMode.HIDDEN
+                                        } else {
+                                            uiState.settings.avatarLimitRingMode
+                                        },
+                                        usageLimits = uiState.realUsageLimits,
+                                        modifier = Modifier.padding(end = 8.dp)
+                                    ) {
+                                        AccountAvatarButton(
+                                            accountEmail = if (uiState.isGuestMode) null else uiState.accountEmail,
+                                            avatarUrl = if (uiState.isGuestMode) null else uiState.accountAvatarUrl,
+                                            imageLoader = authenticatedImageLoader,
+                                            isGuestMode = uiState.isGuestMode,
+                                            onClick = { showAccountSheet = true }
+                                        )
+                                    }
+                                },
+                                colors = TopAppBarDefaults.topAppBarColors(
+                                    containerColor = Color.Transparent
+                                )
+                            )
+
+                            AnimatedVisibility(
+                                visible = headerToolLabel != null,
+                                enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+                                exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+                            ) {
+                                if (headerToolLabel != null) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(
+                                                    start = 12.dp,
+                                                    end = if (uiState.selectedToolMode != null) 6.dp else 12.dp,
+                                                    top = 4.dp,
+                                                    bottom = 4.dp
+                                                ),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Режим: $headerToolLabel",
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontWeight = FontWeight.SemiBold
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                                )
+                                                if (uiState.selectedToolMode != null) {
+                                                    IconButton(
+                                                        onClick = { onSetToolMode(null) },
+                                                        modifier = Modifier.size(20.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Close,
+                                                            contentDescription = "Отключить режим",
+                                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (uiState.isInitializing) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter)
+                                .padding(top = headerClearanceDp)
+                                .zIndex(11f)
+                        )
                     }
                 }
             }

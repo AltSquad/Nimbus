@@ -602,6 +602,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun prepareWebViewCookies() {
+        syncWebViewCookiesFromVault()
+    }
+
     private fun syncWebViewCookiesFromVault() {
         runCatching {
             val cm = CookieManager.getInstance()
@@ -772,9 +776,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
         _uiState.update { state ->
             val validActiveId = state.activeSessionId?.takeIf { id -> combined.any { it.id == id } }
+            val activeSession = combined.firstOrNull { it.id == validActiveId }
+            val syncedTaskMode = if (activeSession != null && activeSession.messages.isNotEmpty()) {
+                activeSession.isTaskMode && state.hasProSubscription
+            } else {
+                state.isTaskMode
+            }
             state.copy(
                 sessions = combined,
-                activeSessionId = validActiveId
+                activeSessionId = validActiveId,
+                isTaskMode = syncedTaskMode
             )
         }
         if (_uiState.value.settings.saveHistory) {
@@ -825,6 +836,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     isTemporaryChat = true,
+                    isTaskMode = false,
                     temporarySession = null,
                     thinkingLevelOverride = currentSettings.defaultThinkingLevel,
                     pendingAttachments = emptyList(),
@@ -842,6 +854,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     isTemporaryChat = false,
+                    isTaskMode = false,
                     temporarySession = null,
                     activeSessionId = existingEmpty.id,
                     thinkingLevelOverride = currentSettings.defaultThinkingLevel,
@@ -862,6 +875,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 isTemporaryChat = false,
+                isTaskMode = false,
                 temporarySession = null,
                 sessions = updated,
                 activeSessionId = newSession.id,
@@ -880,17 +894,24 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectChat(sessionId: String) {
         val isSameActive = !_uiState.value.isTemporaryChat && _uiState.value.activeSessionId == sessionId
+        val targetPreview = _uiState.value.sessions.firstOrNull { it.id == sessionId }
         if (!isSameActive) {
             stopGeneration()
             _uiState.update {
                 it.copy(
                     isTemporaryChat = false,
+                    isTaskMode = (targetPreview?.isTaskMode == true) && it.hasProSubscription,
                     temporarySession = null,
                     activeSessionId = sessionId,
                     pendingAttachments = emptyList(),
                     replyingToMessage = null,
                     editingMessage = null
                 )
+            }
+        } else if (targetPreview != null) {
+            val expectedTaskMode = targetPreview.isTaskMode && _uiState.value.hasProSubscription
+            if (_uiState.value.isTaskMode != expectedTaskMode) {
+                _uiState.update { it.copy(isTaskMode = expectedTaskMode) }
             }
         }
 

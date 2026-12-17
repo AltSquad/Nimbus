@@ -7,7 +7,13 @@ import android.annotation.SuppressLint
 import android.provider.Settings
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.view.ViewGroup
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
+import androidx.compose.ui.graphics.toArgb
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.ui.viewinterop.AndroidView
@@ -279,6 +285,28 @@ fun SettingsScreen(
                         )
                     }
                 },
+                actions = {
+                    val webPageUrl = when (currentPage) {
+                        SettingsPage.SAVED_INFO -> "https://gemini.google.com/saved-info"
+                        SettingsPage.GEMINI_ACTIVITY -> "https://myactivity.google.com/product/gemini"
+                        else -> null
+                    }
+                    if (webPageUrl != null) {
+                        val ctx = LocalContext.current
+                        IconButton(
+                            onClick = {
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(webPageUrl)))
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInNew,
+                                contentDescription = "Открыть в браузере"
+                            )
+                        }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
                 )
@@ -403,11 +431,13 @@ fun SettingsScreen(
                 )
 
                 SettingsPage.SAVED_INFO -> InAppGoogleWebSubPage(
-                    url = "https://gemini.google.com/saved-info"
+                    url = "https://gemini.google.com/saved-info",
+                    onPrepareCookies = { viewModel.prepareWebViewCookies() }
                 )
 
                 SettingsPage.GEMINI_ACTIVITY -> InAppGoogleWebSubPage(
-                    url = "https://myactivity.google.com/product/gemini"
+                    url = "https://myactivity.google.com/product/gemini",
+                    onPrepareCookies = { viewModel.prepareWebViewCookies() }
                 )
 
                 SettingsPage.VOICE_ASSISTANT -> VoiceAssistantSubPage(
@@ -1501,10 +1531,25 @@ private fun PersonalizationSubPage(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun InAppGoogleWebSubPage(
-    url: String
+    url: String,
+    onPrepareCookies: () -> Unit
 ) {
-    var progress by remember { mutableStateOf(0) }
-    var isLoading by remember { mutableStateOf(true) }
+    val context = LocalContext.current
+    val surfaceArgb = MaterialTheme.colorScheme.surface.toArgb()
+    var progress by remember(url) { mutableStateOf(0) }
+    var isLoading by remember(url) { mutableStateOf(true) }
+    var loadError by remember(url) { mutableStateOf<String?>(null) }
+    var webViewRef by remember(url) { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(url) {
+        onDispose {
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         if (isLoading) {
@@ -1513,45 +1558,118 @@ private fun InAppGoogleWebSubPage(
                 modifier = Modifier.fillMaxWidth()
             )
         }
-        AndroidView(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
-                    settings.userAgentString = settings.userAgentString
-                        .replace("; wv", "")
-                        .replace("Version/4.0 ", "")
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    cm.setAcceptThirdPartyCookies(this, true)
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            return false
+        if (loadError != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = loadError.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            loadError = null
+                            isLoading = true
+                            onPrepareCookies()
+                            webViewRef?.loadUrl(url)
                         }
-
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            isLoading = false
-                            progress = 100
-                        }
+                    ) {
+                        Text("Повторить")
                     }
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                            progress = newProgress
-                            isLoading = newProgress < 100
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
                         }
+                    ) {
+                        Text("Браузер")
                     }
-                    loadUrl(url)
                 }
             }
-        )
+        }
+        key(url) {
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                factory = { ctx ->
+                    onPrepareCookies()
+                    WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        setBackgroundColor(surfaceArgb)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.javaScriptCanOpenWindowsAutomatically = true
+                        settings.setSupportMultipleWindows(false)
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        settings.userAgentString = settings.userAgentString
+                            .replace("; wv", "")
+                            .replace("Version/4.0 ", "")
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        cm.setAcceptThirdPartyCookies(this, true)
+                        cm.flush()
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val targetUri = request?.url ?: return false
+                                val scheme = targetUri.scheme?.lowercase().orEmpty()
+                                if (scheme == "http" || scheme == "https") {
+                                    return false
+                                }
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, targetUri))
+                                }
+                                return true
+                            }
+
+                            override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                                isLoading = false
+                                progress = 100
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: WebResourceError?
+                            ) {
+                                if (request?.isForMainFrame == true) {
+                                    isLoading = false
+                                    loadError = "Не удалось загрузить страницу (${error?.description ?: "ошибка сети"})"
+                                }
+                            }
+                        }
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                progress = newProgress
+                                isLoading = newProgress < 100
+                            }
+                        }
+                        webViewRef = this
+                        loadUrl(url)
+                    }
+                }
+            )
+        }
     }
 }
 
