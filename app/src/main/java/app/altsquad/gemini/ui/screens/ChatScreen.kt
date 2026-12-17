@@ -412,7 +412,7 @@ fun ChatScreen(
         var secondsLeft by remember(accToDelete.id) { mutableIntStateOf(5) }
         LaunchedEffect(accToDelete.id) {
             while (secondsLeft > 0) {
-                delay(1000)
+                kotlinx.coroutines.delay(1000)
                 secondsLeft -= 1
             }
         }
@@ -1550,7 +1550,9 @@ fun ChatScreen(
                                                             onSwitchAccount(accountId)
                                                         },
                                                         onRemoveAccount = { accountId ->
-                                                            showAccountMenu = false
+                                                            showAccountSheet = false
+                                                            isHoldingAccountMenu = false
+                                                            hoveredAccountItemIndex = null
                                                             pendingDeleteAccount = uiState.savedAccounts.firstOrNull { it.id == accountId }
                                                         },
                                                         onAddAccount = {
