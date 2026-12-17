@@ -1,6 +1,28 @@
 package app.altsquad.gemini.ui.components
 
 import android.Manifest
+import androidx.compose.foundation.BorderStroke
+import coil.decode.SvgDecoder
+import coil.ImageLoader
+import app.altsquad.gemini.data.RecommendedSkill
+import app.altsquad.gemini.data.ManagedSkill
+import app.altsquad.gemini.data.GeminiConnector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.Image
+import androidx.compose.animation.core.animateDpAsState
+import android.util.Size
+import android.media.MediaMetadataRetriever
+import android.graphics.Bitmap
 import android.net.Uri
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
@@ -202,6 +224,10 @@ fun GeminiComposer(
     onRemoveAttachment: (String) -> Unit,
     onPickPhotos: () -> Unit,
     onAddQuickMediaUri: (Uri) -> Unit = {},
+    managedSkills: List<ManagedSkill> = emptyList(),
+    recommendedSkills: List<RecommendedSkill> = emptyList(),
+    connectors: List<GeminiConnector> = emptyList(),
+    onEnsureMentionsLoaded: () -> Unit = {},
     onPickFiles: () -> Unit,
     onPickDrive: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
@@ -236,57 +262,60 @@ fun GeminiComposer(
     val haptics = LocalHapticFeedback.current
     val canSend = text.isNotBlank() || attachments.isNotEmpty()
     var showAttachSheet by remember { mutableStateOf(false) }
-    var showQuickMediaFan by remember { mutableStateOf(false) }
-    var quickMediaUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var isLoadingQuickMedia by remember { mutableStateOf(false) }
-    val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_IMAGES
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
+    val density = LocalDensity.current
+    var isHoldingQuickMedia by remember { mutableStateOf(false) }
+    var hoveredMediaIndex by remember { mutableStateOf<Int?>(null) }
+    var isHoveringAllMedia by remember { mutableStateOf(false) }
+    var quickMediaItems by remember { mutableStateOf<List<QuickMediaEntry>>(emptyList()) }
+    var mediaReloadToken by remember { mutableStateOf(0) }
+    val mediaPermissions = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
     }
-    var pendingOpenFanAfterPerm by remember { mutableStateOf(false) }
+    fun hasAnyMediaPermission(): Boolean {
+        return mediaPermissions.any { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+    }
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted && pendingOpenFanAfterPerm) {
-            pendingOpenFanAfterPerm = false
-            showQuickMediaFan = true
-        } else if (!granted && pendingOpenFanAfterPerm) {
-            pendingOpenFanAfterPerm = false
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) {
+            mediaReloadToken++
+        } else {
             onPickPhotos()
         }
     }
-    LaunchedEffect(showQuickMediaFan) {
-        if (showQuickMediaFan) {
-            isLoadingQuickMedia = true
-            quickMediaUris = withContext(Dispatchers.IO) {
-                val list = mutableListOf<Uri>()
-                runCatching {
-                    val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-                    } else {
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                    }
-                    val proj = arrayOf(MediaStore.Images.Media._ID)
-                    context.contentResolver.query(
-                        collection,
-                        proj,
-                        null,
-                        null,
-                        "${MediaStore.Images.Media.DATE_ADDED} DESC"
-                    )?.use { cursor ->
-                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                        var count = 0
-                        while (cursor.moveToNext() && count < 6) {
-                            val id = cursor.getLong(idCol)
-                            list.add(ContentUris.withAppendedId(collection, id))
-                            count++
-                        }
-                    }
-                }
-                list
+    LaunchedEffect(mediaReloadToken, isHoldingQuickMedia) {
+        if (hasAnyMediaPermission() && (quickMediaItems.isEmpty() || isHoldingQuickMedia)) {
+            quickMediaItems = withContext(Dispatchers.IO) {
+                loadRecentQuickMedia(context, limit = 5)
             }
-            isLoadingQuickMedia = false
+        }
+    }
+
+    // Active @ mention query detection (matches official Gemini @skills & @connectors popup)
+    val activeMentionRangeAndQuery = remember(text) {
+        val atIdx = text.lastIndexOf('@')
+        if (atIdx < 0) {
+            null
+        } else {
+            val validPrefix = atIdx == 0 || text[atIdx - 1].isWhitespace()
+            val afterAt = text.substring(atIdx + 1)
+            if (validPrefix && !afterAt.contains(' ') && !afterAt.contains('
+')) {
+                atIdx to afterAt
+            } else {
+                null
+            }
+        }
+    }
+    LaunchedEffect(activeMentionRangeAndQuery != null) {
+        if (activeMentionRangeAndQuery != null) {
+            onEnsureMentionsLoaded()
         }
     }
     var pendingVoiceAutoSend by remember { mutableStateOf(false) }
@@ -687,6 +716,46 @@ fun GeminiComposer(
             }
         }
 
+        val mentionPair = activeMentionRangeAndQuery
+        if (mentionPair != null) {
+            val (atIndex, query) = mentionPair
+            val q = query.trim().lowercase()
+            val installedIds = remember(managedSkills) { managedSkills.map { it.id }.toSet() }
+            val installedNames = remember(managedSkills) { managedSkills.map { it.name.lowercase() }.toSet() }
+            val matchedInstalledSkills = remember(managedSkills, q) {
+                managedSkills.filter { s ->
+                    q.isEmpty() || s.name.lowercase().contains(q) || s.description.lowercase().contains(q)
+                }
+            }
+            val matchedRecommendedSkills = remember(recommendedSkills, installedIds, installedNames, q) {
+                recommendedSkills.filter { s ->
+                    s.id !in installedIds && s.name.lowercase() !in installedNames &&
+                        (q.isEmpty() || s.name.lowercase().contains(q) || s.description.lowercase().contains(q))
+                }
+            }
+            val matchedConnectors = remember(connectors, q) {
+                connectors.filter { c ->
+                    q.isEmpty() || c.name.lowercase().contains(q) || c.description.lowercase().contains(q)
+                }
+            }
+            val hasAnyMatches = matchedInstalledSkills.isNotEmpty() ||
+                matchedRecommendedSkills.isNotEmpty() ||
+                matchedConnectors.isNotEmpty()
+
+            if (hasAnyMatches) {
+                MentionSuggestionsCard(
+                    installedSkills = matchedInstalledSkills,
+                    recommendedSkills = matchedRecommendedSkills,
+                    connectors = matchedConnectors,
+                    onSelectMention = { label ->
+                        NimbusHaptics.tick(context)
+                        val prefix = text.substring(0, atIndex)
+                        onTextChange("$prefix@$label ")
+                    }
+                )
+            }
+        }
+
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(32.dp),
@@ -725,55 +794,100 @@ fun GeminiComposer(
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
-                                .combinedClickable(
-                                    onClick = {
-                                        NimbusHaptics.tap(context)
-                                        showAttachSheet = true
-                                    },
-                                    onLongClick = {
+                                .pointerInput(quickMediaItems) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val quickUp = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                            waitForUpOrCancellation()
+                                        }
+                                        if (quickUp != null) {
+                                            NimbusHaptics.tap(context)
+                                            showAttachSheet = true
+                                            return@awaitEachGesture
+                                        }
+                                        if (!hasAnyMediaPermission()) {
+                                            NimbusHaptics.tap(context)
+                                            mediaPermissionLauncher.launch(mediaPermissions)
+                                            return@awaitEachGesture
+                                        }
                                         NimbusHaptics.confirm(context)
-                                        val granted = ContextCompat.checkSelfPermission(
-                                            context,
-                                            mediaPermission
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (granted) {
-                                            showQuickMediaFan = true
-                                        } else {
-                                            pendingOpenFanAfterPerm = true
-                                            mediaPermissionLauncher.launch(mediaPermission)
+                                        isHoldingQuickMedia = true
+                                        hoveredMediaIndex = null
+                                        isHoveringAllMedia = false
+                                        try {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id }
+                                                    ?: event.changes.firstOrNull()
+                                                    ?: break
+                                                if (!change.pressed) {
+                                                    val chosenAll = isHoveringAllMedia
+                                                    val chosenIdx = hoveredMediaIndex
+                                                    isHoldingQuickMedia = false
+                                                    hoveredMediaIndex = null
+                                                    isHoveringAllMedia = false
+                                                    if (chosenAll) {
+                                                        NimbusHaptics.confirm(context)
+                                                        onPickPhotos()
+                                                    } else if (chosenIdx != null) {
+                                                        quickMediaItems.getOrNull(chosenIdx)?.let { entry ->
+                                                            NimbusHaptics.confirm(context)
+                                                            onAddQuickMediaUri(entry.uri)
+                                                        }
+                                                    }
+                                                    break
+                                                }
+                                                change.consume()
+                                                val dxDp = with(density) { change.position.x.toDp().value }
+                                                val dyDp = with(density) { change.position.y.toDp().value }
+                                                val nextAll = dyDp < -104f
+                                                val nextIdx = if (!nextAll && dyDp in -104f..-8f && dxDp >= -14f && quickMediaItems.isNotEmpty()) {
+                                                    ((dxDp + 8f) / 72f).toInt().coerceIn(0, quickMediaItems.lastIndex)
+                                                } else {
+                                                    null
+                                                }
+                                                if (nextAll != isHoveringAllMedia || nextIdx != hoveredMediaIndex) {
+                                                    NimbusHaptics.tick(context)
+                                                    isHoveringAllMedia = nextAll
+                                                    hoveredMediaIndex = nextIdx
+                                                }
+                                            }
+                                        } finally {
+                                            isHoldingQuickMedia = false
+                                            hoveredMediaIndex = null
+                                            isHoveringAllMedia = false
                                         }
                                     }
-                                ),
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Add,
                                 contentDescription = "Прикрепить или выбрать инструмент",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = if (isHoldingQuickMedia) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(24.dp)
                             )
                         }
 
-                        if (showQuickMediaFan) {
+                        if (isHoldingQuickMedia) {
+                            val popupOffsetY = with(density) { (-56).dp.roundToPx() }
                             Popup(
                                 alignment = Alignment.BottomStart,
-                                offset = IntOffset(0, -148),
-                                onDismissRequest = { showQuickMediaFan = false },
-                                properties = PopupProperties(focusable = true)
+                                offset = IntOffset(0, popupOffsetY),
+                                onDismissRequest = {
+                                    isHoldingQuickMedia = false
+                                    hoveredMediaIndex = null
+                                    isHoveringAllMedia = false
+                                },
+                                properties = PopupProperties(
+                                    focusable = false,
+                                    clippingEnabled = false
+                                )
                             ) {
-                                QuickMediaFanPopup(
-                                    uris = quickMediaUris,
-                                    isLoading = isLoadingQuickMedia,
-                                    onSelectUri = { uri ->
-                                        NimbusHaptics.confirm(context)
-                                        showQuickMediaFan = false
-                                        onAddQuickMediaUri(uri)
-                                    },
-                                    onOpenAllMedia = {
-                                        NimbusHaptics.tap(context)
-                                        showQuickMediaFan = false
-                                        onPickPhotos()
-                                    }
+                                QuickMediaHoldRowOverlay(
+                                    items = quickMediaItems,
+                                    hoveredIndex = hoveredMediaIndex,
+                                    showAllMediaPill = isHoveringAllMedia
                                 )
                             }
                         }
@@ -1307,105 +1421,403 @@ private fun AttachmentThumbnail(
 }
 
 
+private data class QuickMediaEntry(
+    val uri: Uri,
+    val isVideo: Boolean,
+    val durationMs: Long,
+    val dateAddedSec: Long,
+    val videoThumb: Bitmap? = null
+)
+
+private fun loadRecentQuickMedia(context: android.content.Context, limit: Int = 5): List<QuickMediaEntry> {
+    val entries = mutableListOf<QuickMediaEntry>()
+    val resolver = context.contentResolver
+
+    runCatching {
+        val imgCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val imgProj = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_ADDED)
+        resolver.query(
+            imgCol,
+            imgProj,
+            null,
+            null,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            var count = 0
+            while (cursor.moveToNext() && count < limit) {
+                val id = cursor.getLong(idCol)
+                val dateAdded = cursor.getLong(dateCol)
+                entries.add(
+                    QuickMediaEntry(
+                        uri = ContentUris.withAppendedId(imgCol, id),
+                        isVideo = false,
+                        durationMs = 0L,
+                        dateAddedSec = dateAdded
+                    )
+                )
+                count++
+            }
+        }
+    }
+
+    runCatching {
+        val vidCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val vidProj = arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.DURATION
+        )
+        resolver.query(
+            vidCol,
+            vidProj,
+            null,
+            null,
+            "${MediaStore.Video.Media.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+            val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+            var count = 0
+            while (cursor.moveToNext() && count < limit) {
+                val id = cursor.getLong(idCol)
+                val dateAdded = cursor.getLong(dateCol)
+                val dur = cursor.getLong(durCol)
+                val uri = ContentUris.withAppendedId(vidCol, id)
+                entries.add(
+                    QuickMediaEntry(
+                        uri = uri,
+                        isVideo = true,
+                        durationMs = dur,
+                        dateAddedSec = dateAdded
+                    )
+                )
+                count++
+            }
+        }
+    }
+
+    return entries
+        .sortedByDescending { it.dateAddedSec }
+        .take(limit)
+        .map { item ->
+            if (!item.isVideo) {
+                item
+            } else {
+                val thumb = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        resolver.loadThumbnail(item.uri, Size(240, 240), null)
+                    } else {
+                        val mmr = MediaMetadataRetriever()
+                        try {
+                            mmr.setDataSource(context, item.uri)
+                            mmr.getFrameAtTime(0)
+                        } finally {
+                            mmr.release()
+                        }
+                    }
+                }.getOrNull()
+                item.copy(videoThumb = thumb)
+            }
+        }
+}
+
+private fun formatVideoDuration(durationMs: Long): String {
+    val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return "%d:%02d".format(mins, secs)
+}
+
 @Composable
-private fun QuickMediaFanPopup(
-    uris: List<Uri>,
-    isLoading: Boolean,
-    onSelectUri: (Uri) -> Unit,
-    onOpenAllMedia: () -> Unit
+private fun QuickMediaHoldRowOverlay(
+    items: List<QuickMediaEntry>,
+    hoveredIndex: Int?,
+    showAllMediaPill: Boolean
 ) {
     Column(
-        horizontalAlignment = Alignment.Start,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.padding(start = 2.dp, bottom = 6.dp)
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.padding(bottom = 8.dp)
     ) {
-        // «Все медиа» pill button above the fan (matches Telegram/MoltenGram video)
-        Surface(
-            onClick = onOpenAllMedia,
-            shape = RoundedCornerShape(999.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-            shadowElevation = 6.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                width = 0.75.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-            )
+        // «Все медиа» pill appears when dragging finger UP above the row
+        AnimatedVisibility(
+            visible = showAllMediaPill,
+            enter = fadeIn(expressiveEffectsSpring()) + scaleIn(expressiveFastSpatialSpring(), initialScale = 0.85f),
+            exit = fadeOut(expressiveEffectsSpring()) + scaleOut(expressiveFastSpatialSpring(), targetScale = 0.85f)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shadowElevation = 8.dp,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                )
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.PhotoLibrary,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "Все медиа",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Все медиа",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
             }
         }
 
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-            shadowElevation = 10.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                width = 0.75.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.32f)
-            )
-        ) {
-            if (isLoading) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 160.dp, height = 84.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
-                }
-            } else if (uris.isEmpty()) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Нет недавних фото",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+        // Borderless, background-free horizontal row of recent photos & videos
+        if (items.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                items.forEachIndexed { idx, entry ->
+                    val isHovered = hoveredIndex == idx && !showAllMediaPill
+                    val itemScale by animateFloatAsState(
+                        targetValue = when {
+                            isHovered -> 1.24f
+                            hoveredIndex != null || showAllMediaPill -> 0.92f
+                            else -> 1.0f
+                        },
+                        animationSpec = expressiveFastSpatialSpring(),
+                        label = "qm_scale_$idx"
                     )
+                    val itemLift by animateDpAsState(
+                        targetValue = if (isHovered) (-14).dp else 0.dp,
+                        animationSpec = expressiveFastSpatialSpring(),
+                        label = "qm_lift_$idx"
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        shadowElevation = if (isHovered) 12.dp else 6.dp,
+                        border = if (isHovered) {
+                            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                        } else {
+                            null
+                        },
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .offset(y = itemLift)
+                            .scale(itemScale)
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (entry.isVideo && entry.videoThumb != null) {
+                                Image(
+                                    bitmap = entry.videoThumb.asImageBitmap(),
+                                    contentDescription = "Недавнее видео",
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                coil.compose.AsyncImage(
+                                    model = entry.uri,
+                                    contentDescription = if (entry.isVideo) "Недавнее видео" else "Недавнее фото",
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            if (entry.isVideo) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = Color.Black.copy(alpha = 0.68f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Text(
+                                            text = formatVideoDuration(entry.durationMs),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            } else {
-                // Fanned-out recent photo thumbnails with playful tilt angles
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy((-14).dp),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    val mid = (uris.size - 1) / 2f
-                    uris.forEachIndexed { idx, uri ->
-                        val offsetFromMid = idx - mid
-                        val tilt = (offsetFromMid * 5.5f).coerceIn(-14f, 14f)
-                        val liftDp = (kotlin.math.abs(offsetFromMid) * 4f).dp
-                        Surface(
-                            onClick = { onSelectUri(uri) },
-                            shape = RoundedCornerShape(16.dp),
-                            shadowElevation = 6.dp,
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .size(66.dp)
-                                .offset(y = liftDp)
-                                .graphicsLayer { rotationZ = tilt }
-                        ) {
+            }
+        }
+    }
+}
+
+@Composable
+private fun MentionSuggestionsCard(
+    installedSkills: List<ManagedSkill>,
+    recommendedSkills: List<RecommendedSkill>,
+    connectors: List<GeminiConnector>,
+    onSelectMention: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val isDark = isSystemInDarkTheme()
+    val svgLoader = remember(context) {
+        ImageLoader.Builder(context)
+            .components { add(SvgDecoder.Factory()) }
+            .crossfade(true)
+            .build()
+    }
+
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 8.dp,
+        border = BorderStroke(
+            width = 0.75.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .heightIn(max = 260.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            if (installedSkills.isNotEmpty() || recommendedSkills.isNotEmpty()) {
+                Text(
+                    text = "Навыки",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+                installedSkills.take(5).forEach { skill ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectMention(skill.name) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Description,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = skill.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                recommendedSkills.take(5).forEach { skill ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectMention(skill.name) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Description,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = skill.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "Рекомендуется",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            if (connectors.isNotEmpty()) {
+                if (installedSkills.isNotEmpty() || recommendedSkills.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+                Text(
+                    text = "Коннекторы",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+                connectors.take(8).forEach { connector ->
+                    val iconUrl = if (isDark && !connector.darkIconUrl.isNullOrBlank()) {
+                        connector.darkIconUrl
+                    } else {
+                        connector.iconUrl
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectMention(connector.name) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (!iconUrl.isNullOrBlank()) {
                             coil.compose.AsyncImage(
-                                model = uri,
-                                contentDescription = "Недавнее фото",
-                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
+                                model = iconUrl,
+                                imageLoader = svgLoader,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Extension,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
+                        Text(
+                            text = connector.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }

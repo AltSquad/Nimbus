@@ -167,6 +167,7 @@ class MainActivity : ComponentActivity() {
                                     onRemoveAttachment = viewModel::removeAttachment,
                                     onSendMessage = viewModel::sendMessage,
                                     onUpdateDraftText = viewModel::updateDraftText,
+                                    onEnsureMentionsLoaded = viewModel::ensureMentionsLoaded,
                                     onStopGeneration = viewModel::stopGeneration,
                                     onRegenerateLast = viewModel::regenerateLast,
                                     onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
