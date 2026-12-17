@@ -107,6 +107,9 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -296,6 +299,7 @@ fun AgentScreen(
             }
         ) { innerPadding ->
             var agentHeaderHeightPx by remember { mutableIntStateOf(0) }
+            val agentBackdropLayer = rememberGraphicsLayer()
             val density = LocalDensity.current
             val agentHeaderClearanceDp = remember(agentHeaderHeightPx, density) {
                 val measured = with(density) { agentHeaderHeightPx.toDp() }
@@ -348,7 +352,14 @@ fun AgentScreen(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .drawWithContent {
+                                agentBackdropLayer.record {
+                                    this@drawWithContent.drawContent()
+                                }
+                                drawLayer(agentBackdropLayer)
+                            },
                         contentPadding = PaddingValues(
                             start = 14.dp,
                             end = 14.dp,
@@ -370,6 +381,7 @@ fun AgentScreen(
                 // Full-bleed overlaid header so agent messages scroll behind HUG / PROGRESSIVE_BLUR / GRADIENT
                 ChatHeaderContainer(
                     style = ChatHeaderStyle.fromString(chatHeaderStyle),
+                    backdropLayer = agentBackdropLayer,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .zIndex(10f)
@@ -457,7 +469,7 @@ fun AgentScreen(
         ) {
             Surface(
                 modifier = Modifier.fillMaxSize(),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f)
+                color = MaterialTheme.colorScheme.surface
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     // Floating 3D Gemini Star rendered ABOVE all overlay content (zero clipping on pull/hop)

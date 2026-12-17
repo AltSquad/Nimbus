@@ -18,10 +18,12 @@ class LocalChatStore(context: Context) {
     private val sessionsFile: File = File(filesDir, SESSIONS_FILE_NAME)
     private val settingsFile: File = File(filesDir, SETTINGS_FILE_NAME)
     private val usageStatsFile: File = File(filesDir, USAGE_STATS_FILE_NAME)
+    private val draftsFile: File = File(filesDir, DRAFTS_FILE_NAME)
 
     private val sessionsMutex = Mutex()
     private val settingsMutex = Mutex()
     private val usageStatsMutex = Mutex()
+    private val draftsMutex = Mutex()
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -124,6 +126,29 @@ class LocalChatStore(context: Context) {
         }
     }
 
+
+    suspend fun loadDrafts(): Map<String, ChatDraft> = withContext(Dispatchers.IO) {
+        draftsMutex.withLock {
+            if (!draftsFile.exists()) return@withLock emptyMap()
+            runCatching {
+                val content = draftsFile.readText(Charsets.UTF_8)
+                if (content.isBlank()) emptyMap()
+                else json.decodeFromString<Map<String, ChatDraft>>(content)
+            }.getOrDefault(emptyMap())
+        }
+    }
+
+    suspend fun saveDrafts(drafts: Map<String, ChatDraft>) = withContext(Dispatchers.IO) {
+        draftsMutex.withLock {
+            val nonEmpty = drafts.filterValues { it.text.isNotEmpty() || it.attachments.isNotEmpty() }
+            if (nonEmpty.isEmpty()) {
+                if (draftsFile.exists()) draftsFile.delete()
+            } else {
+                writeAtomically(draftsFile, json.encodeToString(nonEmpty))
+            }
+        }
+    }
+
     private fun writeAtomically(target: File, content: String) {
         val parent = target.parentFile
         if (parent != null && !parent.exists()) {
@@ -141,6 +166,7 @@ class LocalChatStore(context: Context) {
         private const val SESSIONS_FILE_NAME = "chat_sessions.json"
         private const val SETTINGS_FILE_NAME = "app_settings.json"
         private const val USAGE_STATS_FILE_NAME = "usage_stats.json"
+        const val DRAFTS_FILE_NAME = "drafts.json"
 
         fun currentDateKey(): String {
             return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
