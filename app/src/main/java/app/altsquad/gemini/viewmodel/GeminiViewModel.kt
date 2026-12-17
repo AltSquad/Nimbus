@@ -2238,9 +2238,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         } else if (mentionsSubagents) {
                             val inferredCount = when {
-                                Regex("(?:двух|2|двое)\s+субагент").containsMatchIn(lowText) -> 2
-                                Regex("(?:тр[её]х|3|трое)\s+субагент").containsMatchIn(lowText) -> 3
-                                Regex("(?:четыр[её]х|4)\s+субагент").containsMatchIn(lowText) -> 4
+                                Regex("""(?:двух|2|двое)\s+субагент""").containsMatchIn(lowText) -> 2
+                                Regex("""(?:тр[её]х|3|трое)\s+субагент""").containsMatchIn(lowText) -> 3
+                                Regex("""(?:четыр[её]х|4)\s+субагент""").containsMatchIn(lowText) -> 4
                                 else -> 1
                             }
                             msg.taskSteps + (1..inferredCount).map { idx ->
@@ -2346,7 +2346,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 val currentSession = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return@launch
                 if (_uiState.value.activeSessionId != sessionId) return@launch
 
-                val remoteMessages = webClient.loadChatHistory(cid, limit = 60).getOrNull() ?: return@repeat
+                val remoteMessages = webClient.loadChatMessages(cid, limit = 60).getOrNull() ?: return@repeat
                 if (remoteMessages.size > baselineMessageCount) {
                     val updated = remoteMessages.map { m ->
                         if (m.taskSteps.any { it.isRunning }) {
