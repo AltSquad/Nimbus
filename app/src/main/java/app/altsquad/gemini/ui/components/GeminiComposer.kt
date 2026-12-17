@@ -222,6 +222,7 @@ fun GeminiComposer(
     onTextChange: (String) -> Unit,
     attachments: List<ChatAttachment>,
     onRemoveAttachment: (String) -> Unit,
+    onPreviewAttachment: (ChatAttachment) -> Unit = {},
     onPickPhotos: () -> Unit,
     onAddQuickMediaUri: (Uri) -> Unit = {},
     managedSkills: List<ManagedSkill> = emptyList(),
@@ -777,6 +778,7 @@ fun GeminiComposer(
                         items(attachments, key = { it.id }) { attachment ->
                             AttachmentThumbnail(
                                 attachment = attachment,
+                                onPreview = { onPreviewAttachment(attachment) },
                                 onRemove = { onRemoveAttachment(attachment.id) }
                             )
                         }
@@ -869,10 +871,11 @@ fun GeminiComposer(
                         }
 
                         if (isHoldingQuickMedia) {
+                            val popupOffsetX = with(density) { (-12).dp.roundToPx() }
                             val popupOffsetY = with(density) { (-56).dp.roundToPx() }
                             Popup(
                                 alignment = Alignment.BottomStart,
-                                offset = IntOffset(0, popupOffsetY),
+                                offset = IntOffset(popupOffsetX, popupOffsetY),
                                 onDismissRequest = {
                                     isHoldingQuickMedia = false
                                     hoveredMediaIndex = null
@@ -1356,6 +1359,7 @@ private fun AttachSquircleTile(
 @Composable
 private fun AttachmentThumbnail(
     attachment: ChatAttachment,
+    onPreview: () -> Unit = {},
     onRemove: () -> Unit
 ) {
     val isImage = attachment.mimeType.startsWith("image/", ignoreCase = true)
@@ -1371,6 +1375,7 @@ private fun AttachmentThumbnail(
                     .fillMaxSize()
                     .clip(RoundedCornerShape(14.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                    .clickable(onClick = onPreview)
             )
         } else {
             Column(
@@ -1405,14 +1410,14 @@ private fun AttachmentThumbnail(
                 .padding(3.dp)
                 .size(20.dp)
                 .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f))
+                .background(Color.Black.copy(alpha = 0.76f))
                 .clickable(onClick = onRemove),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = "Удалить вложение",
-                tint = MaterialTheme.colorScheme.inverseOnSurface,
+                tint = Color.White,
                 modifier = Modifier.size(13.dp)
             )
         }
@@ -1546,7 +1551,7 @@ private fun QuickMediaHoldRowOverlay(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier.padding(bottom = 8.dp)
+        modifier = Modifier.padding(start = 14.dp, end = 18.dp, top = 32.dp, bottom = 10.dp)
     ) {
         // «Все медиа» pill appears when dragging finger UP above the row
         AnimatedVisibility(
@@ -1608,11 +1613,7 @@ private fun QuickMediaHoldRowOverlay(
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         shadowElevation = if (isHovered) 12.dp else 6.dp,
-                        border = if (isHovered) {
-                            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-                        } else {
-                            null
-                        },
+                        border = null,
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         modifier = Modifier
                             .size(64.dp)
