@@ -1314,9 +1314,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         if (text.isBlank() || _uiState.value.isAgentStreaming) return
         val quote = _uiState.value.agentReplyQuote
         val effectivePrompt = if (!quote.isNullOrBlank()) {
-            "> $quote
-
-$text"
+            "> $quote\n\n$text"
         } else {
             text
         }

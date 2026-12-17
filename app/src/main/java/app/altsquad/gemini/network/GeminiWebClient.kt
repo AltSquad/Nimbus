@@ -1878,7 +1878,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val request = Request.Builder()
             .url(url)
             .get()
-            .header("User-Agent", WEB_USER_AGENT)
+            .header("User-Agent", CHROME_ANDROID_UA)
             .header("Accept", "application/json")
             .header("Referer", "https://gemini.google.com/agent")
             .build()
@@ -1890,7 +1890,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 url = url,
                 statusCode = resp.code,
                 requestSummary = "sig=${querySignature.take(18)}",
-                responsePreview = bodyStr.take(400),
+                responseSnippet = bodyStr.take(400),
                 error = if (!resp.isSuccessful) "HTTP ${resp.code}" else null
             )
             if (!resp.isSuccessful) {
@@ -1916,7 +1916,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val request = Request.Builder()
             .url(url)
             .post(bodyPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .header("User-Agent", WEB_USER_AGENT)
+            .header("User-Agent", CHROME_ANDROID_UA)
             .header("Accept", "application/json")
             .header("Origin", "https://gemini.google.com")
             .header("Referer", "https://gemini.google.com/agent")
@@ -2074,7 +2074,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val iconUrl = item.strAt(5)?.trim()?.takeIf { it.startsWith("http") }
                 val metaArr = item.arrAt(15)
                 val oauthArr = metaArr?.arrAt(4)
-                val requiresOAuth = oauthArr?.boolAt(0) == true
+                val requiresOAuth = (oauthArr?.getOrNull(0) as? JsonPrimitive)?.booleanOrNull == true
                 result.add(
                     GeminiConnector(
                         id = id,
