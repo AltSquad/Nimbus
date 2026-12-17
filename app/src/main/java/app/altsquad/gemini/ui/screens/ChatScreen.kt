@@ -192,6 +192,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.withTimeoutOrNull
 import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.CanvasArtifact
 import app.altsquad.gemini.data.RealUsageLimits
@@ -421,7 +428,12 @@ fun ChatScreen(
     val setInputText: (String) -> Unit = { onUpdateDraftText(it) }
     var drawerSearch by rememberSaveable { mutableStateOf("") }
     var showModelMenu by remember { mutableStateOf(false) }
+    var isHoldingModelMenu by remember { mutableStateOf(false) }
+    var hoveredModelIndex by remember { mutableStateOf<Int?>(null) }
     var showAccountSheet by remember { mutableStateOf(false) }
+    var isHoldingAccountMenu by remember { mutableStateOf(false) }
+    var hoveredAccountItemIndex by remember { mutableStateOf<Int?>(null) }
+    val density = LocalDensity.current
     var showLibrarySheet by remember { mutableStateOf(false) }
     var showMapPickerDialog by remember { mutableStateOf(false) }
     var showVideosSheet by remember { mutableStateOf(false) }
@@ -665,47 +677,6 @@ fun ChatScreen(
             image = previewImage!!,
             imageLoader = authenticatedImageLoader,
             onDismiss = { previewImage = null }
-        )
-    }
-
-    if (showModelMenu) {
-        ModelSelectorSheet(
-            models = uiState.availableModels,
-            selectedModel = uiState.selectedModel,
-            onDismissRequest = { showModelMenu = false },
-            onSelectModel = { model ->
-                onSelectModel(model)
-                showModelMenu = false
-            }
-        )
-    }
-
-    if (showAccountSheet) {
-        QuickAccountSwitcherSheet(
-            accountEmail = uiState.accountEmail,
-            isGuestMode = uiState.isGuestMode,
-            savedAccounts = uiState.savedAccounts,
-            activeAccountId = uiState.activeAccountId,
-            onDismissRequest = { showAccountSheet = false },
-            onSwitchAccount = { accountId ->
-                showAccountSheet = false
-                onSwitchAccount(accountId)
-            },
-            onRemoveAccount = { accountId ->
-                onRemoveAccount(accountId)
-            },
-            onAddAccount = {
-                showAccountSheet = false
-                onAddAccount()
-            },
-            onEnterGuestMode = {
-                showAccountSheet = false
-                onEnterGuestMode()
-            },
-            onOpenSettings = {
-                showAccountSheet = false
-                onOpenSettings()
-            }
         )
     }
 
@@ -959,6 +930,11 @@ fun ChatScreen(
                         onTextChange = setInputText,
                         attachments = uiState.pendingAttachments,
                         onRemoveAttachment = onRemoveAttachment,
+                        onPreviewAttachment = { att ->
+                            if (att.mimeType.startsWith("image/", ignoreCase = true)) {
+                                previewImage = GeneratedImage(url = att.localUri, title = att.fileName)
+                            }
+                        },
                         onAddQuickMediaUri = { uri -> onAddAttachments(listOf(uri)) },
                         managedSkills = uiState.managedSkills,
                         recommendedSkills = uiState.recommendedSkills,
@@ -1186,37 +1162,132 @@ fun ChatScreen(
                                     }
                                 },
                                 title = {
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .clickable {
-                                                NimbusHaptics.tick(context)
-                                                showModelMenu = true
-                                            }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    Box {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (showModelMenu) {
+                                                MaterialTheme.colorScheme.surfaceContainerHighest
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f)
+                                            },
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .pointerInput(uiState.availableModels, showModelMenu) {
+                                                    val longPressMs = viewConfiguration.longPressTimeoutMillis
+                                                    val rowHeightPx = with(density) { 48.dp.toPx() }
+                                                    val topOffsetPx = with(density) { 52.dp.toPx() }
+                                                    awaitEachGesture {
+                                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                                        down.consume()
+                                                        val quickUp = withTimeoutOrNull(longPressMs) {
+                                                            while (true) {
+                                                                val event = awaitPointerEvent()
+                                                                val change = event.changes.firstOrNull { it.id == down.id } ?: continue
+                                                                if (!change.pressed) {
+                                                                    change.consume()
+                                                                    return@withTimeoutOrNull true
+                                                                }
+                                                            }
+                                                            @Suppress("UNREACHABLE_CODE")
+                                                            false
+                                                        }
+                                                        if (quickUp == true) {
+                                                            NimbusHaptics.tick(context)
+                                                            isHoldingModelMenu = false
+                                                            hoveredModelIndex = null
+                                                            showModelMenu = !showModelMenu
+                                                            return@awaitEachGesture
+                                                        }
+                                                        // Long press hold -> open anchored menu and track vertical slide
+                                                        NimbusHaptics.confirm(context)
+                                                        isHoldingModelMenu = true
+                                                        showModelMenu = true
+                                                        hoveredModelIndex = null
+                                                        var lastHover: Int? = null
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                            change.consume()
+                                                            if (!change.pressed) break
+                                                            val relY = change.position.y - topOffsetPx
+                                                            val nextIdx = if (relY >= 0f && uiState.availableModels.isNotEmpty()) {
+                                                                val idx = (relY / rowHeightPx).toInt()
+                                                                if (idx in uiState.availableModels.indices) idx else null
+                                                            } else {
+                                                                null
+                                                            }
+                                                            if (nextIdx != lastHover) {
+                                                                lastHover = nextIdx
+                                                                hoveredModelIndex = nextIdx
+                                                                if (nextIdx != null) {
+                                                                    NimbusHaptics.tick(context)
+                                                                }
+                                                            }
+                                                        }
+                                                        val chosenIdx = lastHover
+                                                        if (chosenIdx != null && chosenIdx in uiState.availableModels.indices) {
+                                                            NimbusHaptics.confirm(context)
+                                                            onSelectModel(uiState.availableModels[chosenIdx])
+                                                        }
+                                                        isHoldingModelMenu = false
+                                                        hoveredModelIndex = null
+                                                        showModelMenu = false
+                                                    }
+                                                }
                                         ) {
-                                            Text(
-                                                text = modelDisplayTitle,
-                                                style = MaterialTheme.typography.titleMedium.copy(
-                                                    fontWeight = FontWeight.SemiBold
-                                                ),
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.widthIn(max = 152.dp)
-                                            )
-                                            Icon(
-                                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                                contentDescription = "Выбрать модель",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp)
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = modelDisplayTitle,
+                                                    style = MaterialTheme.typography.titleMedium.copy(
+                                                        fontWeight = FontWeight.SemiBold
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.widthIn(max = 152.dp)
+                                                )
+                                                Icon(
+                                                    imageVector = if (showModelMenu) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                                    contentDescription = "Выбрать модель",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+
+                                        if (showModelMenu) {
+                                            val popupY = with(density) { 46.dp.roundToPx() }
+                                            Popup(
+                                                alignment = Alignment.TopStart,
+                                                offset = IntOffset(0, popupY),
+                                                onDismissRequest = {
+                                                    showModelMenu = false
+                                                    isHoldingModelMenu = false
+                                                    hoveredModelIndex = null
+                                                },
+                                                properties = PopupProperties(
+                                                    focusable = !isHoldingModelMenu,
+                                                    dismissOnBackPress = true,
+                                                    dismissOnClickOutside = !isHoldingModelMenu
+                                                )
+                                            ) {
+                                                ModelSelectorPopover(
+                                                    models = uiState.availableModels,
+                                                    selectedModel = uiState.selectedModel,
+                                                    hoveredIndex = hoveredModelIndex,
+                                                    onSelectModel = { model ->
+                                                        NimbusHaptics.confirm(context)
+                                                        onSelectModel(model)
+                                                        showModelMenu = false
+                                                        isHoldingModelMenu = false
+                                                        hoveredModelIndex = null
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
                                 },
@@ -1312,22 +1383,172 @@ fun ChatScreen(
 
                                     Spacer(modifier = Modifier.width(2.dp))
 
-                                    WavyAvatarLimitRing(
-                                        ringMode = if (uiState.isGuestMode) {
-                                            AvatarLimitRingMode.HIDDEN
-                                        } else {
-                                            uiState.settings.avatarLimitRingMode
-                                        },
-                                        usageLimits = uiState.realUsageLimits,
-                                        modifier = Modifier.padding(end = 8.dp)
-                                    ) {
-                                        AccountAvatarButton(
-                                            accountEmail = if (uiState.isGuestMode) null else uiState.accountEmail,
-                                            avatarUrl = if (uiState.isGuestMode) null else uiState.accountAvatarUrl,
-                                            imageLoader = authenticatedImageLoader,
-                                            isGuestMode = uiState.isGuestMode,
-                                            onClick = { showAccountSheet = true }
-                                        )
+                                    Box(modifier = Modifier.padding(end = 8.dp)) {
+                                        val accountActionCount = if (uiState.isGuestMode) 2 else 3
+                                        val totalAccountItems = uiState.savedAccounts.size + accountActionCount
+                                        WavyAvatarLimitRing(
+                                            ringMode = if (uiState.isGuestMode) {
+                                                AvatarLimitRingMode.HIDDEN
+                                            } else {
+                                                uiState.settings.avatarLimitRingMode
+                                            },
+                                            usageLimits = uiState.realUsageLimits
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .pointerInput(uiState.savedAccounts, uiState.isGuestMode, showAccountSheet) {
+                                                        val longPressMs = viewConfiguration.longPressTimeoutMillis
+                                                        val accountRowPx = with(density) { 52.dp.toPx() }
+                                                        val actionRowPx = with(density) { 46.dp.toPx() }
+                                                        val dividerPx = with(density) { 10.dp.toPx() }
+                                                        val topOffsetPx = with(density) { 52.dp.toPx() }
+                                                        val accountsBlockPx = uiState.savedAccounts.size * accountRowPx
+                                                        awaitEachGesture {
+                                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                                            down.consume()
+                                                            val quickUp = withTimeoutOrNull(longPressMs) {
+                                                                while (true) {
+                                                                    val event = awaitPointerEvent()
+                                                                    val change = event.changes.firstOrNull { it.id == down.id } ?: continue
+                                                                    if (!change.pressed) {
+                                                                        change.consume()
+                                                                        return@withTimeoutOrNull true
+                                                                    }
+                                                                }
+                                                                @Suppress("UNREACHABLE_CODE")
+                                                                false
+                                                            }
+                                                            if (quickUp == true) {
+                                                                NimbusHaptics.tick(context)
+                                                                isHoldingAccountMenu = false
+                                                                hoveredAccountItemIndex = null
+                                                                showAccountSheet = !showAccountSheet
+                                                                return@awaitEachGesture
+                                                            }
+                                                            NimbusHaptics.confirm(context)
+                                                            isHoldingAccountMenu = true
+                                                            showAccountSheet = true
+                                                            hoveredAccountItemIndex = null
+                                                            var lastHover: Int? = null
+                                                            while (true) {
+                                                                val event = awaitPointerEvent()
+                                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                                change.consume()
+                                                                if (!change.pressed) break
+                                                                val relY = change.position.y - topOffsetPx
+                                                                val nextIdx = if (relY >= 0f) {
+                                                                    if (uiState.savedAccounts.isNotEmpty() && relY < accountsBlockPx) {
+                                                                        (relY / accountRowPx).toInt().coerceIn(0, uiState.savedAccounts.lastIndex)
+                                                                    } else {
+                                                                        val afterAccounts = if (uiState.savedAccounts.isNotEmpty()) {
+                                                                            relY - accountsBlockPx - dividerPx
+                                                                        } else {
+                                                                            relY
+                                                                        }
+                                                                        if (afterAccounts >= 0f) {
+                                                                            val aIdx = (afterAccounts / actionRowPx).toInt()
+                                                                            if (aIdx in 0 until accountActionCount) uiState.savedAccounts.size + aIdx else null
+                                                                        } else null
+                                                                    }
+                                                                } else null
+                                                                if (nextIdx != lastHover) {
+                                                                    lastHover = nextIdx
+                                                                    hoveredAccountItemIndex = nextIdx
+                                                                    if (nextIdx != null) {
+                                                                        NimbusHaptics.tick(context)
+                                                                    }
+                                                                }
+                                                            }
+                                                            val chosen = lastHover
+                                                            if (chosen != null && chosen in 0 until totalAccountItems) {
+                                                                NimbusHaptics.confirm(context)
+                                                                if (chosen < uiState.savedAccounts.size) {
+                                                                    val targetAcc = uiState.savedAccounts[chosen]
+                                                                    if (uiState.isGuestMode || targetAcc.id != uiState.activeAccountId) {
+                                                                        onSwitchAccount(targetAcc.id)
+                                                                    }
+                                                                } else {
+                                                                    val actionOffset = chosen - uiState.savedAccounts.size
+                                                                    when {
+                                                                        actionOffset == 0 -> onAddAccount()
+                                                                        !uiState.isGuestMode && actionOffset == 1 -> onEnterGuestMode()
+                                                                        else -> onOpenSettings()
+                                                                    }
+                                                                }
+                                                            }
+                                                            isHoldingAccountMenu = false
+                                                            hoveredAccountItemIndex = null
+                                                            showAccountSheet = false
+                                                        }
+                                                    }
+                                            ) {
+                                                AccountAvatarButton(
+                                                    accountEmail = if (uiState.isGuestMode) null else uiState.accountEmail,
+                                                    avatarUrl = if (uiState.isGuestMode) null else uiState.accountAvatarUrl,
+                                                    imageLoader = authenticatedImageLoader,
+                                                    isGuestMode = uiState.isGuestMode,
+                                                    enableClick = false
+                                                )
+                                            }
+                                        }
+
+                                        if (showAccountSheet) {
+                                            val popupY = with(density) { 46.dp.roundToPx() }
+                                            Popup(
+                                                alignment = Alignment.TopEnd,
+                                                offset = IntOffset(0, popupY),
+                                                onDismissRequest = {
+                                                    showAccountSheet = false
+                                                    isHoldingAccountMenu = false
+                                                    hoveredAccountItemIndex = null
+                                                },
+                                                properties = PopupProperties(
+                                                    focusable = !isHoldingAccountMenu,
+                                                    dismissOnBackPress = true,
+                                                    dismissOnClickOutside = !isHoldingAccountMenu
+                                                )
+                                            ) {
+                                                QuickAccountSwitcherPopover(
+                                                    isGuestMode = uiState.isGuestMode,
+                                                    savedAccounts = uiState.savedAccounts,
+                                                    activeAccountId = uiState.activeAccountId,
+                                                    hoveredItemIndex = hoveredAccountItemIndex,
+                                                    onSwitchAccount = { accountId ->
+                                                        NimbusHaptics.confirm(context)
+                                                        showAccountSheet = false
+                                                        isHoldingAccountMenu = false
+                                                        hoveredAccountItemIndex = null
+                                                        onSwitchAccount(accountId)
+                                                    },
+                                                    onRemoveAccount = { accountId ->
+                                                        NimbusHaptics.tick(context)
+                                                        onRemoveAccount(accountId)
+                                                    },
+                                                    onAddAccount = {
+                                                        NimbusHaptics.confirm(context)
+                                                        showAccountSheet = false
+                                                        isHoldingAccountMenu = false
+                                                        hoveredAccountItemIndex = null
+                                                        onAddAccount()
+                                                    },
+                                                    onEnterGuestMode = {
+                                                        NimbusHaptics.confirm(context)
+                                                        showAccountSheet = false
+                                                        isHoldingAccountMenu = false
+                                                        hoveredAccountItemIndex = null
+                                                        onEnterGuestMode()
+                                                    },
+                                                    onOpenSettings = {
+                                                        NimbusHaptics.confirm(context)
+                                                        showAccountSheet = false
+                                                        isHoldingAccountMenu = false
+                                                        hoveredAccountItemIndex = null
+                                                        onOpenSettings()
+                                                    }
+                                                )
+                                            }
+                                        }
                                     }
                                 },
                                 colors = TopAppBarDefaults.topAppBarColors(
@@ -1612,7 +1833,8 @@ private fun AccountAvatarButton(
     avatarUrl: String? = null,
     imageLoader: ImageLoader? = null,
     isGuestMode: Boolean = false,
-    onClick: () -> Unit,
+    enableClick: Boolean = true,
+    onClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val initial = if (isGuestMode) null else accountEmail?.trim()?.firstOrNull()?.uppercaseChar()
@@ -1634,10 +1856,16 @@ private fun AccountAvatarButton(
             .size(32.dp)
             .scale(scale)
             .clip(CircleShape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick
+            .then(
+                if (enableClick) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = onClick
+                    )
+                } else {
+                    Modifier
+                }
             )
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -1674,80 +1902,67 @@ private fun AccountAvatarButton(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ModelSelectorSheet(
+private fun ModelSelectorPopover(
     models: List<DiscoveredModel>,
     selectedModel: DiscoveredModel?,
-    onDismissRequest: () -> Unit,
+    hoveredIndex: Int? = null,
     onSelectModel: (DiscoveredModel) -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
-        sheetState = sheetState,
-        dragHandle = { NimbusCleanDragHandle() },
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 10.dp,
+        tonalElevation = 3.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+        modifier = Modifier
+            .widthIn(min = 216.dp, max = 276.dp)
+            .padding(top = 2.dp)
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(
-                text = "Выбор модели",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
-            )
-
             if (models.isEmpty()) {
                 Text(
-                    text = "Список моделей загружается...",
+                    text = "Загрузка моделей...",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp)
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
                 )
             } else {
                 models.forEachIndexed { idx, model ->
                     val isSelected = model.id == selectedModel?.id
-                    val shape = when {
-                        models.size == 1 -> RoundedCornerShape(24.dp)
-                        idx == 0 -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
-                        idx == models.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 24.dp, bottomEnd = 24.dp)
-                        else -> RoundedCornerShape(6.dp)
-                    }
+                    val isHovered = hoveredIndex == idx
                     val cleanName = stripGeminiPrefix(model.displayName.ifBlank { model.shortName })
                         .ifEmpty { model.id }
-
+                    val rowColor = when {
+                        isHovered -> MaterialTheme.colorScheme.secondaryContainer
+                        isSelected -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                        else -> Color.Transparent
+                    }
                     Surface(
-                        shape = shape,
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
+                        shape = RoundedCornerShape(16.dp),
+                        color = rowColor,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(shape)
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(16.dp))
                             .clickable { onSelectModel(model) }
                     ) {
                         Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 15.dp),
+                                .fillMaxSize()
+                                .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
                                 text = cleanName,
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontWeight = if (isSelected || isHovered) FontWeight.SemiBold else FontWeight.Medium
                                 ),
-                                color = if (isSelected) {
+                                color = if (isSelected || isHovered) {
                                     MaterialTheme.colorScheme.onSecondaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
@@ -1757,184 +1972,216 @@ private fun ModelSelectorSheet(
                                 modifier = Modifier.weight(1f)
                             )
                             if (isSelected) {
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = "Выбрано",
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun QuickAccountSwitcherSheet(
-    accountEmail: String?,
+private fun QuickAccountSwitcherPopover(
     isGuestMode: Boolean,
     savedAccounts: List<SavedAccount>,
     activeAccountId: String?,
-    onDismissRequest: () -> Unit,
+    hoveredItemIndex: Int? = null,
     onSwitchAccount: (String) -> Unit,
     onRemoveAccount: (String) -> Unit,
     onAddAccount: () -> Unit,
     onEnterGuestMode: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
-        sheetState = sheetState,
-        dragHandle = { NimbusCleanDragHandle() },
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shadowElevation = 10.dp,
+        tonalElevation = 3.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+        modifier = Modifier
+            .width(268.dp)
+            .padding(top = 2.dp)
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(
-                text = "Аккаунты Nimbus",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-            )
-
             if (savedAccounts.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    savedAccounts.forEachIndexed { idx, acc ->
-                        val isActive = !isGuestMode && acc.id == activeAccountId
-                        val shape = when {
-                            savedAccounts.size == 1 -> RoundedCornerShape(24.dp)
-                            idx == 0 -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
-                            idx == savedAccounts.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 24.dp, bottomEnd = 24.dp)
-                            else -> RoundedCornerShape(6.dp)
-                        }
-                        Surface(
-                            shape = shape,
-                            color = if (isActive) {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            },
+                savedAccounts.forEachIndexed { idx, acc ->
+                    val isActive = !isGuestMode && acc.id == activeAccountId
+                    val isHovered = hoveredItemIndex == idx
+                    val rowBg = when {
+                        isHovered -> MaterialTheme.colorScheme.secondaryContainer
+                        isActive -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                        else -> Color.Transparent
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = rowBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable {
+                                if (!isActive) onSwitchAccount(acc.id)
+                            }
+                    ) {
+                        Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(shape)
-                                .clickable {
-                                    if (!isActive) onSwitchAccount(acc.id) else onDismissRequest()
-                                }
+                                .fillMaxSize()
+                                .padding(start = 10.dp, end = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            Surface(
+                                shape = CircleShape,
+                                color = if (isActive || isHovered) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                },
+                                modifier = Modifier.size(30.dp)
                             ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (isActive) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerHighest
-                                    },
-                                    modifier = Modifier.size(36.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        val letter = acc.label.trim().firstOrNull()?.uppercaseChar()
-                                        if (letter != null) {
-                                            Text(
-                                                text = letter.toString(),
-                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = if (isActive) {
-                                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                }
-                                            )
-                                        } else {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Person,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = acc.label,
-                                        style = MaterialTheme.typography.bodyLarge.copy(
-                                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (isActive) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    val letter = acc.label.trim().firstOrNull()?.uppercaseChar()
+                                    if (letter != null) {
                                         Text(
-                                            text = "Активный",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
+                                            text = letter.toString(),
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (isActive || isHovered) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Person,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
                                         )
                                     }
                                 }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = acc.label,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = if (isActive || isHovered) FontWeight.SemiBold else FontWeight.Medium
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 if (isActive) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = "Активный",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
+                                    Text(
+                                        text = "Активный",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
                                     )
                                 }
-                                IconButton(
-                                    onClick = { onRemoveAccount(acc.id) },
-                                    modifier = Modifier.size(30.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Удалить аккаунт",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+                            }
+                            if (isActive) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Активный",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onRemoveAccount(acc.id) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Удалить аккаунт",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
                             }
                         }
                     }
                 }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                DrawerContextMenuRow(
-                    icon = Icons.Rounded.PersonAdd,
-                    label = "Добавить аккаунт Google",
-                    onClick = onAddAccount
-                )
-                if (!isGuestMode) {
-                    DrawerContextMenuRow(
-                        icon = Icons.Rounded.PersonOff,
-                        label = "Без аккаунта (Гость)",
-                        onClick = onEnterGuestMode
-                    )
-                }
-                DrawerContextMenuRow(
-                    icon = Icons.Rounded.Settings,
-                    label = "Настройки",
-                    onClick = onOpenSettings
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            val baseIdx = savedAccounts.size
+            PopoverActionRow(
+                icon = Icons.Rounded.PersonAdd,
+                label = "Добавить аккаунт Google",
+                isHovered = hoveredItemIndex == baseIdx,
+                onClick = onAddAccount
+            )
+            if (!isGuestMode) {
+                PopoverActionRow(
+                    icon = Icons.Rounded.PersonOff,
+                    label = "Без аккаунта (Гость)",
+                    isHovered = hoveredItemIndex == baseIdx + 1,
+                    onClick = onEnterGuestMode
+                )
+            }
+            val settingsIdx = if (isGuestMode) baseIdx + 1 else baseIdx + 2
+            PopoverActionRow(
+                icon = Icons.Rounded.Settings,
+                label = "Настройки",
+                isHovered = hoveredItemIndex == settingsIdx,
+                onClick = onOpenSettings
+            )
+        }
+    }
+}
+
+@Composable
+private fun PopoverActionRow(
+    icon: ImageVector,
+    label: String,
+    isHovered: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (isHovered) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (isHovered) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = if (isHovered) FontWeight.SemiBold else FontWeight.Medium
+                ),
+                color = if (isHovered) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
