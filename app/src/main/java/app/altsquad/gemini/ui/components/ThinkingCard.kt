@@ -3,21 +3,27 @@ package app.altsquad.gemini.ui.components
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Event
 import androidx.compose.material.icons.rounded.Image
@@ -44,12 +50,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import app.altsquad.gemini.data.TaskStep
@@ -66,7 +68,11 @@ fun resolveReasoningActionIcon(text: String, url: String? = null): ImageVector {
         hay.contains("calendar") || hay.contains("календар") || hay.contains("встреч") ||
             hay.contains("событ") || hay.contains("расписан") -> Icons.Rounded.Event
         hay.contains("bash") || hay.contains("terminal") || hay.contains("shell") ||
-            hay.contains("команд") || hay.contains("выполн") || hay.contains("консол") -> Icons.Rounded.Terminal
+            hay.contains("команд") || hay.contains("консол") || hay.contains("выполн") -> Icons.Rounded.Terminal
+        hay.contains("провер") || hay.contains("изуч") || hay.contains("читаю") ||
+            hay.contains("нахож") || hay.contains("обновл") || hay.contains("удален") ||
+            hay.contains("добавлен") || hay.contains("увелич") || hay.contains(".kt") ||
+            hay.contains(".xml") || hay.contains(".json") || hay.contains("screen") -> Icons.Rounded.DesktopWindows
         hay.contains("code") || hay.contains("python") || hay.contains("kotlin") ||
             hay.contains("script") || hay.contains("скрипт") || hay.contains("код") ||
             hay.contains("github") || hay.contains("git") -> Icons.Rounded.Code
@@ -83,47 +89,88 @@ fun resolveReasoningActionIcon(text: String, url: String? = null): ImageVector {
             hay.contains("браузер") || hay.contains("сайт") || hay.contains("страниц") ||
             hay.contains("откры") -> Icons.Rounded.Language
         hay.contains("tool") || hay.contains("инструмент") || hay.contains("настрой") ||
-            hay.contains("провер") || hay.contains("анализ") -> Icons.Rounded.Build
+            hay.contains("анализ") -> Icons.Rounded.Build
         else -> Icons.Rounded.AutoAwesome
     }
 }
 
-private data class ThoughtSection(
-    val heading: String?,
-    val body: String
+private data class TimelineEntry(
+    val text: String,
+    val subtitle: String? = null,
+    val icon: ImageVector? = null
 )
 
 private val HEADING_ONLY_REGEX = Regex("^\\*\\*(.+?)\\*\\*:?$")
-private val INLINE_BOLD_OR_CODE_REGEX = Regex("(\\*\\*.+?\\*\\*|`[^`]+`)")
 
-private fun parseThoughtSections(raw: String): List<ThoughtSection> {
-    val lines = raw.trim().lines()
-    val sections = mutableListOf<ThoughtSection>()
-    var currentHeading: String? = null
-    val bodyBuf = StringBuilder()
+private fun looksLikeToolAction(line: String): Boolean {
+    val l = line.lowercase()
+    return l.contains("провер") || l.contains("ищу") || l.contains("нахож") ||
+        l.contains("читаю") || l.contains("изуч") || l.contains("обновл") ||
+        l.contains("удален") || l.contains("добавл") || l.contains("поиск") ||
+        l.contains("выполн") || l.contains("откры") || l.contains("созда") ||
+        l.contains("анализ") || l.contains("почт") || l.contains("календар") ||
+        l.contains("файлов") || l.contains("файл") || l.contains(".kt") ||
+        l.contains(".xml") || l.contains("search") || l.contains("read") ||
+        l.contains("check") || l.contains("update") || l.contains("fetch")
+}
 
-    fun flush() {
-        val body = bodyBuf.toString().trim()
-        if (!currentHeading.isNullOrBlank() || body.isNotBlank()) {
-            sections.add(ThoughtSection(currentHeading, body))
+private fun buildTimelineEntries(
+    thoughts: String,
+    taskSteps: List<TaskStep>
+): List<TimelineEntry> {
+    val out = mutableListOf<TimelineEntry>()
+    val seen = LinkedHashSet<String>()
+
+    fun addUnique(entry: TimelineEntry) {
+        val norm = entry.text.trim().lowercase()
+        if (norm.isEmpty()) return
+        if (seen.add(norm)) {
+            out.add(entry)
         }
-        currentHeading = null
-        bodyBuf.clear()
     }
 
-    for (line in lines) {
-        val trimmed = line.trim()
-        val match = HEADING_ONLY_REGEX.matchEntire(trimmed)
-        if (match != null) {
-            flush()
-            currentHeading = match.groupValues[1].trim()
+    for (step in taskSteps) {
+        val title = step.title.ifBlank { step.url ?: "Действие" }.trim()
+        val status = step.status.trim().takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
+        addUnique(
+            TimelineEntry(
+                text = title,
+                subtitle = status,
+                icon = resolveReasoningActionIcon("${step.status} ${step.title}", step.url)
+            )
+        )
+    }
+
+    val rawLines = thoughts.trim().lines()
+    for (rawLine in rawLines) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) continue
+        val headingMatch = HEADING_ONLY_REGEX.matchEntire(trimmed)
+        if (headingMatch != null) {
+            val heading = headingMatch.groupValues[1].trim()
+            addUnique(
+                TimelineEntry(
+                    text = heading,
+                    icon = resolveReasoningActionIcon(heading)
+                )
+            )
         } else {
-            if (bodyBuf.isNotEmpty()) bodyBuf.append('\n')
-            bodyBuf.append(line)
+            val cleaned = trimmed
+                .removePrefix("- ")
+                .removePrefix("* ")
+                .replace("**", "")
+                .trim()
+            if (cleaned.isEmpty()) continue
+            val isAction = looksLikeToolAction(cleaned)
+            addUnique(
+                TimelineEntry(
+                    text = cleaned,
+                    icon = if (isAction) resolveReasoningActionIcon(cleaned) else null
+                )
+            )
         }
     }
-    flush()
-    return sections
+    return out
 }
 
 @Composable
@@ -143,13 +190,19 @@ fun ThinkingCard(
         label = "thinking_chevron_rotation"
     )
 
-    val sections = remember(thoughts) { parseThoughtSections(thoughts) }
-    val actionCount = taskSteps.size + sections.count { !it.heading.isNullOrBlank() }
+    val entries = remember(thoughts, taskSteps) { buildTimelineEntries(thoughts, taskSteps) }
     val headerLabel = when {
         isStreaming && !taskStatus.isNullOrBlank() -> taskStatus
-        isStreaming -> "Думаю..."
-        actionCount > 0 -> "Размышления · $actionCount"
+        isStreaming -> "Думаю над вашим запросом..."
+        entries.isNotEmpty() -> "Размышления · ${entries.size}"
         else -> "Размышления"
+    }
+
+    // Show live 3-step preview even when collapsed during streaming (matches official Gemini)
+    val visibleEntries = when {
+        expanded -> entries
+        isStreaming && entries.isNotEmpty() -> entries.takeLast(3)
+        else -> emptyList()
     }
 
     val shape = RoundedCornerShape(20.dp)
@@ -163,17 +216,20 @@ fun ThinkingCard(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             width = 0.75.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
         )
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    NimbusHaptics.tick(context)
+                    expanded = !expanded
+                }
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        NimbusHaptics.tick(context)
-                        expanded = !expanded
-                    }
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -193,8 +249,8 @@ fun ThinkingCard(
                 }
                 Text(
                     text = headerLabel,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -209,115 +265,97 @@ fun ThinkingCard(
                 )
             }
 
-            if (expanded && (thoughts.isNotBlank() || taskSteps.isNotEmpty())) {
+            if (visibleEntries.isNotEmpty()) {
+                val railColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .padding(start = 12.dp, end = 14.dp, bottom = 12.dp)
                 ) {
-                    if (taskSteps.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            taskSteps.forEach { step ->
-                                val actionIcon = resolveReasoningActionIcon(
-                                    text = "${step.status} ${step.title}",
-                                    url = step.url
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainer,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = actionIcon,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            if (step.status.isNotBlank() && !step.status.equals(step.title, ignoreCase = true)) {
-                                                Text(
-                                                    text = step.status,
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            Text(
-                                                text = step.title.ifBlank { step.url ?: "Действие" },
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
+                    visibleEntries.forEachIndexed { idx, entry ->
+                        val isLast = idx == visibleEntries.lastIndex
+                        val isHighlighted = isStreaming && isLast
+                        val textColor = if (isHighlighted) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+                        }
+                        val iconTint = if (isHighlighted) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            // Vertical timeline rail + contextual action icon (official Gemini style)
+                            Box(
+                                modifier = Modifier
+                                    .width(22.dp)
+                                    .fillMaxHeight(),
+                                contentAlignment = Alignment.TopCenter
+                            ) {
+                                // Continuous vertical rail connecting steps
+                                if (!isLast || entry.icon == null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .fillMaxHeight()
+                                            .padding(
+                                                top = if (entry.icon != null) 20.dp else 0.dp
                                             )
-                                        }
-                                    }
+                                            .background(railColor)
+                                    )
                                 }
+                                if (entry.icon != null) {
+                                    Icon(
+                                        imageVector = entry.icon,
+                                        contentDescription = null,
+                                        tint = iconTint,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(16.dp)
+                                    )
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(bottom = if (isLast) 2.dp else 10.dp)
+                            ) {
+                                if (!entry.subtitle.isNullOrBlank()) {
+                                    Text(
+                                        text = entry.subtitle,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = entry.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = textColor,
+                                    maxLines = if (expanded) 4 else 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
-
-                    sections.forEach { section ->
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (!section.heading.isNullOrBlank()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = resolveReasoningActionIcon(section.heading),
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = section.heading,
-                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                            }
-                            if (section.body.isNotBlank()) {
-                                val formatted = remember(section.body) {
-                                    buildAnnotatedString {
-                                        var lastIdx = 0
-                                        for (m in INLINE_BOLD_OR_CODE_REGEX.findAll(section.body)) {
-                                            if (m.range.first > lastIdx) {
-                                                append(section.body.substring(lastIdx, m.range.first))
-                                            }
-                                            val token = m.value
-                                            if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
-                                                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                                                    append(token.substring(2, token.length - 2))
-                                                }
-                                            } else if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
-                                                withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) {
-                                                    append(token.substring(1, token.length - 1))
-                                                }
-                                            } else {
-                                                append(token)
-                                            }
-                                            lastIdx = m.range.last + 1
-                                        }
-                                        if (lastIdx < section.body.length) {
-                                            append(section.body.substring(lastIdx))
-                                        }
-                                    }
-                                }
-                                Text(
-                                    text = formatted,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        }
+                    if (!expanded && entries.size > visibleEntries.size) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Ещё ${entries.size - visibleEntries.size} шагов — нажмите, чтобы раскрыть",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 32.dp)
+                        )
                     }
                 }
             }
