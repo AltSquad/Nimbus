@@ -879,7 +879,7 @@ fun AssistantOverlayContent(
                         NimbusHaptics.responseComplete(context)
                         if (speakNextReply && chunk.text.isNotBlank()) {
                             speakNextReply = false
-                            ttsController.speak(chunk.text, preferredVoiceName = ttsVoiceName, languageTag = voiceLanguage)
+                            ttsController.speakWithGeminiOrLocal(chunk.text, preferredVoiceName = ttsVoiceName, languageTag = voiceLanguage, webClient = webClient)
                         }
                     }
                 }

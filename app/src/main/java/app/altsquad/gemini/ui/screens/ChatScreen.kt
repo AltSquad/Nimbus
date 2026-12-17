@@ -976,14 +976,19 @@ fun ChatScreen(
                         .fillMaxSize()
                         .onSizeChanged { backdropHeightPx = it.height }
                 ) {
+                    val isProgressiveBlur = resolvedHeaderStyle == ChatHeaderStyle.PROGRESSIVE_BLUR
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .drawWithContent {
-                                chatBackdropLayer.record {
-                                    this@drawWithContent.drawContent()
+                                if (isProgressiveBlur && !chatBackdropLayer.isReleased) {
+                                    chatBackdropLayer.record {
+                                        this@drawWithContent.drawContent()
+                                    }
+                                    drawLayer(chatBackdropLayer)
+                                } else {
+                                    drawContent()
                                 }
-                                drawLayer(chatBackdropLayer)
                             }
                     ) {
                     if (activeMessages.isEmpty()) {
@@ -1101,6 +1106,7 @@ fun ChatScreen(
                         }
                     }
 
+                    }
                     }
 
                     // Full-bleed overlaid header so messages scroll behind HUG / PROGRESSIVE_BLUR / GRADIENT
@@ -1586,9 +1592,6 @@ fun ChatScreen(
                                     containerColor = Color.Transparent
                                 )
                             )
-
-
-                        }
                         }
                     }
 
