@@ -101,9 +101,15 @@ import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.RecommendedSchedule
 import app.altsquad.gemini.data.RecommendedSkill
 import app.altsquad.gemini.ui.components.Hero3DBadge
+import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
+import androidx.compose.foundation.isSystemInDarkTheme
+import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.decode.SvgDecoder
+import coil.request.ImageRequest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -123,8 +129,20 @@ fun AgentScreen(
     onSendMessage: (String) -> Unit
 ) {
     val listState = rememberLazyListState()
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var inputText by rememberSaveable { mutableStateOf("") }
+    var wasAgentStreaming by remember { mutableStateOf(false) }
+    val lastAssistantLen = turns.lastOrNull()?.assistantText?.length ?: 0
+    LaunchedEffect(isStreaming, lastAssistantLen) {
+        if (isStreaming && lastAssistantLen > 0) {
+            NimbusHaptics.streamTick(context)
+        }
+        if (wasAgentStreaming && !isStreaming && lastAssistantLen > 0) {
+            NimbusHaptics.responseComplete(context)
+        }
+        wasAgentStreaming = isStreaming
+    }
     var showOverlay by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var selectedMessageForActions by remember { mutableStateOf<String?>(null) }
@@ -312,6 +330,7 @@ fun AgentScreen(
                                 val trimmed = inputText.trim()
                                 if (trimmed.isNotBlank() && !isStreaming) {
                                     inputText = ""
+                                    NimbusHaptics.send(context)
                                     onSendMessage(trimmed)
                                 }
                             },
@@ -461,6 +480,7 @@ fun AgentScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
+                                            NimbusHaptics.send(context)
                                             showOverlay = false
                                             onSendMessage(rec.prompt)
                                         }
@@ -828,7 +848,7 @@ fun CustomizeChatsScreen(
                 listOf("Поиск", "Коннекторы", "Навыки").forEachIndexed { idx, label ->
                     FilterChip(
                         selected = selectedTab == idx,
-                        onClick = { selectedTab = idx },
+                        onClick = { if (selectedTab != idx) NimbusHaptics.tick(context); selectedTab = idx },
                         label = { Text(label, maxLines = 1, softWrap = false) }
                     )
                 }
@@ -876,7 +896,7 @@ fun CustomizeChatsScreen(
                                     )
                                 }
                             } else {
-                                onToggleConnector(conn, enable)
+                                NimbusHaptics.toggle(context, enable); onToggleConnector(conn, enable)
                             }
                         },
                         onUseConnector = onUseConnector
@@ -893,7 +913,7 @@ fun CustomizeChatsScreen(
                                     )
                                 }
                             } else {
-                                onToggleConnector(conn, enable)
+                                NimbusHaptics.toggle(context, enable); onToggleConnector(conn, enable)
                             }
                         },
                         onUseConnector = onUseConnector
@@ -1034,18 +1054,42 @@ private fun ConnectorRowCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val iconContext = LocalContext.current
+            val isDarkSurface = MaterialTheme.colorScheme.surface.red * 0.299f +
+                MaterialTheme.colorScheme.surface.green * 0.587f +
+                MaterialTheme.colorScheme.surface.blue * 0.114f < 0.5f
+            val effectiveIconUrl = if (isDarkSurface && !connector.darkIconUrl.isNullOrBlank()) {
+                connector.darkIconUrl
+            } else {
+                connector.iconUrl
+            }
+            val svgImageLoader = remember(iconContext) {
+                ConnectorSvgImageLoader.get(iconContext)
+            }
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHighest,
                 modifier = Modifier.size(40.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    if (!connector.iconUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = connector.iconUrl,
+                    if (!effectiveIconUrl.isNullOrBlank()) {
+                        SubcomposeAsyncImage(
+                            model = ImageRequest.Builder(iconContext)
+                                .data(effectiveIconUrl)
+                                .crossfade(true)
+                                .build(),
+                            imageLoader = svgImageLoader,
                             contentDescription = connector.name,
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.size(26.dp)
+                            modifier = Modifier.size(26.dp),
+                            error = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Extension,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         )
                     } else {
                         Icon(
@@ -1117,6 +1161,7 @@ private fun SkillsTabContent(
     onAddSkill: (String) -> Unit,
     onDeleteSkill: (String) -> Unit
 ) {
+    val context = LocalContext.current
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1190,7 +1235,7 @@ private fun SkillsTabContent(
                             }
                             Switch(
                                 checked = skill.enabled,
-                                onCheckedChange = { onToggleSkill(skill.id, it) }
+                                onCheckedChange = { NimbusHaptics.toggle(context, it); onToggleSkill(skill.id, it) }
                             )
                         }
 
@@ -1326,6 +1371,24 @@ private fun AvailableSkillRowCard(
             IconButton(onClick = onAdd) {
                 Icon(Icons.Rounded.Add, contentDescription = "Добавить")
             }
+        }
+    }
+}
+
+
+private object ConnectorSvgImageLoader {
+    @Volatile
+    private var instance: ImageLoader? = null
+
+    fun get(context: android.content.Context): ImageLoader {
+        return instance ?: synchronized(this) {
+            instance ?: ImageLoader.Builder(context.applicationContext)
+                .components {
+                    add(SvgDecoder.Factory())
+                }
+                .crossfade(true)
+                .build()
+                .also { instance = it }
         }
     }
 }

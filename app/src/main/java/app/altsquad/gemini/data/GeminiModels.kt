@@ -176,6 +176,7 @@ data class GeminiConnector(
     val name: String,
     val description: String = "",
     val iconUrl: String? = null,
+    val darkIconUrl: String? = null,
     val category: String = "",
     val isInstalled: Boolean = false,
     val requiresOAuth: Boolean = false
@@ -315,6 +316,8 @@ data class AppSettings(
     val saveHistory: Boolean = true,
     val defaultTemporaryChat: Boolean = false,
     val enhancedAnimations: Boolean = true,
+    val hapticsEnabled: Boolean = true,
+    val useNdotHeadings: Boolean = false,
     val defaultThinkingLevel: Int? = null,
     val notebookAutoSync: Boolean = false,
     val deviceControlEnabled: Boolean = false,

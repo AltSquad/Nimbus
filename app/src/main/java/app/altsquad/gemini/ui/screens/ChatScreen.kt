@@ -217,6 +217,7 @@ import app.altsquad.gemini.ui.components.MusicMiniPlayerCard
 import app.altsquad.gemini.ui.components.LibraryWebViewExtractor
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.Hero3DBadge
+import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.ThinkingCard
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
@@ -342,6 +343,17 @@ fun ChatScreen(
     val listState = rememberLazyListState()
 
     val context = LocalContext.current
+    var wasStreaming by remember { mutableStateOf(false) }
+    val activeStreamLen = uiState.activeSession?.messages?.lastOrNull()?.let { it.text.length + (it.thoughts?.length ?: 0) } ?: 0
+    LaunchedEffect(uiState.isStreaming, activeStreamLen) {
+        if (uiState.isStreaming && activeStreamLen > 0) {
+            NimbusHaptics.streamTick(context)
+        }
+        if (wasStreaming && !uiState.isStreaming && activeStreamLen > 0) {
+            NimbusHaptics.responseComplete(context)
+        }
+        wasStreaming = uiState.isStreaming
+    }
     val authenticatedImageLoader = remember(context, authenticatedImageClient) {
         GeminiWebMediaBridge.init(context.applicationContext)
         ImageLoader.Builder(context)
@@ -488,6 +500,7 @@ fun ChatScreen(
                     icon = Icons.Rounded.PushPin,
                     label = if (target.isPinned) "Открепить" else "Закрепить",
                     onClick = {
+                        NimbusHaptics.toggle(context, !target.isPinned)
                         contextMenuSession = null
                         onTogglePinChat(target.id)
                     }
@@ -537,6 +550,7 @@ fun ChatScreen(
                         val nextTitle = renameDraft.trim()
                         chatPendingRename = null
                         if (nextTitle.isNotEmpty()) {
+                            NimbusHaptics.confirm(context)
                             onRenameChat(target.id, nextTitle)
                         }
                     }
