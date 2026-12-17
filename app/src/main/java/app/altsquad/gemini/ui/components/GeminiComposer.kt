@@ -1,6 +1,7 @@
 package app.altsquad.gemini.ui.components
 
 import android.Manifest
+import android.net.Uri
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import androidx.compose.ui.window.PopupProperties
@@ -192,8 +193,7 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
     )
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun GeminiComposer(
     text: String,
