@@ -395,6 +395,7 @@ fun ChatScreen(
 
     val context = LocalContext.current
     var wasStreaming by remember { mutableStateOf(false) }
+    var pendingDeleteAccount by remember { mutableStateOf<app.altsquad.gemini.data.SavedAccount?>(null) }
     val activeStreamLen = uiState.activeSession?.messages?.lastOrNull()?.let { it.text.length + (it.thoughts?.length ?: 0) } ?: 0
     LaunchedEffect(uiState.isStreaming, activeStreamLen) {
         if (uiState.isStreaming && activeStreamLen > 0) {
@@ -407,6 +408,44 @@ fun ChatScreen(
     }
 
     val autoHandledMessageIds = remember { mutableSetOf<String>() }
+    pendingDeleteAccount?.let { accToDelete ->
+        var secondsLeft by remember(accToDelete.id) { mutableIntStateOf(5) }
+        LaunchedEffect(accToDelete.id) {
+            while (secondsLeft > 0) {
+                delay(1000)
+                secondsLeft -= 1
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteAccount = null },
+            title = { Text("Удалить аккаунт?") },
+            text = {
+                Text("Аккаунт ${accToDelete.label} будет удалён из списка сохранённых аккаунтов Nimbus. Чтобы войти снова, потребуется повторная авторизация.")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = secondsLeft == 0,
+                    onClick = {
+                        NimbusHaptics.warning(context)
+                        val targetId = accToDelete.id
+                        pendingDeleteAccount = null
+                        onRemoveAccount(targetId)
+                    }
+                ) {
+                    Text(
+                        text = if (secondsLeft > 0) "Удалить (${secondsLeft}с)" else "Удалить",
+                        color = if (secondsLeft == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteAccount = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
     val latestAssistantMsg = uiState.activeSession?.messages?.lastOrNull()
     LaunchedEffect(
         uiState.isStreaming,
@@ -1511,8 +1550,8 @@ fun ChatScreen(
                                                             onSwitchAccount(accountId)
                                                         },
                                                         onRemoveAccount = { accountId ->
-                                                            NimbusHaptics.tick(context)
-                                                            onRemoveAccount(accountId)
+                                                            showAccountMenu = false
+                                                            pendingDeleteAccount = uiState.savedAccounts.firstOrNull { it.id == accountId }
                                                         },
                                                         onAddAccount = {
                                                             NimbusHaptics.confirm(context)
@@ -2262,9 +2301,14 @@ private fun QuickAccountSwitcherPopover(
                             .height(50.dp)
                             .scale(rowScale)
                             .clip(RoundedCornerShape(16.dp))
-                            .clickable {
-                                if (!isActive) onSwitchAccount(acc.id)
-                            }
+                            .combinedClickable(
+                                onClick = {
+                                    if (!isActive) onSwitchAccount(acc.id)
+                                },
+                                onLongClick = {
+                                    onRemoveAccount(acc.id)
+                                }
+                            )
                     ) {
                         Row(
                             modifier = Modifier
@@ -2316,7 +2360,7 @@ private fun QuickAccountSwitcherPopover(
                                 )
                                 if (isActive) {
                                     Text(
-                                        text = "Активный",
+                                        text = "Активный • Удержите для удаления",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -2330,17 +2374,7 @@ private fun QuickAccountSwitcherPopover(
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
-                            IconButton(
-                                onClick = { onRemoveAccount(acc.id) },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Удалить аккаунт",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
+
                         }
                     }
                 }

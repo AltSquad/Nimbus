@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
@@ -122,6 +123,8 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var showTrigger by mutableIntStateOf(0)
     private var screenshotVersion by mutableIntStateOf(0)
+    @Volatile
+    private var minimizedTouchRect: Rect? = null
     private var cachedSettings by mutableStateOf(AppSettings())
 
     override fun onCreate() {
@@ -138,6 +141,17 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             if (loaded != null) {
                 cachedSettings = loaded
             }
+        }
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        val rect = minimizedTouchRect
+        if (rect != null && !rect.isEmpty) {
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+            outInsets.touchableRegion.set(rect)
+        } else {
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME
         }
     }
 
@@ -166,7 +180,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             win.statusBarColor = Color.TRANSPARENT
             @Suppress("DEPRECATION")
             win.navigationBarColor = Color.TRANSPARENT
-            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             WindowCompat.setDecorFitsSystemWindows(win, false)
             attachViewTreeOwners()
         }
@@ -208,6 +222,11 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         ttsVoiceName = settings.ttsVoiceName,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
                         mapsEnabled = settings.mapsEnabled,
+                        applyImePadding = false,
+                        onMinimizedTouchBoundsChanged = { rect ->
+                            minimizedTouchRect = rect
+                            window?.window?.decorView?.requestApplyInsets()
+                        },
                         onDismiss = { hide() },
                         onLaunchMain = { prompt, toolMode, action, attachScreenshot, cid, title ->
                             val mainIntent = buildMainAssistantIntent(

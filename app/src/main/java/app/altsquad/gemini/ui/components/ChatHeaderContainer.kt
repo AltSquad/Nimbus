@@ -108,37 +108,34 @@ fun ChatHeaderContainer(
 
         ChatHeaderStyle.PROGRESSIVE_BLUR -> {
             Box(modifier = modifier.fillMaxWidth().clipToBounds()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null) {
-                    // Progressive Gaussian blur bands: strongest at the top, feathering to 0 at the bottom
-                    val blurBands = listOf(
-                        Triple(28.dp, 0.0f, 0.56f),
-                        Triple(16.dp, 0.34f, 0.78f),
-                        Triple(8.dp, 0.56f, 0.94f),
-                        Triple(3.dp, 0.74f, 1.0f)
-                    )
-                    blurBands.forEach { (radiusDp, fadeStart, fadeEnd) ->
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .graphicsLayer {
-                                    compositingStrategy = CompositingStrategy.Offscreen
-                                    val rPx = radiusDp.toPx()
-                                    renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
-                                }
-                                .drawWithContent {
-                                    drawLayer(backdropLayer)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null && !backdropLayer.isReleased) {
+                    // Single lightweight GPU Gaussian blur layer with smooth vertical alpha feather (zero RenderThread OOM)
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .graphicsLayer {
+                                compositingStrategy = CompositingStrategy.Offscreen
+                                val rPx = 18.dp.toPx().coerceAtLeast(1f)
+                                renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
+                            }
+                            .drawWithContent {
+                                if (!backdropLayer.isReleased &&
+                                    size.width > 1f && size.height > 1f &&
+                                    backdropLayer.size.width > 0 && backdropLayer.size.height > 0
+                                ) {
+                                    runCatching { drawLayer(backdropLayer) }
                                     drawRect(
                                         brush = Brush.verticalGradient(
                                             0.0f to Color.White,
-                                            fadeStart to Color.White,
-                                            fadeEnd to Color.Transparent,
+                                            0.55f to Color.White,
+                                            0.88f to Color.White.copy(alpha = 0.25f),
                                             1.0f to Color.Transparent
                                         ),
                                         blendMode = BlendMode.DstIn
                                     )
                                 }
-                        )
-                    }
+                            }
+                    )
                     // Subtle frosted tint so header icons/titles stay crisp while real blur shows through
                     Box(
                         modifier = Modifier
@@ -225,40 +222,39 @@ fun ChatBottomBackdropContainer(
 
         ChatHeaderStyle.PROGRESSIVE_BLUR -> {
             Box(modifier = modifier.fillMaxWidth().clipToBounds()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null && backdropHeightPx > 0) {
-                    // Inverted progressive Gaussian blur bands: 0 at top, strongest at bottom
-                    val blurBands = listOf(
-                        Triple(28.dp, 0.44f, 1.0f),
-                        Triple(16.dp, 0.22f, 0.66f),
-                        Triple(8.dp, 0.06f, 0.44f),
-                        Triple(3.dp, 0.0f, 0.26f)
-                    )
-                    blurBands.forEach { (radiusDp, fadeStart, fadeEnd) ->
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .graphicsLayer {
-                                    compositingStrategy = CompositingStrategy.Offscreen
-                                    val rPx = radiusDp.toPx()
-                                    renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
-                                }
-                                .drawWithContent {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null && !backdropLayer.isReleased && backdropHeightPx > 0) {
+                    // Single lightweight inverted GPU blur layer with safe bounds/release guards
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .graphicsLayer {
+                                compositingStrategy = CompositingStrategy.Offscreen
+                                val rPx = 18.dp.toPx().coerceAtLeast(1f)
+                                renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
+                            }
+                            .drawWithContent {
+                                if (!backdropLayer.isReleased &&
+                                    size.width > 1f && size.height > 1f &&
+                                    backdropLayer.size.width > 0 && backdropLayer.size.height > 0
+                                ) {
                                     val shiftY = -(backdropHeightPx.toFloat() - size.height)
-                                    withTransform({ translate(top = shiftY) }) {
-                                        drawLayer(backdropLayer)
+                                    runCatching {
+                                        withTransform({ translate(top = shiftY) }) {
+                                            drawLayer(backdropLayer)
+                                        }
                                     }
                                     drawRect(
                                         brush = Brush.verticalGradient(
                                             0.0f to Color.Transparent,
-                                            fadeStart to Color.Transparent,
-                                            fadeEnd to Color.White,
+                                            0.12f to Color.White.copy(alpha = 0.25f),
+                                            0.45f to Color.White,
                                             1.0f to Color.White
                                         ),
                                         blendMode = BlendMode.DstIn
                                     )
                                 }
-                        )
-                    }
+                            }
+                    )
                     Box(
                         modifier = Modifier
                             .matchParentSize()

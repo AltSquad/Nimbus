@@ -125,6 +125,8 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -652,6 +654,8 @@ fun AssistantOverlayContent(
     ttsVoiceName: String = "",
     initialPersonalAi: Boolean,
     mapsEnabled: Boolean = false,
+    applyImePadding: Boolean = true,
+    onMinimizedTouchBoundsChanged: (android.graphics.Rect?) -> Unit = {},
     onRequestMicPermission: (() -> Unit)? = null,
     onRequestMediaPermission: (() -> Unit)? = null,
     mediaReloadToken: Int = 0,
@@ -693,7 +697,15 @@ fun AssistantOverlayContent(
     val ttsController = remember(context) { LocalTtsController(context) }
     val isSpeaking by ttsController.isSpeaking.collectAsState()
     DisposableEffect(ttsController) {
-        onDispose { ttsController.destroy() }
+        onDispose {
+            onMinimizedTouchBoundsChanged(null)
+            ttsController.destroy()
+        }
+    }
+    LaunchedEffect(isMinimizedToStar) {
+        if (!isMinimizedToStar) {
+            onMinimizedTouchBoundsChanged(null)
+        }
     }
 
     // Quick media hold-drag gesture state (reused from GeminiComposer)
@@ -966,77 +978,101 @@ fun AssistantOverlayContent(
 
     if (isMinimizedToStar) {
         Box(modifier = Modifier.fillMaxSize()) {
-            val statusLabel = when {
+            val activeStatusLabel = when {
                 isListening -> partialTranscript.ifBlank { "Слушаю..." }
                 isAnyStreaming -> "Думаю..."
                 isSpeaking -> "Говорю..."
-                else -> "Нажми: голос • Удержи: открыть"
+                else -> null
             }
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 18.dp, bottom = 120.dp)
                     .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
-                    .pointerInput(Unit) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            starOffsetX += dragAmount.x
-                            starOffsetY += dragAmount.y
-                        }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = {
-                                NimbusHaptics.tap(context)
-                                when {
-                                    isListening -> voiceController.stopListening()
-                                    isSpeaking -> ttsController.stop()
-                                    else -> {
-                                        val granted = ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.RECORD_AUDIO
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (granted) {
-                                            startOverlayVoice(speakReply = true)
-                                        } else if (onRequestMicPermission != null) {
-                                            onRequestMicPermission()
-                                        } else {
-                                            Toast.makeText(
-                                                context,
-                                                "Разреши доступ к микрофону в настройках Nimbus",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    }
-                                }
-                            },
-                            onLongPress = {
-                                NimbusHaptics.confirm(context)
-                                isMinimizedToStar = false
-                            }
+                    .onGloballyPositioned { coords ->
+                        val b = coords.boundsInWindow()
+                        onMinimizedTouchBoundsChanged(
+                            android.graphics.Rect(
+                                (b.left - 12f).roundToInt().coerceAtLeast(0),
+                                (b.top - 12f).roundToInt().coerceAtLeast(0),
+                                (b.right + 12f).roundToInt(),
+                                (b.bottom + 12f).roundToInt()
+                            )
                         )
                     },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Hero3DBadge(
-                    modifier = Modifier.size(96.dp),
-                    modelAssetPath = "models/gemini_star.binobj",
-                    isActiveSpin = isListening || isAnyStreaming || isSpeaking,
-                    canvasScale = 1.65f
-                )
-                Surface(
-                    shape = CircleShape,
-                    color = coreSurfaceColor.copy(alpha = 0.88f)
+                Box(
+                    modifier = Modifier.size(92.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = statusLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    Hero3DBadge(
+                        modifier = Modifier.fillMaxSize(),
+                        modelAssetPath = "models/gemini_star.binobj",
+                        isActiveSpin = isListening || isAnyStreaming || isSpeaking,
+                        canvasScale = 1.65f
                     )
+                    // Transparent touch overlay ABOVE AndroidView so tap, long-press & drag always fire
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    starOffsetX += dragAmount.x
+                                    starOffsetY += dragAmount.y
+                                }
+                            }
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onTap = {
+                                        NimbusHaptics.tap(context)
+                                        when {
+                                            isListening -> voiceController.stopListening()
+                                            isSpeaking -> ttsController.stop()
+                                            else -> {
+                                                val granted = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.RECORD_AUDIO
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (granted) {
+                                                    startOverlayVoice(speakReply = true)
+                                                } else if (onRequestMicPermission != null) {
+                                                    onRequestMicPermission()
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Разреши доступ к микрофону в настройках Nimbus",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onLongPress = {
+                                        NimbusHaptics.confirm(context)
+                                        onMinimizedTouchBoundsChanged(null)
+                                        isMinimizedToStar = false
+                                    }
+                                )
+                            }
+                    )
+                }
+                if (activeStatusLabel != null) {
+                    Surface(
+                        shape = CircleShape,
+                        color = coreSurfaceColor.copy(alpha = 0.90f)
+                    ) {
+                        Text(
+                            text = activeStatusLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1082,7 +1118,7 @@ fun AssistantOverlayContent(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                .windowInsetsPadding(if (applyImePadding) WindowInsets.navigationBars.union(WindowInsets.ime) else WindowInsets.navigationBars)
                 .padding(bottom = 14.dp)
                 .graphicsLayer {
                     val p = enterProgress.value

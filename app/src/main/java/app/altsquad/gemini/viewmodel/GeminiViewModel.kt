@@ -721,6 +721,52 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var lastResumeSyncAtMs: Long = 0L
+
+    fun onAppResumed() {
+        val now = System.currentTimeMillis()
+        if (now - lastResumeSyncAtMs < 4_000L) return
+        lastResumeSyncAtMs = now
+        if (!cookieVault.hasSession() || _uiState.value.isGuestMode) return
+        viewModelScope.launch {
+            runCatching { syncChatsInternal(showSuccessSnackbar = false) }
+            val active = _uiState.value.activeSession
+            val cid = active?.cid?.takeIf { it.isNotBlank() }
+            if (active != null && cid != null && !_uiState.value.isStreaming) {
+                refreshActiveSessionFromServer(active.id, cid)
+            }
+        }
+    }
+
+    private suspend fun refreshActiveSessionFromServer(sessionId: String, cid: String): Boolean {
+        val loaded = runCatching { webClient.loadChatMessages(cid) }.getOrNull()?.getOrNull()
+        if (loaded.isNullOrEmpty()) return false
+        val currentSession = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return false
+        val currentLast = currentSession.messages.lastOrNull()
+        val serverLast = loaded.lastOrNull()
+        val shouldApply = loaded.size > currentSession.messages.size ||
+            (currentLast?.isError == true) ||
+            (serverLast != null && currentLast != null && serverLast.text.length > currentLast.text.length) ||
+            (serverLast?.canvasArtifact != null && currentLast?.canvasArtifact == null)
+        if (shouldApply) {
+            updateSession(sessionId) { s ->
+                s.copy(
+                    messages = loaded,
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+        }
+        if (serverLast?.isUser == true) {
+            startTaskBackgroundPolling(
+                sessionId = sessionId,
+                cid = cid,
+                assistantMessageId = serverLast.id,
+                baselineMessageCount = loaded.size
+            )
+        }
+        return shouldApply
+    }
+
     fun syncChats() {
         viewModelScope.launch {
             syncChatsInternal(showSuccessSnackbar = true)
@@ -2298,12 +2344,21 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         errorText = "Режим задач недоступен для этого аккаунта или модели (код 1061). Режим задач отключён."
                     )
                 } else {
-                    val codePart = e.code?.let { " (HTTP $it)" } ?: ""
-                    markMessageError(
-                        sessionId = sessionId,
-                        messageId = assistantMessageId,
-                        errorText = (e.message ?: "Ошибка API Gemini") + codePart
-                    )
+                    val existingCid = _uiState.value.sessions.firstOrNull { it.id == sessionId }?.cid
+                    val recovered = if (!existingCid.isNullOrBlank()) {
+                        delay(1200)
+                        refreshActiveSessionFromServer(sessionId, existingCid)
+                    } else {
+                        false
+                    }
+                    if (!recovered) {
+                        val codePart = e.code?.let { " (HTTP $it)" } ?: ""
+                        markMessageError(
+                            sessionId = sessionId,
+                            messageId = assistantMessageId,
+                            errorText = (e.message ?: "Ошибка API Gemini") + codePart
+                        )
+                    }
                 }
             } catch (e: Throwable) {
                 val rawMessage = e.message.orEmpty()
