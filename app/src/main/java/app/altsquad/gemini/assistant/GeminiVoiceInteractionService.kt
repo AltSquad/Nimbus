@@ -7,8 +7,6 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
-import java.io.File
-import java.io.FileOutputStream
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
@@ -18,6 +16,7 @@ import android.view.View
 import android.view.WindowManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -37,7 +36,14 @@ import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 
 object AssistantConstants {
     const val EXTRA_START_ASSISTANT = "app.altsquad.gemini.START_ASSISTANT"
@@ -99,15 +105,26 @@ private class SessionComposeOwner : LifecycleOwner, SavedStateRegistryOwner, Vie
 class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(context) {
 
     private val composeOwner = SessionComposeOwner()
+    private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var showTrigger by mutableIntStateOf(0)
-    private var cachedSettings: AppSettings = AppSettings()
+    private var screenshotVersion by mutableIntStateOf(0)
+    private var cachedSettings by mutableStateOf(AppSettings())
 
     override fun onCreate() {
         super.onCreate()
         composeOwner.onCreate()
-        cachedSettings = runCatching {
-            runBlocking { LocalChatStore(context.applicationContext).loadSettings() }
-        }.getOrDefault(AppSettings())
+        refreshSettingsAsync()
+    }
+
+    private fun refreshSettingsAsync() {
+        sessionScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching { LocalChatStore(context.applicationContext).loadSettings() }.getOrNull()
+            }
+            if (loaded != null) {
+                cachedSettings = loaded
+            }
+        }
     }
 
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
@@ -116,6 +133,14 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             win.setWindowAnimations(0)
             win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            win.addFlags(
+                WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            )
+            @Suppress("DEPRECATION")
+            win.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = Color.TRANSPARENT
             win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             WindowCompat.setDecorFitsSystemWindows(win, false)
             win.decorView.setViewTreeLifecycleOwner(composeOwner)
@@ -126,7 +151,8 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onCreateContentView(): View {
         return ComposeView(context).apply {
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            // Keep Compose warm across hide/show cycles so re-opening has zero cold-start jank
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(composeOwner))
             setViewTreeLifecycleOwner(composeOwner)
             setViewTreeSavedStateRegistryOwner(composeOwner)
             setViewTreeViewModelStoreOwner(composeOwner)
@@ -139,6 +165,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                 ) {
                     AssistantOverlayContent(
                         showTrigger = showTrigger,
+                        screenshotVersion = screenshotVersion,
                         voiceLanguage = settings.voiceLanguage,
                         useImePadding = false,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
@@ -155,17 +182,21 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         super.onHandleScreenshot(screenshot)
-        if (screenshot != null) {
-            val safeBitmap = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                    screenshot.config == Bitmap.Config.HARDWARE
-                ) {
-                    screenshot.copy(Bitmap.Config.ARGB_8888, false)
-                } else {
-                    screenshot
-                }
-            }.getOrNull() ?: return
-            AssistantOverlayHolder.pendingScreenshot = safeBitmap
+        if (screenshot == null) return
+        val safeBitmap = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                screenshot.config == Bitmap.Config.HARDWARE
+            ) {
+                screenshot.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                screenshot
+            }
+        }.getOrNull() ?: return
+
+        AssistantOverlayHolder.pendingScreenshot = safeBitmap
+        screenshotVersion += 1
+
+        sessionScope.launch(Dispatchers.IO) {
             runCatching {
                 val outDir = File(context.applicationContext.cacheDir, "assistant_shots").apply { mkdirs() }
                 val outFile = File(outDir, "latest_screen.jpg")
@@ -179,9 +210,8 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        cachedSettings = runCatching {
-            runBlocking { LocalChatStore(context.applicationContext).loadSettings() }
-        }.getOrDefault(cachedSettings)
+        // Never block UI thread on disk I/O during reveal
+        refreshSettingsAsync()
         composeOwner.onResume()
         showTrigger += 1
     }
@@ -192,6 +222,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
     }
 
     override fun onDestroy() {
+        sessionScope.cancel()
         composeOwner.onDestroy()
         super.onDestroy()
     }
