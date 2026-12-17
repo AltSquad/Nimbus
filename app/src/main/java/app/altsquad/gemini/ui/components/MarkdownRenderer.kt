@@ -528,7 +528,7 @@ private fun cleanLinkDisplayLabel(label: String, resolvedUrl: String): String {
     }.getOrDefault(trimmed.removePrefix("https://").removePrefix("http://").trimEnd('/'))
 }
 
-private val ESCAPED_MD_LINK_REGEX = Regex("\\\[([^\]]+)\\\]\s*\\?\((https?://[^\s)]+)\\?\)")
+private val ESCAPED_MD_LINK_REGEX = Regex("""\\\[([^\]]+)\\\]\s*\\?\((https?://[^\s)]+)\\?\)""")
 
 private fun parseInlineMarkdown(
     rawText: String,
@@ -538,8 +538,8 @@ private fun parseInlineMarkdown(
 ): AnnotatedString {
     val text = rawText
         .replace(ESCAPED_MD_LINK_REGEX, "[$1]($2)")
-        .replace("\[", "[")
-        .replace("\]", "]")
+        .replace("\\[", "[")
+        .replace("\\]", "]")
     return buildAnnotatedString {
         var idx = 0
         val n = text.length
