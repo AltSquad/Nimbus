@@ -18,6 +18,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -25,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import app.altsquad.gemini.assistant.AssistantConstants
 import app.altsquad.gemini.data.NetworkDebugLog
+import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.screens.AuthWebViewScreen
 import app.altsquad.gemini.ui.screens.ChatScreen
 import app.altsquad.gemini.ui.screens.DebugLogScreen
@@ -64,10 +66,15 @@ class MainActivity : ComponentActivity() {
                 viewModel.navigateBack()
             }
 
+            LaunchedEffect(uiState.settings.hapticsEnabled) {
+                NimbusHaptics.enabled = uiState.settings.hapticsEnabled
+            }
+
             GeminiTheme(
                 themeMode = ThemeMode.fromString(uiState.settings.themeMode),
                 useDynamicColor = uiState.settings.useDynamicColor,
-                amoledBlack = uiState.settings.amoledBlack
+                amoledBlack = uiState.settings.amoledBlack,
+                useNdotHeadings = uiState.settings.useNdotHeadings
             ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),

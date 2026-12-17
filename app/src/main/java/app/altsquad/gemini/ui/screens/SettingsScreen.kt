@@ -111,6 +111,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import app.altsquad.gemini.ui.components.NimbusHaptics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -355,6 +356,13 @@ fun SettingsScreen(
                     },
                     onEnhancedAnimationsChange = { enabled ->
                         viewModel.updateSettings { it.copy(enhancedAnimations = enabled) }
+                    },
+                    onHapticsEnabledChange = { enabled ->
+                        NimbusHaptics.enabled = enabled
+                        viewModel.updateSettings { it.copy(hapticsEnabled = enabled) }
+                    },
+                    onUseNdotHeadingsChange = { enabled ->
+                        viewModel.updateSettings { it.copy(useNdotHeadings = enabled) }
                     },
                     onMapsEnabledChange = { enabled ->
                         viewModel.updateSettings { it.copy(mapsEnabled = enabled) }
@@ -1217,6 +1225,8 @@ private fun AppearanceSubPage(
     onDynamicColorChange: (Boolean) -> Unit,
     onAmoledBlackChange: (Boolean) -> Unit,
     onEnhancedAnimationsChange: (Boolean) -> Unit,
+    onHapticsEnabledChange: (Boolean) -> Unit,
+    onUseNdotHeadingsChange: (Boolean) -> Unit,
     onMapsEnabledChange: (Boolean) -> Unit
 ) {
     val currentTheme = ThemeMode.fromString(settings.themeMode)
@@ -1283,11 +1293,27 @@ private fun AppearanceSubPage(
             )
 
             SettingsToggleCard(
-                position = SegmentedPosition.LAST,
+                position = SegmentedPosition.MIDDLE,
                 title = "Плавные анимации",
                 subtitle = "Пружинная физика Material 3 Expressive",
                 checked = settings.enhancedAnimations,
                 onCheckedChange = onEnhancedAnimationsChange
+            )
+
+            SettingsToggleCard(
+                position = SegmentedPosition.MIDDLE,
+                title = "Тактильный отклик",
+                subtitle = "Виброотклик при нажатиях, ответах и 3D-взаимодействии",
+                checked = settings.hapticsEnabled,
+                onCheckedChange = onHapticsEnabledChange
+            )
+
+            SettingsToggleCard(
+                position = SegmentedPosition.LAST,
+                title = "Шрифт NDot для заголовков",
+                subtitle = "Точечный шрифт Nothing для заголовков экранов и разделов",
+                checked = settings.useNdotHeadings,
+                onCheckedChange = onUseNdotHeadingsChange
             )
         }
 
@@ -2259,10 +2285,15 @@ private fun SettingsToggleCard(
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val ctx = LocalContext.current
+    val handleToggle: (Boolean) -> Unit = { next ->
+        onCheckedChange(next)
+        NimbusHaptics.toggle(ctx, next)
+    }
     SegmentedCard(
         position = position,
         enabled = enabled,
-        onClick = { onCheckedChange(!checked) }
+        onClick = { handleToggle(!checked) }
     ) {
         Row(
             modifier = Modifier
@@ -2293,7 +2324,7 @@ private fun SettingsToggleCard(
             Switch(
                 checked = checked,
                 enabled = enabled,
-                onCheckedChange = onCheckedChange
+                onCheckedChange = handleToggle
             )
         }
     }

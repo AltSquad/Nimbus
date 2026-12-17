@@ -13,8 +13,8 @@ android {
         applicationId = "app.altsquad.gemini"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "1.6.2"
+        versionCode = 24
+        versionName = "1.6.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -93,6 +93,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("io.coil-kt:coil-svg:2.7.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("org.maplibre.gl:android-sdk-opengl:13.4.0")

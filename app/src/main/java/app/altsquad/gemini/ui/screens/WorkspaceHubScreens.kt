@@ -78,6 +78,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.NotebookSource
@@ -101,6 +102,7 @@ fun ScheduledActionsScreen(
     onOpenConversation: (cid: String, title: String) -> Unit,
     onSignIn: () -> Unit
 ) {
+    val hapticsCtx = LocalContext.current
     LaunchedEffect(Unit) {
         if (!isGuestMode) onRefresh()
     }
@@ -151,7 +153,7 @@ fun ScheduledActionsScreen(
                         listOf(8, 9, 12, 15, 18, 21).forEach { h ->
                             FilterChip(
                                 selected = draftHour == h,
-                                onClick = { draftHour = h },
+                                onClick = { NimbusHaptics.tick(hapticsCtx); draftHour = h },
                                 label = {
                                     Text(
                                         text = String.format("%02d:00", h),
@@ -168,6 +170,7 @@ fun ScheduledActionsScreen(
                 Button(
                     onClick = {
                         if (draftPrompt.isNotBlank()) {
+                            NimbusHaptics.confirm(hapticsCtx)
                             onCreate(draftTitle, draftPrompt, draftHour, 0)
                             quickPrompt = ""
                             showCreateDialog = false
@@ -302,8 +305,8 @@ fun ScheduledActionsScreen(
                 items(activeActions, key = { it.id }) { action ->
                     ScheduledActionCard(
                         action = action,
-                        onToggle = { onToggle(action, it) },
-                        onDelete = { onDelete(action.id) },
+                        onToggle = { NimbusHaptics.toggle(hapticsCtx, it); onToggle(action, it) },
+                        onDelete = { NimbusHaptics.warning(hapticsCtx); onDelete(action.id) },
                         onOpenConversation = { cid -> onOpenConversation(cid, action.title) }
                     )
                 }
@@ -316,8 +319,8 @@ fun ScheduledActionsScreen(
                 items(pausedActions, key = { it.id }) { action ->
                     ScheduledActionCard(
                         action = action,
-                        onToggle = { onToggle(action, it) },
-                        onDelete = { onDelete(action.id) },
+                        onToggle = { NimbusHaptics.toggle(hapticsCtx, it); onToggle(action, it) },
+                        onDelete = { NimbusHaptics.warning(hapticsCtx); onDelete(action.id) },
                         onOpenConversation = { cid -> onOpenConversation(cid, action.title) }
                     )
                 }
@@ -520,6 +523,7 @@ fun NotebooksScreen(
     onDeleteSource: (notebookId: String, sourceId: String) -> Unit,
     onSignIn: () -> Unit
 ) {
+    val nbHapticsCtx = LocalContext.current
     LaunchedEffect(Unit) {
         if (!isGuestMode) onRefresh()
     }
@@ -547,6 +551,7 @@ fun NotebooksScreen(
                 Button(
                     onClick = {
                         if (newTitle.isNotBlank()) {
+                            NimbusHaptics.confirm(nbHapticsCtx)
                             onCreateNotebook(newTitle.trim())
                             newTitle = ""
                             showCreateDialog = false
@@ -665,7 +670,7 @@ fun NotebooksScreen(
                     }
                 },
                 onDeleteSource = { srcId -> onDeleteSource(selectedNotebook.id, srcId) },
-                onDeleteNotebook = { onDeleteNotebook(selectedNotebook.id) }
+                onDeleteNotebook = { NimbusHaptics.warning(nbHapticsCtx); onDeleteNotebook(selectedNotebook.id) }
             )
             return@Scaffold
         }

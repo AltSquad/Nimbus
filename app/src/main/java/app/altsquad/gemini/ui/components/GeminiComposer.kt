@@ -439,7 +439,7 @@ fun GeminiComposer(
                 isTaskMode = isTaskMode,
                 onSetTaskMode = { task ->
                     if (task != isTaskMode) {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        NimbusHaptics.tick(context)
                         onSetTaskMode(task)
                     }
                 }
@@ -479,7 +479,7 @@ fun GeminiComposer(
                                 .size(22.dp)
                                 .clip(CircleShape)
                                 .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    NimbusHaptics.tick(context)
                                     onClearActiveGem()
                                 },
                             contentAlignment = Alignment.Center
@@ -542,7 +542,7 @@ fun GeminiComposer(
                     }
                     IconButton(
                         onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            NimbusHaptics.tick(context)
                             onCancelEdit()
                         },
                         modifier = Modifier.size(30.dp)
@@ -603,7 +603,7 @@ fun GeminiComposer(
                     }
                     IconButton(
                         onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            NimbusHaptics.tick(context)
                             onCancelReply()
                         },
                         modifier = Modifier.size(30.dp)
@@ -715,7 +715,7 @@ fun GeminiComposer(
                                 interactionSource = micInteractionSource,
                                 indication = null
                             ) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                NimbusHaptics.tick(context)
                                 if (isListening) {
                                     voiceController.stopListening()
                                 } else {
@@ -756,10 +756,13 @@ fun GeminiComposer(
                                 indication = null,
                                 enabled = actionEnabled
                             ) {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 when (actionMode) {
-                                    ComposerActionMode.STOP -> onStop()
+                                    ComposerActionMode.STOP -> {
+                                        NimbusHaptics.warning(context)
+                                        onStop()
+                                    }
                                     ComposerActionMode.SEND -> {
+                                        NimbusHaptics.send(context)
                                         if (isListening) voiceController.stopListening()
                                         onSend()
                                     }

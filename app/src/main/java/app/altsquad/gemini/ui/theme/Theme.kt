@@ -18,7 +18,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import app.altsquad.gemini.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -118,44 +120,53 @@ val GeminiExpressiveShapes = Shapes(
     extraLarge = RoundedCornerShape(32.dp)
 )
 
-val GeminiExpressiveTypography = Typography(
+val NdotFontFamily = FontFamily(
+    Font(R.font.ndot57caps, FontWeight.Normal),
+    Font(R.font.ndot57caps, FontWeight.Medium),
+    Font(R.font.ndot57caps, FontWeight.SemiBold),
+    Font(R.font.ndot57caps, FontWeight.Bold)
+)
+
+fun geminiExpressiveTypography(useNdotHeadings: Boolean = false): Typography {
+    val headingFont = if (useNdotHeadings) NdotFontFamily else FontFamily.SansSerif
+    return Typography(
     displayLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = headingFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 44.sp,
         lineHeight = 50.sp,
         letterSpacing = (-0.5).sp
     ),
     displayMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = headingFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 36.sp,
         lineHeight = 42.sp,
         letterSpacing = (-0.25).sp
     ),
     headlineLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = headingFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 30.sp,
         lineHeight = 36.sp,
         letterSpacing = (-0.2).sp
     ),
     headlineMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = headingFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 24.sp,
         lineHeight = 30.sp,
         letterSpacing = 0.sp
     ),
     headlineSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = headingFont,
         fontWeight = FontWeight.Medium,
         fontSize = 20.sp,
         lineHeight = 26.sp,
         letterSpacing = 0.sp
     ),
     titleLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = headingFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
@@ -218,6 +229,9 @@ val GeminiExpressiveTypography = Typography(
         letterSpacing = 0.4.sp
     )
 )
+}
+
+val GeminiExpressiveTypography = geminiExpressiveTypography(useNdotHeadings = false)
 
 private fun ColorScheme.withAmoledBlack(): ColorScheme = copy(
     background = Color.Black,
@@ -235,6 +249,7 @@ fun GeminiTheme(
     themeMode: ThemeMode = ThemeMode.SYSTEM,
     useDynamicColor: Boolean = true,
     amoledBlack: Boolean = false,
+    useNdotHeadings: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -272,7 +287,7 @@ fun GeminiTheme(
     MaterialTheme(
         colorScheme = colorScheme,
         shapes = GeminiExpressiveShapes,
-        typography = GeminiExpressiveTypography,
+        typography = geminiExpressiveTypography(useNdotHeadings = useNdotHeadings),
         content = content
     )
 }

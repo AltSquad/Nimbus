@@ -155,6 +155,8 @@ private class Hero3DTextureView(
     private var downTimeNs = 0L
     private var maxMoveSq = 0f
     private var dragMode = DragMode.NONE
+    private var lastStretchTension = 0f
+    private var spinAccumDeg = 0f
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val tiltSensor: Sensor? =
@@ -289,6 +291,8 @@ private class Hero3DTextureView(
                 parent?.requestDisallowInterceptTouchEvent(true)
                 isDragging = true
                 dragMode = if (squishPhysicsEnabled) DragMode.PENDING else DragMode.SPIN
+                lastStretchTension = 0f
+                spinAccumDeg = 0f
                 downX = event.x
                 downY = event.y
                 downTimeNs = System.nanoTime()
@@ -322,6 +326,7 @@ private class Hero3DTextureView(
                             val heldMs = (now - downTimeNs) / 1_000_000L
                             dragMode = if (heldMs >= 115L) {
                                 renderer.beginSquishGrab()
+                                NimbusHaptics.squishGrab(context)
                                 DragMode.GRAB
                             } else {
                                 DragMode.SPIN
@@ -336,6 +341,11 @@ private class Hero3DTextureView(
                         val normPullX = (event.x - cx) / bodyRadius
                         val normPullY = -(event.y - cy) / bodyRadius
                         renderer.updateSquishGrab(normPullX, normPullY)
+                        val tension = (hypot(normPullX, normPullY) / 1.45f).coerceIn(0f, 1f)
+                        if (abs(tension - lastStretchTension) >= 0.14f) {
+                            lastStretchTension = tension
+                            NimbusHaptics.squishStretchTick(context, tension)
+                        }
                     } else if (dragMode == DragMode.SPIN) {
                         val scale = 0.44f
                         val dYaw = dx * scale
@@ -343,6 +353,12 @@ private class Hero3DTextureView(
                         velocityX = dYaw / dtSec
                         velocityY = dPitch / dtSec
                         renderer.addTouchDrag(dYaw, dPitch)
+                        spinAccumDeg += abs(dYaw) + abs(dPitch) * 0.5f
+                        if (spinAccumDeg >= 52f) {
+                            spinAccumDeg = 0f
+                            val spd = (abs(velocityX) / 420f).coerceIn(0f, 1f)
+                            NimbusHaptics.squishSpinTick(context, spd)
+                        }
                     }
                 }
                 return true
@@ -359,12 +375,15 @@ private class Hero3DTextureView(
                         maxMoveSq < 400f && elapsedMs < 260L
                     if (finishedMode == DragMode.GRAB) {
                         renderer.endSquishGrab()
+                        NimbusHaptics.squishSnapBack(context, lastStretchTension.coerceAtLeast(0.45f))
                     }
                     if (isTap) {
                         if (squishPhysicsEnabled) {
                             renderer.triggerSquishHop()
+                            NimbusHaptics.squishHop(context)
                         } else {
                             renderer.releaseTouchDrag(flingYawVel = 180f, flingPitchVel = 0f)
+                            NimbusHaptics.tap(context)
                         }
                         onTapCallback?.invoke()
                     } else if (finishedMode == DragMode.GRAB) {

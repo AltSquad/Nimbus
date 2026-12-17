@@ -1032,11 +1032,18 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         runCatching {
             val payloadJson = json.encodeToString(
                 buildJsonArray {
-                    add(JsonPrimitive(cid))
-                    add(JsonPrimitive(pinned))
+                    add(JsonNull)
+                    add(buildJsonArray { add(buildJsonArray { add(JsonPrimitive("pinned")) }) })
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(cid))
+                            add(JsonNull)
+                            add(JsonPrimitive(pinned))
+                        }
+                    )
                 }
             )
-            executeBatchRpc(RPC_PIN_CHAT, payloadJson)
+            executeBatchRpc(RPC_UPDATE_CONVERSATION, payloadJson)
             Unit
         }
     }
@@ -1044,23 +1051,21 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     suspend fun renameChat(cid: String, newTitle: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanTitle = newTitle.trim()
+            require(cleanTitle.isNotEmpty()) { "Название чата не может быть пустым" }
             val payloadJson = json.encodeToString(
                 buildJsonArray {
-                    add(JsonPrimitive(cid))
-                    add(JsonPrimitive(cleanTitle))
+                    add(JsonNull)
+                    add(buildJsonArray { add(buildJsonArray { add(JsonPrimitive("title")) }) })
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(cid))
+                            add(JsonPrimitive(cleanTitle))
+                        }
+                    )
                 }
             )
-            val rpcs = listOf(RPC_RENAME_CHAT_PRIMARY, RPC_RENAME_CHAT, RPC_RENAME_CHAT_FALLBACK)
-            var lastErr: Exception? = null
-            for (rpc in rpcs) {
-                try {
-                    executeBatchRpc(rpc, payloadJson)
-                    return@runCatching Unit
-                } catch (e: Exception) {
-                    lastErr = e
-                }
-            }
-            throw (lastErr ?: GeminiApiException("Не удалось переименовать чат"))
+            executeBatchRpc(RPC_UPDATE_CONVERSATION, payloadJson)
+            Unit
         }
     }
 
@@ -2072,6 +2077,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val desc = item.strAt(2)?.trim().orEmpty()
                 val statusCode = item.arrAt(4)?.intAt(0) ?: 1
                 val iconUrl = item.strAt(5)?.trim()?.takeIf { it.startsWith("http") }
+                    ?: item.firstOrNull { el2 ->
+                        (el2 as? JsonPrimitive)?.contentOrNull?.let { u ->
+                            u.startsWith("http") && (u.contains("gstatic.com") || u.contains("googleusercontent.com"))
+                        } == true
+                    }?.let { (it as JsonPrimitive).contentOrNull }
+                val darkIconUrl = item.strAt(19)?.trim()?.takeIf { it.startsWith("http") }
                 val metaArr = item.arrAt(15)
                 val oauthArr = metaArr?.arrAt(4)
                 val requiresOAuth = (oauthArr?.getOrNull(0) as? JsonPrimitive)?.booleanOrNull == true
@@ -2081,6 +2092,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         name = name,
                         description = desc,
                         iconUrl = iconUrl,
+                        darkIconUrl = darkIconUrl,
                         category = categoryById[id].orEmpty(),
                         isInstalled = statusCode == 3,
                         requiresOAuth = requiresOAuth
@@ -3706,12 +3718,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_TASK_ONBOARDING = "UVb0T"
         private const val RPC_WRITE_PREFS = "L5adhe"
         private const val RPC_STOP_GENERATION = "NkpXw"
-        private const val RPC_CLEAR_UNREAD = "MUAZcd"
+        private const val RPC_UPDATE_CONVERSATION = "MUAZcd"
+        private const val RPC_CLEAR_UNREAD = RPC_UPDATE_CONVERSATION
         private const val RPC_LIBRARY_LIST = "jGArJ"
-        private const val RPC_PIN_CHAT = "aPya6c"
-        private const val RPC_RENAME_CHAT_PRIMARY = "cFji9"
-        private const val RPC_RENAME_CHAT = "Jy2u3c"
-        private const val RPC_RENAME_CHAT_FALLBACK = "RcZs5d"
         private const val RPC_NLM_LIST_NOTEBOOKS = "wXbhsf"
         private const val RPC_NLM_CREATE_NOTEBOOK = "CCqFvf"
         private const val RPC_LIST_BOTS = "CNgdBe"
