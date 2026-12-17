@@ -42,6 +42,22 @@ import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.CompareArrows
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.ShoppingBag
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -88,7 +104,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -186,62 +206,6 @@ fun AgentScreen(
     ) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.surface,
-            topBar = {
-                ChatHeaderContainer(
-                    style = ChatHeaderStyle.fromString(chatHeaderStyle)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilledTonalIconButton(onClick = {
-                            NimbusHaptics.tap(context)
-                            onBack()
-                        }) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
-                        }
-
-                        Spacer(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(64.dp)
-                        )
-
-                        Box {
-                            FilledTonalIconButton(onClick = {
-                                NimbusHaptics.tap(context)
-                                showOverflowMenu = true
-                            }) {
-                                Icon(Icons.Rounded.MoreHoriz, contentDescription = "Меню")
-                            }
-                        DropdownMenu(
-                            expanded = showOverflowMenu,
-                            onDismissRequest = { showOverflowMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Обновить историю") },
-                                leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onRefresh()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Запланированные задачи") },
-                                leadingIcon = { Icon(Icons.Rounded.Schedule, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onOpenScheduled()
-                                }
-                            )
-                        }
-                    }
-                    }
-                }
-            },
             bottomBar = {
                 Column(
                     modifier = Modifier
@@ -331,59 +295,135 @@ fun AgentScreen(
                 }
             }
         ) { innerPadding ->
-            if (isLoading && turns.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
-                }
-            } else if (turns.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+            var agentHeaderHeightPx by remember { mutableIntStateOf(0) }
+            val density = LocalDensity.current
+            val agentHeaderClearanceDp = remember(agentHeaderHeightPx, density) {
+                val measured = with(density) { agentHeaderHeightPx.toDp() }
+                if (agentHeaderHeightPx > 0) (measured - 24.dp).coerceAtLeast(92.dp) else 108.dp
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = innerPadding.calculateBottomPadding())
+            ) {
+                if (isLoading && turns.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = agentHeaderClearanceDp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                } else if (turns.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = agentHeaderClearanceDp)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Hero3DBadge(
+                                modifier = Modifier.size(116.dp),
+                                modelAssetPath = "models/gemini_star.binobj",
+                                isActiveSpin = isStreaming || isLoading
+                            )
+                            Text(
+                                text = "Gemini Agent",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Постоянный диалог с агентом: фоновые задачи, почта, календарь и ответы с цитированием.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = agentHeaderClearanceDp + 10.dp,
+                            bottom = 12.dp
+                        ),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Hero3DBadge(
-                            modifier = Modifier.size(116.dp),
-                            modelAssetPath = "models/gemini_star.binobj",
-                            isActiveSpin = isStreaming || isLoading
-                        )
-                        Text(
-                            text = "Gemini Agent",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Постоянный диалог с агентом: фоновые задачи, почта, календарь и ответы с цитированием.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        items(turns, key = { it.requestId }) { turn ->
+                            AgentTurnBubbles(
+                                turn = turn,
+                                onMessageClick = { msg -> selectedMessageForActions = msg },
+                                onQuoteSelected = onSetReplyQuote
+                            )
+                        }
                     }
                 }
-            } else {
-                LazyColumn(
-                    state = listState,
+
+                // Full-bleed overlaid header so agent messages scroll behind HUG / PROGRESSIVE_BLUR / GRADIENT
+                ChatHeaderContainer(
+                    style = ChatHeaderStyle.fromString(chatHeaderStyle),
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .align(Alignment.TopCenter)
+                        .zIndex(10f)
+                        .onSizeChanged { agentHeaderHeightPx = it.height }
                 ) {
-                    items(turns, key = { it.requestId }) { turn ->
-                        AgentTurnBubbles(
-                            turn = turn,
-                            onMessageClick = { msg -> selectedMessageForActions = msg },
-                            onQuoteSelected = onSetReplyQuote
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalIconButton(onClick = {
+                            NimbusHaptics.tap(context)
+                            onBack()
+                        }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
+                        }
+
+                        Spacer(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(64.dp)
                         )
+
+                        Box {
+                            FilledTonalIconButton(onClick = {
+                                NimbusHaptics.tap(context)
+                                showOverflowMenu = true
+                            }) {
+                                Icon(Icons.Rounded.MoreHoriz, contentDescription = "Меню")
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Обновить историю") },
+                                    leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onRefresh()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Запланированные задачи") },
+                                    leadingIcon = { Icon(Icons.Rounded.Schedule, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenScheduled()
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1218,20 +1258,10 @@ private fun SkillsTabContent(
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
+                            SkillColorfulIconBadge(
+                                name = skill.name,
+                                description = skill.description
+                            )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = skill.name,
@@ -1354,20 +1384,10 @@ private fun AvailableSkillRowCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.size(38.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+            SkillColorfulIconBadge(
+                name = skill.name,
+                description = skill.description
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = skill.name,
@@ -1393,6 +1413,95 @@ private fun AvailableSkillRowCard(
     }
 }
 
+
+private data class SkillBadgeStyle(
+    val icon: ImageVector,
+    val bgColor: Color,
+    val fgColor: Color
+)
+
+private val SkillPastelPalette: List<Pair<Color, Color>> = listOf(
+    Color(0xFFB3D9FF) to Color(0xFF003355), // Sky Blue
+    Color(0xFFF7DDA4) to Color(0xFF4A3500), // Warm Amber
+    Color(0xFFC6C4F7) to Color(0xFF1F1B5A), // Soft Indigo
+    Color(0xFFF6C8A0) to Color(0xFF4D2700), // Peach
+    Color(0xFFE2BDF2) to Color(0xFF411557), // Orchid
+    Color(0xFFB6EAB8) to Color(0xFF0B3D14), // Mint
+    Color(0xFFA8E4E0) to Color(0xFF003835), // Aqua
+    Color(0xFFF7BDCB) to Color(0xFF591229)  // Rose
+)
+
+private fun resolveSkillBadgeStyle(name: String, description: String): SkillBadgeStyle {
+    val combined = "$name $description".lowercase()
+    val icon: ImageVector = when {
+        combined.contains("write") || combined.contains("writing") || combined.contains("style") ||
+            combined.contains("стил") || combined.contains("текст") || combined.contains("пиш") -> Icons.Rounded.EditNote
+        combined.contains("code") || combined.contains("dev") || combined.contains("github") ||
+            combined.contains("код") || combined.contains("скрипт") -> Icons.Rounded.Code
+        combined.contains("terminal") || combined.contains("cli") || combined.contains("bash") ||
+            combined.contains("команд") -> Icons.Rounded.Terminal
+        combined.contains("mail") || combined.contains("gmail") || combined.contains("inbox") ||
+            combined.contains("почт") || combined.contains("пис") -> Icons.Rounded.Email
+        combined.contains("calendar") || combined.contains("schedule") || combined.contains("meeting") ||
+            combined.contains("календар") || combined.contains("встреч") || combined.contains("распис") -> Icons.Rounded.CalendarMonth
+        combined.contains("compare") || combined.contains("review") || combined.contains("diff") ||
+            combined.contains("сравн") || combined.contains("анализ") -> Icons.Rounded.CompareArrows
+        combined.contains("team") || combined.contains("group") || combined.contains("collab") ||
+            combined.contains("команд") || combined.contains("люд") -> Icons.Rounded.Groups
+        combined.contains("idea") || combined.contains("brainstorm") || combined.contains("creative") ||
+            combined.contains("иде") || combined.contains("креатив") -> Icons.Rounded.Lightbulb
+        combined.contains("translate") || combined.contains("lang") ||
+            combined.contains("перевод") || combined.contains("язык") -> Icons.Rounded.Translate
+        combined.contains("shop") || combined.contains("buy") || combined.contains("price") ||
+            combined.contains("покуп") || combined.contains("цен") -> Icons.Rounded.ShoppingBag
+        combined.contains("design") || combined.contains("ui") || combined.contains("color") ||
+            combined.contains("дизайн") || combined.contains("оформл") -> Icons.Rounded.Palette
+        combined.contains("research") || combined.contains("web") || combined.contains("travel") ||
+            combined.contains("поиск") || combined.contains("исслед") -> Icons.Rounded.TravelExplore
+        combined.contains("doc") || combined.contains("note") || combined.contains("summary") ||
+            combined.contains("докум") || combined.contains("заметк") || combined.contains("конспект") -> Icons.Rounded.Description
+        combined.contains("think") || combined.contains("reason") || combined.contains("study") ||
+            combined.contains("учёб") || combined.contains("рассужд") -> Icons.Rounded.Psychology
+        combined.contains("fast") || combined.contains("auto") || combined.contains("workflow") ||
+            combined.contains("быстр") || combined.contains("авто") -> Icons.Rounded.Bolt
+        else -> {
+            val fallbackIcons = listOf(
+                Icons.Rounded.AutoAwesome,
+                Icons.Rounded.Extension,
+                Icons.Rounded.Tune,
+                Icons.Rounded.Bolt,
+                Icons.Rounded.Lightbulb,
+                Icons.Rounded.Description
+            )
+            fallbackIcons[kotlin.math.abs(name.lowercase().hashCode()) % fallbackIcons.size]
+        }
+    }
+    val paletteIdx = kotlin.math.abs(name.lowercase().hashCode()) % SkillPastelPalette.size
+    val (bg, fg) = SkillPastelPalette[paletteIdx]
+    return SkillBadgeStyle(icon = icon, bgColor = bg, fgColor = fg)
+}
+
+@Composable
+private fun SkillColorfulIconBadge(
+    name: String,
+    description: String
+) {
+    val style = remember(name, description) { resolveSkillBadgeStyle(name, description) }
+    Surface(
+        shape = CircleShape,
+        color = style.bgColor,
+        modifier = Modifier.size(40.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = style.icon,
+                contentDescription = null,
+                tint = style.fgColor,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
 
 private object ConnectorSvgImageLoader {
     @Volatile
