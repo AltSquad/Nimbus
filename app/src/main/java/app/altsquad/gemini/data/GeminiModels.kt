@@ -66,6 +66,12 @@ data class TaskStep(
 )
 
 @Serializable
+data class ChatDraft(
+    val text: String = "",
+    val attachments: List<ChatAttachment> = emptyList()
+)
+
+@Serializable
 data class ChatAttachment(
     val id: String,
     val localUri: String,

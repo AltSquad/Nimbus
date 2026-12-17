@@ -88,6 +88,7 @@ data class GeminiUiState(
     val availableModels: List<DiscoveredModel> = emptyList(),
     val selectedModel: DiscoveredModel? = null,
     val pendingAttachments: List<ChatAttachment> = emptyList(),
+    val draftText: String = "",
     val isStreaming: Boolean = false,
     val hasProSubscription: Boolean = false,
     val isTaskMode: Boolean = false,
@@ -177,6 +178,43 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     private var cookieRotationJob: Job? = null
     private var pendingAssistantNewChat: Boolean = false
     private var isBootstrapped: Boolean = false
+    private val draftsCache = mutableMapOf<String, ChatDraft>()
+    private var draftSaveJob: Job? = null
+
+    private fun draftKeyFor(isTemporary: Boolean, sessionId: String?): String {
+        return if (isTemporary) "__temp__" else sessionId ?: "__new__"
+    }
+
+    private fun persistDraftsAsync() {
+        val snapshot = draftsCache.toMap()
+        draftSaveJob?.cancel()
+        draftSaveJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(120)
+            localChatStore.saveDrafts(snapshot)
+        }
+    }
+
+    private fun stashCurrentDraft(state: GeminiUiState) {
+        val key = draftKeyFor(state.isTemporaryChat, state.activeSessionId)
+        if (state.draftText.isEmpty() && state.pendingAttachments.isEmpty()) {
+            draftsCache.remove(key)
+        } else {
+            draftsCache[key] = ChatDraft(text = state.draftText, attachments = state.pendingAttachments)
+        }
+        persistDraftsAsync()
+    }
+
+    fun updateDraftText(text: String) {
+        val state = _uiState.value
+        val key = draftKeyFor(state.isTemporaryChat, state.activeSessionId)
+        if (text.isEmpty() && state.pendingAttachments.isEmpty()) {
+            draftsCache.remove(key)
+        } else {
+            draftsCache[key] = ChatDraft(text = text, attachments = state.pendingAttachments)
+        }
+        _uiState.update { it.copy(draftText = text) }
+        persistDraftsAsync()
+    }
 
     init {
         observeClientFlows()
@@ -255,6 +293,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             val loadedSessions = localChatStore.loadSessions()
                 .sortedByDescending { it.updatedAt }
             val loadedUsageStats = localChatStore.loadUsageStats()
+            val loadedDrafts = localChatStore.loadDrafts()
+            draftsCache.clear()
+            draftsCache.putAll(loadedDrafts)
 
             val hasSession = cookieVault.hasSession()
             val isGuest = cookieVault.isGuestMode()
@@ -267,6 +308,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             pendingAssistantNewChat = false
             isBootstrapped = true
 
+            val initialIsTemp = if (isGuest) false else loadedSettings.defaultTemporaryChat
+            val initialDraft = draftsCache[draftKeyFor(initialIsTemp, initialSessionId)] ?: ChatDraft()
             _uiState.update {
                 it.copy(
                     settings = loadedSettings,
@@ -276,8 +319,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     isGuestMode = isGuest,
                     savedAccounts = savedAccounts,
                     activeAccountId = activeAccountId,
-                    isTemporaryChat = if (isGuest) false else loadedSettings.defaultTemporaryChat,
+                    isTemporaryChat = initialIsTemp,
                     thinkingLevelOverride = loadedSettings.defaultThinkingLevel,
+                    draftText = initialDraft.text,
+                    pendingAttachments = initialDraft.attachments,
                     screen = targetScreen,
                     canNavigateBackFromAuth = false
                 )
@@ -805,12 +850,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleTemporaryChat() {
         stopGeneration()
+        stashCurrentDraft(_uiState.value)
         _uiState.update { state ->
             val enteringTemp = !state.isTemporaryChat
+            val restored = draftsCache[draftKeyFor(enteringTemp, state.activeSessionId)] ?: ChatDraft()
             state.copy(
                 isTemporaryChat = enteringTemp,
                 temporarySession = null,
-                pendingAttachments = emptyList(),
+                draftText = restored.text,
+                pendingAttachments = restored.attachments,
                 replyingToMessage = null,
                 editingMessage = null
             )
@@ -831,15 +879,18 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun createNewChat() {
         stopGeneration()
+        stashCurrentDraft(_uiState.value)
         val currentSettings = _uiState.value.settings
         if (currentSettings.defaultTemporaryChat) {
+            val restored = draftsCache[draftKeyFor(true, _uiState.value.activeSessionId)] ?: ChatDraft()
             _uiState.update {
                 it.copy(
                     isTemporaryChat = true,
                     isTaskMode = false,
                     temporarySession = null,
                     thinkingLevelOverride = currentSettings.defaultThinkingLevel,
-                    pendingAttachments = emptyList(),
+                    draftText = restored.text,
+                    pendingAttachments = restored.attachments,
                     replyingToMessage = null,
                     editingMessage = null
                 )
@@ -851,6 +902,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             it.cid == null && it.messages.isEmpty()
         }
         if (existingEmpty != null) {
+            val restored = draftsCache[draftKeyFor(false, existingEmpty.id)] ?: ChatDraft()
             _uiState.update {
                 it.copy(
                     isTemporaryChat = false,
@@ -858,7 +910,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     temporarySession = null,
                     activeSessionId = existingEmpty.id,
                     thinkingLevelOverride = currentSettings.defaultThinkingLevel,
-                    pendingAttachments = emptyList(),
+                    draftText = restored.text,
+                    pendingAttachments = restored.attachments,
                     replyingToMessage = null,
                     editingMessage = null
                 )
@@ -880,6 +933,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 sessions = updated,
                 activeSessionId = newSession.id,
                 thinkingLevelOverride = currentSettings.defaultThinkingLevel,
+                draftText = "",
                 pendingAttachments = emptyList(),
                 replyingToMessage = null,
                 editingMessage = null
@@ -897,13 +951,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val targetPreview = _uiState.value.sessions.firstOrNull { it.id == sessionId }
         if (!isSameActive) {
             stopGeneration()
+            stashCurrentDraft(_uiState.value)
+            val restored = draftsCache[draftKeyFor(false, sessionId)] ?: ChatDraft()
             _uiState.update {
                 it.copy(
                     isTemporaryChat = false,
                     isTaskMode = (targetPreview?.isTaskMode == true) && it.hasProSubscription,
                     temporarySession = null,
                     activeSessionId = sessionId,
-                    pendingAttachments = emptyList(),
+                    draftText = restored.text,
+                    pendingAttachments = restored.attachments,
                     replyingToMessage = null,
                     editingMessage = null
                 )
@@ -1658,6 +1715,12 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             val newItems = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
                     val resolver = appContext.contentResolver
+                    runCatching {
+                        resolver.takePersistableUriPermission(
+                            uri,
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
                     val mimeType = resolver.getType(uri) ?: "application/octet-stream"
                     val fileName = resolveFileName(uri) ?: "file_${System.currentTimeMillis()}"
                     ChatAttachment(
@@ -1669,16 +1732,26 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             _uiState.update { state ->
-                state.copy(pendingAttachments = state.pendingAttachments + newItems)
+                val updated = state.pendingAttachments + newItems
+                val key = draftKeyFor(state.isTemporaryChat, state.activeSessionId)
+                draftsCache[key] = ChatDraft(text = state.draftText, attachments = updated)
+                persistDraftsAsync()
+                state.copy(pendingAttachments = updated)
             }
         }
     }
 
     fun removeAttachment(attachmentId: String) {
         _uiState.update { state ->
-            state.copy(
-                pendingAttachments = state.pendingAttachments.filterNot { it.id == attachmentId }
-            )
+            val updated = state.pendingAttachments.filterNot { it.id == attachmentId }
+            val key = draftKeyFor(state.isTemporaryChat, state.activeSessionId)
+            if (state.draftText.isEmpty() && updated.isEmpty()) {
+                draftsCache.remove(key)
+            } else {
+                draftsCache[key] = ChatDraft(text = state.draftText, attachments = updated)
+            }
+            persistDraftsAsync()
+            state.copy(pendingAttachments = updated)
         }
     }
 
@@ -1821,9 +1894,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             effectivePrompt
         }
 
+        val prevKey = draftKeyFor(_uiState.value.isTemporaryChat, _uiState.value.activeSessionId)
         val sessionId = ensureActiveSessionId()
+        val newKey = draftKeyFor(_uiState.value.isTemporaryChat, sessionId)
+        draftsCache.remove(prevKey)
+        draftsCache.remove(newKey)
+        persistDraftsAsync()
         _uiState.update {
             it.copy(
+                draftText = "",
                 pendingAttachments = emptyList(),
                 replyingToMessage = null,
                 replyingToQuote = null

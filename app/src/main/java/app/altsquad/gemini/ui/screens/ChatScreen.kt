@@ -222,6 +222,16 @@ import app.altsquad.gemini.ui.components.MarkdownRenderer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.zIndex
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.TaskAlt
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.draw.drawWithContent
 import app.altsquad.gemini.ui.components.ChatHeaderContainer
 import app.altsquad.gemini.ui.components.ChatHeaderStyle
 import app.altsquad.gemini.ui.components.ThinkingCard
@@ -314,6 +324,7 @@ fun ChatScreen(
     onAddAttachments: (List<Uri>) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSendMessage: (String) -> Unit,
+    onUpdateDraftText: (String) -> Unit = {},
     onStopGeneration: () -> Unit,
     onRegenerateLast: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -405,7 +416,8 @@ fun ChatScreen(
             .build()
     }
 
-    var inputText by rememberSaveable { mutableStateOf("") }
+    val inputText = uiState.draftText
+    val setInputText: (String) -> Unit = { onUpdateDraftText(it) }
     var drawerSearch by rememberSaveable { mutableStateOf("") }
     var showModelMenu by remember { mutableStateOf(false) }
     var showAccountSheet by remember { mutableStateOf(false) }
@@ -426,12 +438,12 @@ fun ChatScreen(
     LaunchedEffect(uiState.editingMessage?.id) {
         val editing = uiState.editingMessage
         if (editing != null) {
-            inputText = editing.text
+            setInputText(editing.text)
         }
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         if (uris.isNotEmpty()) {
             onAddAttachments(uris)
@@ -885,13 +897,66 @@ fun ChatScreen(
 
             Scaffold(
                 containerColor = Color.Transparent,
-                snackbarHost = { SnackbarHost(snackbarHostState) },
+                snackbarHost = {
+                    SnackbarHost(hostState = snackbarHostState) { data ->
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            shadowElevation = 8.dp,
+                            border = BorderStroke(
+                                width = 0.75.dp,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                            ),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = data.visuals.message,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.Medium
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (data.visuals.actionLabel != null) {
+                                    TextButton(onClick = { data.performAction() }) {
+                                        Text(
+                                            text = data.visuals.actionLabel.orEmpty(),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 bottomBar = {
                     GeminiComposer(
                         text = inputText,
-                        onTextChange = { inputText = it },
+                        onTextChange = setInputText,
                         attachments = uiState.pendingAttachments,
                         onRemoveAttachment = onRemoveAttachment,
+                        onAddQuickMediaUri = { uri -> onAddAttachments(listOf(uri)) },
                         onPickPhotos = {
                             photoPickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -934,7 +999,7 @@ fun ChatScreen(
                         isStreaming = uiState.isStreaming,
                         onSend = {
                             val toSend = inputText
-                            inputText = ""
+                            setInputText("")
                             onSendMessage(toSend)
                         },
                         onStop = onStopGeneration,
@@ -947,12 +1012,13 @@ fun ChatScreen(
                         editingOriginalText = uiState.editingMessage?.text,
                         onCancelEdit = {
                             onCancelEditUserMessage()
-                            inputText = ""
+                            setInputText("")
                         }
                     )
                 }
             ) { innerPadding ->
                 var headerHeightPx by remember { mutableIntStateOf(0) }
+                val chatBackdropLayer = rememberGraphicsLayer()
                 val density = LocalDensity.current
                 val headerClearanceDp = remember(headerHeightPx, density) {
                     val measured = with(density) { headerHeightPx.toDp() }
@@ -1006,7 +1072,14 @@ fun ChatScreen(
                         val activeSessionCid = uiState.activeSession?.cid
                         LazyColumn(
                             state = listState,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .drawWithContent {
+                                    chatBackdropLayer.record {
+                                        this@drawWithContent.drawContent()
+                                    }
+                                    drawLayer(chatBackdropLayer)
+                                },
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
@@ -1087,6 +1160,7 @@ fun ChatScreen(
 
                     ChatHeaderContainer(
                         style = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle),
+                        backdropLayer = chatBackdropLayer,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .zIndex(10f)
@@ -1140,10 +1214,67 @@ fun ChatScreen(
                                     }
                                 },
                                 actions = {
+                                    // Compact circular active-mode badges to the left of thinking level button
+                                    if (effectiveTaskMode && activeMessages.isNotEmpty() && uiState.selectedToolMode == null) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            modifier = Modifier
+                                                .padding(end = 4.dp)
+                                                .size(28.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.TaskAlt,
+                                                    contentDescription = "Режим задач",
+                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val activeToolCode = uiState.selectedToolMode
+                                    if (activeToolCode != null) {
+                                        val toolIcon = when (activeToolCode) {
+                                            14 -> Icons.Rounded.Palette
+                                            11 -> Icons.Rounded.Movie
+                                            21 -> Icons.Rounded.MusicNote
+                                            2 -> Icons.Rounded.Brush
+                                            1 -> Icons.Rounded.TravelExplore
+                                            24 -> Icons.Rounded.School
+                                            40 -> Icons.Rounded.TaskAlt
+                                            else -> Icons.Rounded.AutoAwesome
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                NimbusHaptics.tick(context)
+                                                onSetToolMode(null)
+                                                scope.launch {
+                                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                                    snackbarHostState.showSnackbar("Режим отключён")
+                                                }
+                                            },
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            modifier = Modifier
+                                                .padding(end = 4.dp)
+                                                .size(28.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = toolIcon,
+                                                    contentDescription = headerToolLabel ?: "Режим",
+                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
                                     ThinkingSpeedometerButton(
                                         thinkingLevel = uiState.thinkingLevelOverride,
                                         onClick = {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            NimbusHaptics.tick(context)
                                             val next = nextThinkingLevel(uiState.thinkingLevelOverride)
                                             onSetThinkingLevel(next)
                                             scope.launch {
@@ -1154,7 +1285,10 @@ fun ChatScreen(
                                     )
 
                                     if (!uiState.isGuestMode) {
-                                        IconButton(onClick = onToggleTemporaryChat) {
+                                        IconButton(onClick = {
+                                            NimbusHaptics.toggle(context, !uiState.isTemporaryChat)
+                                            onToggleTemporaryChat()
+                                        }) {
                                             if (uiState.isTemporaryChat) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.Close,
@@ -1194,58 +1328,7 @@ fun ChatScreen(
                                 )
                             )
 
-                            AnimatedVisibility(
-                                visible = headerToolLabel != null,
-                                enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
-                                exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
-                            ) {
-                                if (headerToolLabel != null) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Surface(
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = MaterialTheme.colorScheme.secondaryContainer
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(
-                                                    start = 12.dp,
-                                                    end = if (uiState.selectedToolMode != null) 6.dp else 12.dp,
-                                                    top = 4.dp,
-                                                    bottom = 4.dp
-                                                ),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                Text(
-                                                    text = "Режим: $headerToolLabel",
-                                                    style = MaterialTheme.typography.labelMedium.copy(
-                                                        fontWeight = FontWeight.SemiBold
-                                                    ),
-                                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                                )
-                                                if (uiState.selectedToolMode != null) {
-                                                    IconButton(
-                                                        onClick = { onSetToolMode(null) },
-                                                        modifier = Modifier.size(20.dp)
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Close,
-                                                            contentDescription = "Отключить режим",
-                                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                            modifier = Modifier.size(14.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+
                         }
                     }
 
@@ -2291,11 +2374,52 @@ private fun AssistantMessageBlock(
                 size = 20.dp,
                 isAnimating = message.isStreaming
             )
-            Text(
-                text = if (message.isStreaming) "Gemini отвечает..." else "Gemini",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (message.isStreaming) {
+                val streamTransition = rememberInfiniteTransition(label = "ai_typing_wave")
+                Text(
+                    text = "Gemini печатает",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    repeat(3) { idx ->
+                        val pulse by streamTransition.animateFloat(
+                            initialValue = 0.35f,
+                            targetValue = 1.0f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 520, delayMillis = idx * 140),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "dot_pulse_$idx"
+                        )
+                        val bounce by streamTransition.animateFloat(
+                            initialValue = 0f,
+                            targetValue = -3.5f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 520, delayMillis = idx * 140),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "dot_bounce_$idx"
+                        )
+                        Box(
+                            modifier = Modifier
+                                .offset(y = bounce.dp)
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = pulse))
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = "Gemini",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         if (!message.thoughts.isNullOrBlank()) {
@@ -3226,7 +3350,7 @@ private fun FullscreenImageDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.94f))
+                .background(Color.Black)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {

@@ -1,6 +1,18 @@
 package app.altsquad.gemini.ui.components
 
 import android.Manifest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import android.provider.MediaStore
+import android.os.Build
+import android.content.ContentUris
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -84,6 +96,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -180,6 +193,7 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GeminiComposer(
     text: String,
@@ -187,6 +201,7 @@ fun GeminiComposer(
     attachments: List<ChatAttachment>,
     onRemoveAttachment: (String) -> Unit,
     onPickPhotos: () -> Unit,
+    onAddQuickMediaUri: (Uri) -> Unit = {},
     onPickFiles: () -> Unit,
     onPickDrive: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
@@ -221,6 +236,59 @@ fun GeminiComposer(
     val haptics = LocalHapticFeedback.current
     val canSend = text.isNotBlank() || attachments.isNotEmpty()
     var showAttachSheet by remember { mutableStateOf(false) }
+    var showQuickMediaFan by remember { mutableStateOf(false) }
+    var quickMediaUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var isLoadingQuickMedia by remember { mutableStateOf(false) }
+    val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_IMAGES
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+    var pendingOpenFanAfterPerm by remember { mutableStateOf(false) }
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted && pendingOpenFanAfterPerm) {
+            pendingOpenFanAfterPerm = false
+            showQuickMediaFan = true
+        } else if (!granted && pendingOpenFanAfterPerm) {
+            pendingOpenFanAfterPerm = false
+            onPickPhotos()
+        }
+    }
+    LaunchedEffect(showQuickMediaFan) {
+        if (showQuickMediaFan) {
+            isLoadingQuickMedia = true
+            quickMediaUris = withContext(Dispatchers.IO) {
+                val list = mutableListOf<Uri>()
+                runCatching {
+                    val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+                    } else {
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    }
+                    val proj = arrayOf(MediaStore.Images.Media._ID)
+                    context.contentResolver.query(
+                        collection,
+                        proj,
+                        null,
+                        null,
+                        "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                    )?.use { cursor ->
+                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                        var count = 0
+                        while (cursor.moveToNext() && count < 6) {
+                            val id = cursor.getLong(idCol)
+                            list.add(ContentUris.withAppendedId(collection, id))
+                            count++
+                        }
+                    }
+                }
+                list
+            }
+            isLoadingQuickMedia = false
+        }
+    }
     var pendingVoiceAutoSend by remember { mutableStateOf(false) }
 
     val voiceController = remember(context) { VoiceInputController(context) }
@@ -652,16 +720,63 @@ fun GeminiComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    IconButton(
-                        onClick = { showAttachSheet = true },
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "Прикрепить или выбрать инструмент",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(24.dp)
-                        )
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .combinedClickable(
+                                    onClick = {
+                                        NimbusHaptics.tap(context)
+                                        showAttachSheet = true
+                                    },
+                                    onLongClick = {
+                                        NimbusHaptics.confirm(context)
+                                        val granted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            mediaPermission
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (granted) {
+                                            showQuickMediaFan = true
+                                        } else {
+                                            pendingOpenFanAfterPerm = true
+                                            mediaPermissionLauncher.launch(mediaPermission)
+                                        }
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Прикрепить или выбрать инструмент",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+
+                        if (showQuickMediaFan) {
+                            Popup(
+                                alignment = Alignment.BottomStart,
+                                offset = IntOffset(0, -148),
+                                onDismissRequest = { showQuickMediaFan = false },
+                                properties = PopupProperties(focusable = true)
+                            ) {
+                                QuickMediaFanPopup(
+                                    uris = quickMediaUris,
+                                    isLoading = isLoadingQuickMedia,
+                                    onSelectUri = { uri ->
+                                        NimbusHaptics.confirm(context)
+                                        showQuickMediaFan = false
+                                        onAddQuickMediaUri(uri)
+                                    },
+                                    onOpenAllMedia = {
+                                        NimbusHaptics.tap(context)
+                                        showQuickMediaFan = false
+                                        onPickPhotos()
+                                    }
+                                )
+                            }
+                        }
                     }
 
                     Box(
@@ -1187,6 +1302,113 @@ private fun AttachmentThumbnail(
                 tint = MaterialTheme.colorScheme.inverseOnSurface,
                 modifier = Modifier.size(13.dp)
             )
+        }
+    }
+}
+
+
+@Composable
+private fun QuickMediaFanPopup(
+    uris: List<Uri>,
+    isLoading: Boolean,
+    onSelectUri: (Uri) -> Unit,
+    onOpenAllMedia: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.padding(start = 2.dp, bottom = 6.dp)
+    ) {
+        // «Все медиа» pill button above the fan (matches Telegram/MoltenGram video)
+        Surface(
+            onClick = onOpenAllMedia,
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            shadowElevation = 6.dp,
+            border = androidx.compose.foundation.BorderStroke(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+            )
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Все медиа",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            shadowElevation = 10.dp,
+            border = androidx.compose.foundation.BorderStroke(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.32f)
+            )
+        ) {
+            if (isLoading) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 160.dp, height = 84.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                }
+            } else if (uris.isEmpty()) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Нет недавних фото",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                // Fanned-out recent photo thumbnails with playful tilt angles
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy((-14).dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    val mid = (uris.size - 1) / 2f
+                    uris.forEachIndexed { idx, uri ->
+                        val offsetFromMid = idx - mid
+                        val tilt = (offsetFromMid * 5.5f).coerceIn(-14f, 14f)
+                        val liftDp = (kotlin.math.abs(offsetFromMid) * 4f).dp
+                        Surface(
+                            onClick = { onSelectUri(uri) },
+                            shape = RoundedCornerShape(16.dp),
+                            shadowElevation = 6.dp,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .size(66.dp)
+                                .offset(y = liftDp)
+                                .graphicsLayer { rotationZ = tilt }
+                        ) {
+                            coil.compose.AsyncImage(
+                                model = uri,
+                                contentDescription = "Недавнее фото",
+                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

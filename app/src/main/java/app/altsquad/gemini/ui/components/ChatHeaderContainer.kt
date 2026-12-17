@@ -11,11 +11,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.unit.dp
 
 enum class ChatHeaderStyle(val label: String) {
@@ -34,21 +41,20 @@ enum class ChatHeaderStyle(val label: String) {
  * Full-bleed overlay header container for chat and agent screens.
  * Place at Alignment.TopCenter above a full-bleed LazyColumn so messages scroll behind it.
  *
- * - HUG: Solid surfaceContainer bar with concave 28dp upward-curving corner fillets so the chat
- *   sheet hugs the header with rounded top corners.
- * - PROGRESSIVE_BLUR: Translucent frosted glass header that lets scrolling messages softly show
- *   through with a feathered bottom edge.
- * - GRADIENT: Seamless surface-colored cubic-eased scrim gradient (MoltenGram style).
+ * - HUG: Solid surfaceContainer bar with concave 28dp upward-curving corner fillets (MoltenGram style).
+ * - PROGRESSIVE_BLUR: Real multi-band GPU progressive Gaussian blur over the recorded backdropLayer
+ *   (strongest blur at top, fading smoothly to unblurred content at bottom).
+ * - GRADIENT: Smooth multi-stop surface-color scrim gradient.
  */
 @Composable
 fun ChatHeaderContainer(
     style: ChatHeaderStyle,
     modifier: Modifier = Modifier,
+    backdropLayer: GraphicsLayer? = null,
     content: @Composable () -> Unit
 ) {
     val surfaceColor = MaterialTheme.colorScheme.surface
     val containerColor = MaterialTheme.colorScheme.surfaceContainer
-    val frostedColor = MaterialTheme.colorScheme.surfaceContainerHigh
 
     when (style) {
         ChatHeaderStyle.HUG -> {
@@ -61,7 +67,6 @@ fun ChatHeaderContainer(
                 ) {
                     content()
                 }
-                // Concave upward-curving corner fillets so the chat content sheet curves UP into the header
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -95,44 +100,74 @@ fun ChatHeaderContainer(
                         close()
                     }
                     drawPath(path = rightFillet, color = containerColor)
-
-
                 }
             }
         }
 
         ChatHeaderStyle.PROGRESSIVE_BLUR -> {
-            val frostedBrush = Brush.verticalGradient(
-                0.0f to frostedColor.copy(alpha = 0.86f),
-                0.48f to frostedColor.copy(alpha = 0.72f),
-                0.76f to containerColor.copy(alpha = 0.42f),
-                0.92f to surfaceColor.copy(alpha = 0.14f),
-                1.0f to Color.Transparent
-            )
             Box(modifier = modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .then(
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                Modifier.blur(radius = 20.dp)
-                            } else {
-                                Modifier
-                            }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null) {
+                    // Progressive Gaussian blur bands: strongest at the top, feathering to 0 at the bottom
+                    val blurBands = listOf(
+                        Triple(28.dp, 0.0f, 0.56f),
+                        Triple(16.dp, 0.34f, 0.78f),
+                        Triple(8.dp, 0.56f, 0.94f),
+                        Triple(3.dp, 0.74f, 1.0f)
+                    )
+                    blurBands.forEach { (radiusDp, fadeStart, fadeEnd) ->
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer {
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                    val rPx = radiusDp.toPx()
+                                    renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
+                                }
+                                .drawWithContent {
+                                    drawLayer(backdropLayer)
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            0.0f to Color.White,
+                                            fadeStart to Color.White,
+                                            fadeEnd to Color.Transparent,
+                                            1.0f to Color.Transparent
+                                        ),
+                                        blendMode = BlendMode.DstIn
+                                    )
+                                }
                         )
-                        .background(frostedBrush)
-                )
+                    }
+                    // Subtle frosted tint so header icons/titles stay crisp while real blur shows through
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0.0f to surfaceColor.copy(alpha = 0.58f),
+                                    0.55f to surfaceColor.copy(alpha = 0.28f),
+                                    0.85f to surfaceColor.copy(alpha = 0.08f),
+                                    1.0f to Color.Transparent
+                                )
+                            )
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0.0f to surfaceColor.copy(alpha = 0.92f),
+                                    0.65f to surfaceColor.copy(alpha = 0.62f),
+                                    1.0f to Color.Transparent
+                                )
+                            )
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to containerColor.copy(alpha = 0.48f),
-                                0.65f to containerColor.copy(alpha = 0.18f),
-                                1.0f to Color.Transparent
-                            )
-                        )
-                        .padding(bottom = 26.dp)
+                        .padding(bottom = 28.dp)
                 ) {
                     content()
                 }
