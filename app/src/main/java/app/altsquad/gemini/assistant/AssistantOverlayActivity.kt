@@ -47,6 +47,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -62,6 +64,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -128,6 +131,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -147,8 +151,11 @@ import app.altsquad.gemini.ui.components.ThinkingCard
 import app.altsquad.gemini.ui.components.loadRecentQuickMedia
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
+import app.altsquad.gemini.ui.components.Hero3DBadge
+import app.altsquad.gemini.voice.LocalTtsController
 import app.altsquad.gemini.voice.VoiceInputController
 import coil.compose.AsyncImage
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -246,6 +253,7 @@ class AssistantOverlayActivity : ComponentActivity() {
                     showTrigger = 1,
                     screenshotVersion = 0,
                     voiceLanguage = settings.voiceLanguage,
+                    ttsVoiceName = settings.ttsVoiceName,
                     initialPersonalAi = settings.personalIntelligenceEnabled,
                     mapsEnabled = settings.mapsEnabled,
                     onRequestMicPermission = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
@@ -641,6 +649,7 @@ fun AssistantOverlayContent(
     showTrigger: Int,
     screenshotVersion: Int = 0,
     voiceLanguage: String,
+    ttsVoiceName: String = "",
     initialPersonalAi: Boolean,
     mapsEnabled: Boolean = false,
     onRequestMicPermission: (() -> Unit)? = null,
@@ -677,6 +686,15 @@ fun AssistantOverlayContent(
     var activeStreamJob by remember(showTrigger) { mutableStateOf<Job?>(null) }
     var copiedTurnId by remember(showTrigger) { mutableStateOf<Long?>(null) }
     var isDismissing by remember(showTrigger) { mutableStateOf(false) }
+    var isMinimizedToStar by remember(showTrigger) { mutableStateOf(false) }
+    var speakNextReply by remember(showTrigger) { mutableStateOf(false) }
+    var starOffsetX by remember { mutableFloatStateOf(0f) }
+    var starOffsetY by remember { mutableFloatStateOf(0f) }
+    val ttsController = remember(context) { LocalTtsController(context) }
+    val isSpeaking by ttsController.isSpeaking.collectAsState()
+    DisposableEffect(ttsController) {
+        onDispose { ttsController.destroy() }
+    }
 
     // Quick media hold-drag gesture state (reused from GeminiComposer)
     var isHoldingQuickMedia by remember(showTrigger) { mutableStateOf(false) }
@@ -765,7 +783,7 @@ fun AssistantOverlayContent(
         }
     }
 
-    fun submitInlinePrompt(rawPrompt: String, includeScreenshot: Boolean, mediaUrisSnapshot: List<Uri> = attachedMediaUris) {
+    fun submitInlinePrompt(rawPrompt: String, includeScreenshot: Boolean, mediaUrisSnapshot: List<Uri> = attachedMediaUris, speakReply: Boolean = false) {
         val prompt = rawPrompt.trim().ifEmpty {
             when {
                 includeScreenshot -> "Кратко объясни, что на этом экране."
@@ -779,6 +797,8 @@ fun AssistantOverlayContent(
         showAttachSheet = false
         attachScreenToNext = false
         attachedMediaUris = emptyList()
+        speakNextReply = speakReply
+        ttsController.stop()
         NimbusHaptics.send(context)
 
         val turnId = System.currentTimeMillis()
@@ -845,6 +865,10 @@ fun AssistantOverlayContent(
 
                     if (chunk.isComplete) {
                         NimbusHaptics.responseComplete(context)
+                        if (speakNextReply && chunk.text.isNotBlank()) {
+                            speakNextReply = false
+                            ttsController.speak(chunk.text, preferredVoiceName = ttsVoiceName, languageTag = voiceLanguage)
+                        }
                     }
                 }
 
@@ -876,12 +900,13 @@ fun AssistantOverlayContent(
     val partialTranscript by voiceController.partialText.collectAsState()
     val rmsLevel by voiceController.rmsLevel.collectAsState()
 
-    fun startOverlayVoice() {
+    fun startOverlayVoice(speakReply: Boolean = false) {
+        ttsController.stop()
         voiceController.startListening(
             onFinalResult = { spoken ->
                 val trimmed = spoken.trim()
                 if (trimmed.isNotEmpty()) {
-                    submitInlinePrompt(trimmed, attachScreenToNext)
+                    submitInlinePrompt(trimmed, attachScreenToNext, speakReply = speakReply)
                 }
             },
             onError = { err ->
@@ -938,6 +963,85 @@ fun AssistantOverlayContent(
     val morphExtraHeightDp = with(density) { (dragUpPx * 0.92f).toDp() }
     val morphCornerRadiusDp = (40f - 12f * dragUpProgress.coerceIn(0f, 1f)).coerceAtLeast(24f)
     val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
+
+    if (isMinimizedToStar) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            val statusLabel = when {
+                isListening -> partialTranscript.ifBlank { "Слушаю..." }
+                isAnyStreaming -> "Думаю..."
+                isSpeaking -> "Говорю..."
+                else -> "Нажми: голос • Удержи: открыть"
+            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 18.dp, bottom = 120.dp)
+                    .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            starOffsetX += dragAmount.x
+                            starOffsetY += dragAmount.y
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = {
+                                NimbusHaptics.tap(context)
+                                when {
+                                    isListening -> voiceController.stopListening()
+                                    isSpeaking -> ttsController.stop()
+                                    else -> {
+                                        val granted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (granted) {
+                                            startOverlayVoice(speakReply = true)
+                                        } else if (onRequestMicPermission != null) {
+                                            onRequestMicPermission()
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                "Разреши доступ к микрофону в настройках Nimbus",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            },
+                            onLongPress = {
+                                NimbusHaptics.confirm(context)
+                                isMinimizedToStar = false
+                            }
+                        )
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Hero3DBadge(
+                    modifier = Modifier.size(96.dp),
+                    modelAssetPath = "models/gemini_star.binobj",
+                    isActiveSpin = isListening || isAnyStreaming || isSpeaking,
+                    canvasScale = 1.65f
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = coreSurfaceColor.copy(alpha = 0.88f)
+                ) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+        return
+    }
 
     Box(
         modifier = Modifier
@@ -1015,7 +1119,7 @@ fun AssistantOverlayContent(
                     sheenColor = sheenColor,
                     onClick = {
                         NimbusHaptics.tap(context)
-                        smoothDismiss()
+                        isMinimizedToStar = true
                     }
                 )
             }
@@ -1084,6 +1188,10 @@ fun AssistantOverlayContent(
                             sessionCid = null
                             sessionRid = null
                             sessionRcid = null
+                        },
+                        onMinimize = {
+                            NimbusHaptics.tap(context)
+                            isMinimizedToStar = true
                         },
                         onOpenInChat = {
                             NimbusHaptics.tap(context)
@@ -1314,6 +1422,7 @@ private fun OverlayResponseCard(
     onCopy: (OverlayTurn) -> Unit,
     onShare: (OverlayTurn) -> Unit,
     onReset: () -> Unit,
+    onMinimize: () -> Unit,
     onOpenInChat: () -> Unit,
     onRetry: (OverlayTurn) -> Unit
 ) {
@@ -1398,6 +1507,14 @@ private fun OverlayResponseCard(
                             contentDescription = "Новый запрос",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = onMinimize, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Свернуть в 3D-звезду",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
 

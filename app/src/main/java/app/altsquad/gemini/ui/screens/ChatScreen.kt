@@ -1248,10 +1248,13 @@ fun ChatScreen(
                                     }
                                 },
                                 actions = {
-                                    val hasChatTaskSteps = remember(activeMessages) {
-                                        activeMessages.any { it.taskSteps.isNotEmpty() }
+                                    val hasActiveTaskOrSubagent = remember(activeMessages) {
+                                        activeMessages.any { msg ->
+                                            msg.taskSteps.any { it.isRunning } ||
+                                                (msg.isStreaming && msg.taskSteps.isNotEmpty())
+                                        }
                                     }
-                                    if (hasChatTaskSteps) {
+                                    if (hasActiveTaskOrSubagent) {
                                         IconButton(
                                             onClick = {
                                                 NimbusHaptics.tick(context)
@@ -1263,25 +1266,6 @@ fun ChatScreen(
                                                 contentDescription = "Задачи и субагенты",
                                                 tint = MaterialTheme.colorScheme.onSurface
                                             )
-                                        }
-                                    }
-                                    // Compact circular active-mode badges to the left of thinking level button
-                                    if (effectiveTaskMode && activeMessages.isNotEmpty() && uiState.selectedToolMode == null) {
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = MaterialTheme.colorScheme.primaryContainer,
-                                            modifier = Modifier
-                                                .padding(end = 4.dp)
-                                                .size(28.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.TaskAlt,
-                                                    contentDescription = "Режим задач",
-                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
                                         }
                                     }
                                     val activeToolCode = uiState.selectedToolMode

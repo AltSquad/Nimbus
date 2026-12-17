@@ -318,6 +318,7 @@ data class AppSettings(
     val personalIntelligenceEnabled: Boolean = true,
     val voiceLanguage: String = "auto",
     val voiceAutoSend: Boolean = false,
+    val ttsVoiceName: String = "",
     val notificationsEnabled: Boolean = true,
     val notifyOnLimitReset: Boolean = false,
     val mediaHighQuality: Boolean = true,

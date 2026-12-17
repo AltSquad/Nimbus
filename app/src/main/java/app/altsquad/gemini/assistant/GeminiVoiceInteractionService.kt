@@ -166,7 +166,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             win.statusBarColor = Color.TRANSPARENT
             @Suppress("DEPRECATION")
             win.navigationBarColor = Color.TRANSPARENT
-            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
             WindowCompat.setDecorFitsSystemWindows(win, false)
             attachViewTreeOwners()
         }
@@ -205,6 +205,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         showTrigger = showTrigger,
                         screenshotVersion = screenshotVersion,
                         voiceLanguage = settings.voiceLanguage,
+                        ttsVoiceName = settings.ttsVoiceName,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
                         mapsEnabled = settings.mapsEnabled,
                         onDismiss = { hide() },
