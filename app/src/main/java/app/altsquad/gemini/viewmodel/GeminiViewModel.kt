@@ -329,7 +329,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             if (shouldStartNewChat) {
-                createNewChat()
+                handleAssistantLaunch()
             }
 
             if (hasSession) {
@@ -2154,7 +2154,41 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                     },
                                     canvasArtifact = chunk.canvasArtifact ?: msg.canvasArtifact,
                                     taskStatus = chunk.taskStatus ?: msg.taskStatus,
-                                    taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else msg.taskSteps,
+                                    taskSteps = run {
+                                        val base = if (chunk.taskSteps.isNotEmpty()) {
+                                            val merged = msg.taskSteps.map { it.copy(isRunning = false) }.toMutableList()
+                                            for (st in chunk.taskSteps) {
+                                                val idx = merged.indexOfFirst {
+                                                    it.title.equals(st.title, ignoreCase = true) &&
+                                                        (it.url.orEmpty() == st.url.orEmpty())
+                                                }
+                                                if (idx >= 0) merged[idx] = st.copy(isRunning = !chunk.isComplete && st.isRunning)
+                                                else merged.add(st.copy(isRunning = !chunk.isComplete))
+                                            }
+                                            merged
+                                        } else {
+                                            msg.taskSteps
+                                        }
+                                        val liveStatus = chunk.taskStatus?.trim()?.takeIf { it.length >= 4 }
+                                        val withLive = if (liveStatus != null &&
+                                            base.none { it.title.equals(liveStatus, ignoreCase = true) }
+                                        ) {
+                                            val low = liveStatus.lowercase()
+                                            val isSub = low.contains("субагент") || low.contains("subagent") ||
+                                                low.contains("агент") || low.contains("agent")
+                                            base.map { it.copy(isRunning = false) } + TaskStep(
+                                                title = liveStatus,
+                                                status = if (isSub) "Субагент" else "Выполнение",
+                                                isSubagent = isSub,
+                                                isRunning = !chunk.isComplete
+                                            )
+                                        } else if (chunk.isComplete) {
+                                            base.map { it.copy(isRunning = false) }
+                                        } else {
+                                            base
+                                        }
+                                        withLive.takeLast(24)
+                                    },
                                     browserUrl = chunk.browserUrl ?: msg.browserUrl,
                                     browserScreenshotUrl = chunk.browserScreenshotUrl ?: msg.browserScreenshotUrl,
                                     approvalCommand = chunk.approvalCommand ?: msg.approvalCommand,
@@ -2390,9 +2424,19 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val overlayShot = AssistantOverlayHolder.pendingScreenshot
         val overlayPrompt = AssistantOverlayHolder.pendingPrompt
         val overlayTool = AssistantOverlayHolder.pendingToolMode
+        val overlayCid = AssistantOverlayHolder.pendingConversationCid
+        val overlayTitle = AssistantOverlayHolder.pendingConversationTitle
         AssistantOverlayHolder.pendingScreenshotPath = null
         AssistantOverlayHolder.pendingScreenshot = null
         AssistantOverlayHolder.clearPendingLaunch()
+
+        if (!overlayCid.isNullOrBlank()) {
+            openRemoteConversationByCid(overlayCid, overlayTitle ?: "Чат")
+            if (overlayTool != null) {
+                _uiState.update { it.copy(selectedToolMode = overlayTool) }
+            }
+            return
+        }
 
         createNewChat()
         _uiState.update {

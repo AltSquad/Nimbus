@@ -1188,26 +1188,29 @@ fun NimbusAttachSheetContent(
     mapsEnabled: Boolean = false,
     onOpenMaps: () -> Unit = {},
     onAttachCode: () -> Unit = {},
+    applyNavigationBarsPadding: Boolean = true,
+    tileRowState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
     onSelectTool: (Int) -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
+            .then(if (applyNavigationBarsPadding) Modifier.navigationBarsPadding() else Modifier)
             .padding(bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         LazyRow(
+            state = tileRowState,
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             item {
                 AttachSquircleTile(
                     icon = Icons.Outlined.AddPhotoAlternate,
                     label = "Фото",
                     onClick = onPickPhotos,
-                    modifier = Modifier.width(108.dp).height(104.dp)
+                    modifier = Modifier.width(112.dp).height(112.dp)
                 )
             }
             item {
@@ -1215,7 +1218,7 @@ fun NimbusAttachSheetContent(
                     icon = Icons.Outlined.PhotoCamera,
                     label = "Открыть\nкамеру",
                     onClick = onTakePhoto,
-                    modifier = Modifier.width(108.dp).height(104.dp)
+                    modifier = Modifier.width(112.dp).height(112.dp)
                 )
             }
             item {
@@ -1223,7 +1226,7 @@ fun NimbusAttachSheetContent(
                     icon = Icons.Rounded.AttachFile,
                     label = "Файлы",
                     onClick = onPickFiles,
-                    modifier = Modifier.width(108.dp).height(104.dp)
+                    modifier = Modifier.width(112.dp).height(112.dp)
                 )
             }
             item {
@@ -1231,7 +1234,7 @@ fun NimbusAttachSheetContent(
                     icon = Icons.Outlined.AddToDrive,
                     label = "Диск",
                     onClick = onPickDrive,
-                    modifier = Modifier.width(108.dp).height(104.dp)
+                    modifier = Modifier.width(112.dp).height(112.dp)
                 )
             }
             if (mapsEnabled) {
@@ -1240,7 +1243,7 @@ fun NimbusAttachSheetContent(
                         icon = Icons.Outlined.Map,
                         label = "Карта",
                         onClick = onOpenMaps,
-                        modifier = Modifier.width(108.dp).height(104.dp)
+                        modifier = Modifier.width(112.dp).height(112.dp)
                     )
                 }
             }
@@ -1249,7 +1252,7 @@ fun NimbusAttachSheetContent(
                     icon = Icons.Rounded.Code,
                     label = "Код",
                     onClick = onAttachCode,
-                    modifier = Modifier.width(108.dp).height(104.dp)
+                    modifier = Modifier.width(112.dp).height(112.dp)
                 )
             }
         }
@@ -1387,7 +1390,7 @@ private fun AttachSquircleTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(28.dp)
+    val shape = RoundedCornerShape(36.dp)
     Surface(
         shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1486,7 +1489,7 @@ private fun AttachmentThumbnail(
 }
 
 
-private data class QuickMediaEntry(
+internal data class QuickMediaEntry(
     val uri: Uri,
     val isVideo: Boolean,
     val durationMs: Long,
@@ -1494,7 +1497,7 @@ private data class QuickMediaEntry(
     val videoThumb: Bitmap? = null
 )
 
-private fun loadRecentQuickMedia(context: android.content.Context, limit: Int = 5): List<QuickMediaEntry> {
+internal fun loadRecentQuickMedia(context: android.content.Context, limit: Int = 5): List<QuickMediaEntry> {
     val entries = mutableListOf<QuickMediaEntry>()
     val resolver = context.contentResolver
 
@@ -1604,7 +1607,7 @@ private fun formatVideoDuration(durationMs: Long): String {
 }
 
 @Composable
-private fun QuickMediaHoldRowOverlay(
+internal fun QuickMediaHoldRowOverlay(
     items: List<QuickMediaEntry>,
     hoveredIndex: Int?,
     showAllMediaPill: Boolean,

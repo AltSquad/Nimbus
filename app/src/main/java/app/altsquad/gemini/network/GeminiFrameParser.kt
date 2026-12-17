@@ -580,23 +580,42 @@ internal object GeminiFrameParser {
         var detectedStatus: String? = null
         var detectedBrowserUrl: String? = null
 
-        fun addStep(title: String, url: String? = null, status: String = "") {
+        fun looksLikeSubagent(text: String): Boolean {
+            val low = text.lowercase()
+            return low.contains("субагент") || low.contains("subagent") || low.contains("sub-agent") ||
+                low.contains("агент") || low.contains("agent") || low.contains("фоновая задача")
+        }
+
+        fun addStep(
+            title: String,
+            url: String? = null,
+            status: String = "",
+            isSubagent: Boolean = false,
+            subagentId: String? = null,
+            isRunning: Boolean = false,
+            details: String? = null
+        ) {
             val cleanTitle = title.trim()
             val cleanUrl = url?.trim()?.takeIf {
                 (it.startsWith("https://") || it.startsWith("http://")) &&
                     !it.contains("googleusercontent.com", ignoreCase = true) && !it.contains("usercontent.google.com", ignoreCase = true)
             }
             if (cleanTitle.isEmpty() && cleanUrl == null) return
-            val key = "${cleanTitle.lowercase()}|${cleanUrl.orEmpty()}"
+            val key = "${cleanTitle.lowercase()}|${cleanUrl.orEmpty()}|${subagentId.orEmpty()}"
             if (!seenKeys.add(key)) return
             if (cleanUrl != null && detectedBrowserUrl == null) {
                 detectedBrowserUrl = cleanUrl
             }
+            val subFlag = isSubagent || !subagentId.isNullOrBlank() || looksLikeSubagent("$status $cleanTitle")
             steps.add(
                 TaskStep(
                     title = cleanTitle.ifEmpty { cleanUrl ?: "Шаг задачи" },
                     url = cleanUrl,
-                    status = status.trim()
+                    status = status.trim(),
+                    isSubagent = subFlag,
+                    subagentId = subagentId,
+                    isRunning = isRunning,
+                    details = details?.trim()?.takeIf { it.isNotEmpty() }
                 )
             )
         }
@@ -657,6 +676,79 @@ internal object GeminiFrameParser {
                     }
                 }
             }
+
+            // 2b. Cloud Browser card62 metadata (live browser URL + action label)
+            val card62 = sparseField(richContent, arrayIndex = 61, objectKey = "62")
+            if (card62 != null && card62 !is JsonNull) {
+                var browserActionLabel: String? = null
+                var browserActionUrl: String? = null
+                fun walkCard62(el: JsonElement, depth: Int) {
+                    if (depth > 8) return
+                    when (el) {
+                        is JsonPrimitive -> {
+                            val v = el.contentOrNull?.trim().orEmpty()
+                            if (v.isEmpty()) return
+                            if ((v.startsWith("https://") || v.startsWith("http://")) &&
+                                !v.contains("googleusercontent.com", ignoreCase = true) &&
+                                !v.contains("usercontent.google.com", ignoreCase = true) &&
+                                browserActionUrl == null
+                            ) {
+                                browserActionUrl = v
+                            } else if (v.length in 6..140 && !v.startsWith("http") && !v.startsWith("c_") &&
+                                !v.all { it.isDigit() || it == '-' || it == '_' } && browserActionLabel == null
+                            ) {
+                                browserActionLabel = v
+                            }
+                        }
+                        is JsonArray -> el.forEach { walkCard62(it, depth + 1) }
+                        is JsonObject -> el.values.forEach { walkCard62(it, depth + 1) }
+                    }
+                }
+                walkCard62(card62, 0)
+                if (browserActionUrl != null && detectedBrowserUrl == null) {
+                    detectedBrowserUrl = browserActionUrl
+                }
+                if (browserActionLabel != null || browserActionUrl != null) {
+                    addStep(
+                        title = browserActionLabel ?: browserActionUrl ?: "Облачный браузер",
+                        url = browserActionUrl,
+                        status = "Браузер"
+                    )
+                }
+            }
+
+            // 2c. Subagent node scanner across richContent (detects c_<hex> subagent conversations & role/status cards)
+            val subagentIdRegex = Regex("^c_[0-9a-fA-F]{12,}$")
+            fun walkSubagents(el: JsonElement, depth: Int) {
+                if (depth > 9) return
+                when (el) {
+                    is JsonArray -> {
+                        val strings = el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                        val foundId = strings.firstOrNull { subagentIdRegex.matches(it) }
+                        if (foundId != null) {
+                            val readable = strings.filter { s ->
+                                !subagentIdRegex.matches(s) && !s.startsWith("http") &&
+                                    !s.startsWith("r_") && !s.startsWith("rc_") && s.length in 3..180
+                            }
+                            if (readable.isNotEmpty()) {
+                                val title = readable[0]
+                                val details = readable.getOrNull(1)
+                                addStep(
+                                    title = title,
+                                    status = "Субагент",
+                                    isSubagent = true,
+                                    subagentId = foundId,
+                                    details = details
+                                )
+                            }
+                        }
+                        el.forEach { walkSubagents(it, depth + 1) }
+                    }
+                    is JsonObject -> el.values.forEach { walkSubagents(it, depth + 1) }
+                    else -> Unit
+                }
+            }
+            walkSubagents(richContent, 0)
 
             // 3. Generic scan of richContent for browser/agent visited URLs (max 12)
             if (steps.isEmpty()) {
