@@ -1316,7 +1316,7 @@ fun ChatScreen(
                                                     dismissOnClickOutside = !isHoldingModelMenu
                                                 )
                                             ) {
-                                                AnimatedVisibility(
+                                                androidx.compose.animation.AnimatedVisibility(
                                                     visibleState = modelMenuTransition,
                                                     enter = fadeIn(expressiveEffectsSpring()) +
                                                         scaleIn(
@@ -1583,7 +1583,7 @@ fun ChatScreen(
                                                     dismissOnClickOutside = !isHoldingAccountMenu
                                                 )
                                             ) {
-                                                AnimatedVisibility(
+                                                androidx.compose.animation.AnimatedVisibility(
                                                     visibleState = accMenuTransition,
                                                     enter = fadeIn(expressiveEffectsSpring()) +
                                                         scaleIn(
