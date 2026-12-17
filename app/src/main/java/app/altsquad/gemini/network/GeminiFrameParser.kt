@@ -278,10 +278,7 @@ internal object GeminiFrameParser {
         }
 
         val cleanedText = cleanMessageText(rawText)
-        val thoughts = candidate.arrAt(37)?.arrAt(0)?.strAt(0)
-            ?.replace(EXCESS_NEWLINES_REGEX, "\n\n")
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
+        val thoughts = extractThoughts(candidate.arrAt(37))
         val isComplete = candidate.arrAt(8)?.intAt(0) == 2
 
         val richContent = candidate.getOrNull(12)
@@ -351,6 +348,33 @@ internal object GeminiFrameParser {
         )
     }
 
+
+    private fun extractThoughts(slot37: JsonArray?): String? {
+        if (slot37 == null || slot37.isEmpty()) return null
+        val parts = mutableListOf<String>()
+        val seen = linkedSetOf<String>()
+        fun collect(el: JsonElement, depth: Int) {
+            if (depth > 5) return
+            when (el) {
+                is JsonPrimitive -> {
+                    val str = el.contentOrNull?.trim()
+                    if (!str.isNullOrBlank() && str.length >= 2 && !str.startsWith("http") && seen.add(str)) {
+                        parts.add(str)
+                    }
+                }
+                is JsonArray -> {
+                    for (child in el) collect(child, depth + 1)
+                }
+                else -> Unit
+            }
+        }
+        collect(slot37, 0)
+        if (parts.isEmpty()) return null
+        return parts.joinToString("\n\n")
+            .replace(EXCESS_NEWLINES_REGEX, "\n\n")
+            .trim()
+            .takeIf { it.isNotBlank() }
+    }
 
     private fun extractVideos(richContent: JsonElement?): List<GeneratedVideo> {
         if (richContent == null || richContent is JsonNull) return emptyList()

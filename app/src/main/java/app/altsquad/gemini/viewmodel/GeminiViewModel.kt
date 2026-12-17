@@ -677,20 +677,64 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun syncChatsInternal(showSuccessSnackbar: Boolean = false) {
         _uiState.update { it.copy(isSyncingChats = true) }
-        val result = webClient.listChats()
-        if (result.isSuccess) {
-            val remoteList = result.getOrDefault(emptyList())
-            mergeRemoteChats(remoteList)
-            if (showSuccessSnackbar) {
-                showSnackbar("Чаты синхронизированы")
+        try {
+            val result = webClient.listChats()
+            if (result.isSuccess) {
+                val remoteList = result.getOrDefault(emptyList())
+                mergeRemoteChats(remoteList)
+                val active = _uiState.value.activeSession
+                val activeCid = active?.cid?.takeIf { it.isNotBlank() }
+                if (active != null && activeCid != null && !_uiState.value.isTemporaryChat && !_uiState.value.isStreaming) {
+                    refreshSessionMessages(
+                        sessionId = active.id,
+                        remoteCid = activeCid,
+                        showErrorSnackbar = false
+                    )
+                }
+                if (showSuccessSnackbar) {
+                    showSnackbar("Чаты синхронизированы")
+                }
+            } else {
+                val err = result.exceptionOrNull()
+                if (showSuccessSnackbar) {
+                    showSnackbar(err?.message ?: "Не удалось обновить список чатов")
+                }
             }
-        } else {
-            val err = result.exceptionOrNull()
-            if (showSuccessSnackbar) {
-                showSnackbar(err?.message ?: "Не удалось обновить список чатов")
-            }
+        } finally {
+            _uiState.update { it.copy(isSyncingChats = false) }
         }
-        _uiState.update { it.copy(isSyncingChats = false) }
+    }
+
+    private suspend fun refreshSessionMessages(
+        sessionId: String,
+        remoteCid: String,
+        showErrorSnackbar: Boolean = false
+    ) {
+        if (_uiState.value.isGuestMode) return
+        val loaded = webClient.loadChatMessages(cid = remoteCid, limit = 40)
+        if (loaded.isSuccess) {
+            val messages = loaded.getOrDefault(emptyList())
+            if (_uiState.value.isStreaming && _uiState.value.activeSessionId == sessionId) {
+                return
+            }
+            if (messages.isEmpty()) return
+            val lastRid = messages.lastOrNull { !it.turnRid.isNullOrBlank() }?.turnRid
+            val lastRcid = messages.lastOrNull { !(it.turnRcid ?: it.rcid).isNullOrBlank() }
+                ?.let { it.turnRcid ?: it.rcid }
+            updateSession(sessionId) { session ->
+                session.copy(
+                    messages = messages,
+                    rid = lastRid ?: session.rid,
+                    rcid = lastRcid ?: session.rcid,
+                    hasUnreadUpdate = false
+                )
+            }
+            persistSessions()
+        } else if (showErrorSnackbar) {
+            showSnackbar(
+                loaded.exceptionOrNull()?.message ?: "Не удалось загрузить историю чата"
+            )
+        }
     }
 
     private suspend fun mergeRemoteChats(remoteChats: List<RemoteChatSummary>) {
@@ -835,17 +879,19 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectChat(sessionId: String) {
-        if (!_uiState.value.isTemporaryChat && _uiState.value.activeSessionId == sessionId) return
-        stopGeneration()
-        _uiState.update {
-            it.copy(
-                isTemporaryChat = false,
-                temporarySession = null,
-                activeSessionId = sessionId,
-                pendingAttachments = emptyList(),
-                replyingToMessage = null,
-                editingMessage = null
-            )
+        val isSameActive = !_uiState.value.isTemporaryChat && _uiState.value.activeSessionId == sessionId
+        if (!isSameActive) {
+            stopGeneration()
+            _uiState.update {
+                it.copy(
+                    isTemporaryChat = false,
+                    temporarySession = null,
+                    activeSessionId = sessionId,
+                    pendingAttachments = emptyList(),
+                    replyingToMessage = null,
+                    editingMessage = null
+                )
+            }
         }
 
         val target = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return
@@ -859,27 +905,13 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 webClient.clearChatUnreadDot(remoteCid)
             }
         }
-        if (!remoteCid.isNullOrBlank() && target.messages.isEmpty()) {
+        if (!remoteCid.isNullOrBlank() && !_uiState.value.isGuestMode && !(_uiState.value.isStreaming && isSameActive)) {
             viewModelScope.launch {
-                val loaded = webClient.loadChatMessages(cid = remoteCid, limit = 25)
-                if (loaded.isSuccess) {
-                    val messages = loaded.getOrDefault(emptyList())
-                    val lastRid = messages.lastOrNull { !it.turnRid.isNullOrBlank() }?.turnRid
-                    val lastRcid = messages.lastOrNull { !(it.turnRcid ?: it.rcid).isNullOrBlank() }
-                        ?.let { it.turnRcid ?: it.rcid }
-                    updateSession(sessionId) { session ->
-                        session.copy(
-                            messages = messages,
-                            rid = lastRid ?: session.rid,
-                            rcid = lastRcid ?: session.rcid
-                        )
-                    }
-                    persistSessions()
-                } else {
-                    showSnackbar(
-                        loaded.exceptionOrNull()?.message ?: "Не удалось загрузить историю чата"
-                    )
-                }
+                refreshSessionMessages(
+                    sessionId = sessionId,
+                    remoteCid = remoteCid,
+                    showErrorSnackbar = target.messages.isEmpty()
+                )
             }
         }
     }

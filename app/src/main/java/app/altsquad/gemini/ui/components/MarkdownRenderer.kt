@@ -109,7 +109,7 @@ fun MarkdownRenderer(
                         }
                         Text(
                             text = parseInlineMarkdown(
-                                text = block.text,
+                                rawText = block.text,
                                 codeBg = codeBackground,
                                 codeFg = codeForeground,
                                 linkColor = linkColor
@@ -142,7 +142,7 @@ fun MarkdownRenderer(
                             )
                             Text(
                                 text = parseInlineMarkdown(
-                                    text = block.text,
+                                    rawText = block.text,
                                     codeBg = codeBackground,
                                     codeFg = codeForeground,
                                     linkColor = linkColor
@@ -169,7 +169,7 @@ fun MarkdownRenderer(
                             )
                             Text(
                                 text = parseInlineMarkdown(
-                                    text = block.text,
+                                    rawText = block.text,
                                     codeBg = codeBackground,
                                     codeFg = codeForeground,
                                     linkColor = linkColor
@@ -200,7 +200,7 @@ fun MarkdownRenderer(
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(
                                 text = parseInlineMarkdown(
-                                    text = block.text,
+                                    rawText = block.text,
                                     codeBg = codeBackground,
                                     codeFg = codeForeground,
                                     linkColor = linkColor
@@ -215,7 +215,7 @@ fun MarkdownRenderer(
                     is MarkdownBlock.Paragraph -> {
                         Text(
                             text = parseInlineMarkdown(
-                                text = block.text,
+                                rawText = block.text,
                                 codeBg = codeBackground,
                                 codeFg = codeForeground,
                                 linkColor = linkColor
@@ -510,12 +510,36 @@ private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
     return blocks
 }
 
+private fun cleanLinkDisplayLabel(label: String, resolvedUrl: String): String {
+    val trimmed = label.trim()
+    val isRawUrlLabel = trimmed.startsWith("https://", ignoreCase = true) ||
+        trimmed.startsWith("http://", ignoreCase = true)
+    if (!isRawUrlLabel) return trimmed
+    return runCatching {
+        val uri = Uri.parse(if (trimmed.contains("google.com/url") || trimmed.contains("google.com/search")) resolvedUrl else trimmed)
+        val host = uri.host?.removePrefix("www.").orEmpty()
+        val path = uri.encodedPath?.trimEnd('/').orEmpty()
+        if (host.isNotBlank()) {
+            val combined = if (path.isNotBlank() && path != "/") "$host$path" else host
+            if (combined.length > 48) combined.take(45) + "…" else combined
+        } else {
+            trimmed.removePrefix("https://").removePrefix("http://").trimEnd('/')
+        }
+    }.getOrDefault(trimmed.removePrefix("https://").removePrefix("http://").trimEnd('/'))
+}
+
+private val ESCAPED_MD_LINK_REGEX = Regex("\\\[([^\]]+)\\\]\s*\\?\((https?://[^\s)]+)\\?\)")
+
 private fun parseInlineMarkdown(
-    text: String,
+    rawText: String,
     codeBg: Color,
     codeFg: Color,
     linkColor: Color
 ): AnnotatedString {
+    val text = rawText
+        .replace(ESCAPED_MD_LINK_REGEX, "[$1]($2)")
+        .replace("\[", "[")
+        .replace("\]", "]")
     return buildAnnotatedString {
         var idx = 0
         val n = text.length
@@ -549,7 +573,7 @@ private fun parseInlineMarkdown(
                     withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
                         append(
                             parseInlineMarkdown(
-                                text = text.substring(idx + 2, end),
+                                rawText = text.substring(idx + 2, end),
                                 codeBg = codeBg,
                                 codeFg = codeFg,
                                 linkColor = linkColor
@@ -568,7 +592,7 @@ private fun parseInlineMarkdown(
                     withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
                         append(
                             parseInlineMarkdown(
-                                text = text.substring(idx + 2, end),
+                                rawText = text.substring(idx + 2, end),
                                 codeBg = codeBg,
                                 codeFg = codeFg,
                                 linkColor = linkColor
@@ -587,7 +611,7 @@ private fun parseInlineMarkdown(
                     withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
                         append(
                             parseInlineMarkdown(
-                                text = text.substring(idx + 1, end),
+                                rawText = text.substring(idx + 1, end),
                                 codeBg = codeBg,
                                 codeFg = codeFg,
                                 linkColor = linkColor
@@ -605,7 +629,7 @@ private fun parseInlineMarkdown(
                 if (closeBracket != -1 && closeBracket + 1 < n) {
                     val label = text.substring(idx + 1, closeBracket)
                     var afterBracket = closeBracket + 1
-                    while (afterBracket < n && (text[afterBracket] == ' ' || text[afterBracket] == '\t')) {
+                    while (afterBracket < n && (text[afterBracket] == ' ' || text[afterBracket] == '\t' || text[afterBracket] == '\n' || text[afterBracket] == '\r')) {
                         afterBracket++
                     }
                     val hasSpaceBeforeUrl = afterBracket > closeBracket + 1
@@ -651,7 +675,7 @@ private fun parseInlineMarkdown(
                                     )
                                 )
                             ) {
-                                append(label)
+                                append(cleanLinkDisplayLabel(label, resolvedUrl))
                             }
                         } else {
                             withStyle(
