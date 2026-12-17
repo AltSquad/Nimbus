@@ -119,7 +119,7 @@ import app.altsquad.gemini.MainActivity
 import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.TaskStep
-import app.altsquad.gemini.network.CookieVault
+import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.network.GeminiWebClient
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.MarkdownRenderer
@@ -582,7 +582,7 @@ fun AssistantOverlayContent(
                         if (t.id == turnId) {
                             t.copy(
                                 responseText = chunk.text.ifEmpty { t.responseText },
-                                thoughts = chunk.thoughts.ifEmpty { t.thoughts },
+                                thoughts = chunk.thoughts?.takeIf { it.isNotEmpty() } ?: t.thoughts,
                                 taskStatus = chunk.taskStatus ?: t.taskStatus,
                                 taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else t.taskSteps,
                                 isStreaming = !chunk.isComplete
@@ -621,38 +621,38 @@ fun AssistantOverlayContent(
     val voiceController = remember(context) { VoiceInputController(context) }
     val isListening by voiceController.isListening.collectAsState()
     val partialTranscript by voiceController.partialText.collectAsState()
-    val voiceResult by voiceController.finalResult.collectAsState()
-    val voiceError by voiceController.error.collectAsState()
+    val rmsLevel by voiceController.rmsLevel.collectAsState()
+
+    fun startOverlayVoice() {
+        voiceController.startListening(
+            onFinalResult = { spoken ->
+                val trimmed = spoken.trim()
+                if (trimmed.isNotEmpty()) {
+                    submitInlinePrompt(trimmed, attachScreenToNext)
+                }
+            },
+            onError = { err ->
+                if (err.isNotBlank()) {
+                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                }
+            },
+            languageTag = voiceLanguage
+        )
+    }
 
     DisposableEffect(voiceController) {
         onDispose { voiceController.destroy() }
     }
 
-    LaunchedEffect(voiceResult) {
-        val result = voiceResult?.trim()
-        if (!result.isNullOrEmpty()) {
-            voiceController.consumeResult()
-            submitInlinePrompt(result, attachScreenToNext)
-        }
-    }
-
-    LaunchedEffect(voiceError) {
-        val err = voiceError
-        if (!err.isNullOrBlank()) {
-            Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
-            voiceController.consumeError()
-        }
-    }
-
     LaunchedEffect(externalMicGrantPulse) {
         if (externalMicGrantPulse) {
             onConsumeMicGrantPulse()
-            voiceController.startListening(voiceLanguage)
+            startOverlayVoice()
         }
     }
 
     val targetEnergy = when {
-        isListening -> 1.0f
+        isListening -> (0.72f + (rmsLevel / 12f).coerceIn(0f, 0.28f))
         isAnyStreaming -> 0.58f
         turns.isNotEmpty() -> 0.30f
         else -> 0.08f
@@ -1340,7 +1340,7 @@ fun AssistantOverlayContent(
                                                 Manifest.permission.RECORD_AUDIO
                                             ) == PackageManager.PERMISSION_GRANTED
                                             if (granted) {
-                                                voiceController.startListening(voiceLanguage)
+                                                startOverlayVoice()
                                             } else if (onRequestMicPermission != null) {
                                                 onRequestMicPermission()
                                             } else {
