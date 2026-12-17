@@ -15,6 +15,9 @@ import app.altsquad.gemini.data.ChatAttachment
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeminiNotebook
+import app.altsquad.gemini.data.ManagedSkill
+import app.altsquad.gemini.data.RecommendedSchedule
+import app.altsquad.gemini.data.ScheduledAction
 import app.altsquad.gemini.data.LibraryDocument
 import app.altsquad.gemini.data.LibraryMediaItem
 import app.altsquad.gemini.data.CookieVault
@@ -58,6 +61,9 @@ import java.util.UUID
 enum class AppScreen {
     AUTH,
     CHAT,
+    SCHEDULED,
+    NOTEBOOKS,
+    SKILLS,
     SETTINGS,
     DEBUG
 }
@@ -93,6 +99,16 @@ data class GeminiUiState(
     val replyingToQuote: String? = null,
     val notebooks: List<GeminiNotebook> = emptyList(),
     val isLoadingNotebooks: Boolean = false,
+    val selectedNotebook: GeminiNotebook? = null,
+    val isLoadingNotebookDetail: Boolean = false,
+    val scheduledActions: List<ScheduledAction> = emptyList(),
+    val recommendedSchedules: List<RecommendedSchedule> = emptyList(),
+    val isLoadingSchedules: Boolean = false,
+    val isLoadingAgent: Boolean = false,
+    val agentConversationId: String? = null,
+    val proactivityEnabled: Boolean? = null,
+    val managedSkills: List<ManagedSkill> = emptyList(),
+    val isLoadingSkills: Boolean = false,
     val libraryDocuments: List<LibraryDocument> = emptyList(),
     val libraryMedia: List<LibraryMediaItem> = emptyList(),
     val isLoadingLibrary: Boolean = false,
@@ -1051,6 +1067,257 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun openNotebook(notebook: GeminiNotebook) {
+        if (_uiState.value.isGuestMode) {
+            showSnackbar("Блокноты доступны после входа в аккаунт Google")
+            return
+        }
+        _uiState.update { it.copy(selectedNotebook = notebook, isLoadingNotebookDetail = true) }
+        viewModelScope.launch {
+            val result = webClient.getNotebookDetails(notebook.id)
+            result.onSuccess { detailed ->
+                _uiState.update { state ->
+                    state.copy(
+                        selectedNotebook = detailed,
+                        isLoadingNotebookDetail = false,
+                        notebooks = state.notebooks.map { if (it.id == detailed.id) detailed else it }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingNotebookDetail = false) }
+                showSnackbar(err.message ?: "Не удалось загрузить детали блокнота")
+            }
+        }
+    }
+
+    fun closeNotebookDetail() {
+        _uiState.update { it.copy(selectedNotebook = null, isLoadingNotebookDetail = false) }
+    }
+
+    fun deleteNotebook(notebookId: String) {
+        viewModelScope.launch {
+            webClient.deleteNotebook(notebookId).onSuccess {
+                _uiState.update { state ->
+                    state.copy(
+                        notebooks = state.notebooks.filterNot { it.id == notebookId },
+                        selectedNotebook = if (state.selectedNotebook?.id == notebookId) null else state.selectedNotebook
+                    )
+                }
+                showSnackbar("Блокнот удалён")
+            }.onFailure { err ->
+                showSnackbar(err.message ?: "Не удалось удалить блокнот")
+            }
+        }
+    }
+
+    fun deleteNotebookSource(notebookId: String, sourceId: String) {
+        viewModelScope.launch {
+            webClient.deleteNotebookSource(sourceId).onSuccess {
+                _uiState.update { state ->
+                    val updatedDetail = state.selectedNotebook?.let { nb ->
+                        if (nb.id == notebookId) {
+                            val remaining = nb.sources.filterNot { it.id == sourceId }
+                            nb.copy(sources = remaining, sourceCount = remaining.size)
+                        } else nb
+                    }
+                    state.copy(
+                        selectedNotebook = updatedDetail,
+                        notebooks = state.notebooks.map { nb ->
+                            if (nb.id == notebookId && updatedDetail != null) updatedDetail else nb
+                        }
+                    )
+                }
+                showSnackbar("Источник удалён")
+            }.onFailure { err ->
+                showSnackbar(err.message ?: "Не удалось удалить источник")
+            }
+        }
+    }
+
+    fun refreshSchedules() {
+        if (_uiState.value.isGuestMode) {
+            showSnackbar("Запланированные задачи доступны после входа в аккаунт Google")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSchedules = true) }
+            val listRes = webClient.listScheduledActions()
+            val recRes = webClient.listRecommendedSchedules()
+            _uiState.update { state ->
+                state.copy(
+                    scheduledActions = listRes.getOrDefault(state.scheduledActions),
+                    recommendedSchedules = recRes.getOrDefault(state.recommendedSchedules),
+                    isLoadingSchedules = false
+                )
+            }
+            listRes.onFailure { err ->
+                showSnackbar(err.message ?: "Не удалось загрузить запланированные задачи")
+            }
+        }
+    }
+
+    fun createScheduledAction(title: String, prompt: String, hour: Int = 9, minute: Int = 0) {
+        if (prompt.isBlank()) return
+        if (_uiState.value.isGuestMode) {
+            showSnackbar("Запланированные задачи доступны после входа в аккаунт Google")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSchedules = true) }
+            webClient.createScheduledAction(
+                title = title,
+                prompt = prompt,
+                hour = hour,
+                minute = minute
+            ).onSuccess { created ->
+                _uiState.update { state ->
+                    state.copy(
+                        scheduledActions = listOf(created) + state.scheduledActions.filterNot { it.id == created.id },
+                        isLoadingSchedules = false
+                    )
+                }
+                showSnackbar("Задача «${created.title}» запланирована")
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingSchedules = false) }
+                showSnackbar(err.message ?: "Не удалось создать задачу")
+            }
+        }
+    }
+
+    fun toggleScheduledAction(action: ScheduledAction, enabled: Boolean) {
+        viewModelScope.launch {
+            // Optimistic update
+            _uiState.update { state ->
+                state.copy(
+                    scheduledActions = state.scheduledActions.map {
+                        if (it.id == action.id) it.copy(isActive = enabled) else it
+                    }
+                )
+            }
+            webClient.updateScheduledAction(action = action, isActive = enabled).onSuccess { updated ->
+                _uiState.update { state ->
+                    state.copy(
+                        scheduledActions = state.scheduledActions.map {
+                            if (it.id == updated.id) updated else it
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                // Rollback
+                _uiState.update { state ->
+                    state.copy(
+                        scheduledActions = state.scheduledActions.map {
+                            if (it.id == action.id) action else it
+                        }
+                    )
+                }
+                showSnackbar(err.message ?: "Не удалось обновить статус задачи")
+            }
+        }
+    }
+
+    fun deleteScheduledAction(scheduleId: String) {
+        viewModelScope.launch {
+            webClient.deleteScheduledAction(scheduleId).onSuccess {
+                _uiState.update { state ->
+                    state.copy(scheduledActions = state.scheduledActions.filterNot { it.id == scheduleId })
+                }
+                showSnackbar("Запланированная задача удалена")
+            }.onFailure { err ->
+                showSnackbar(err.message ?: "Не удалось удалить задачу")
+            }
+        }
+    }
+
+    fun openRemoteConversationByCid(cid: String, fallbackTitle: String = "Чат") {
+        val cleanCid = cid.trim()
+        if (cleanCid.isBlank()) return
+        val existing = _uiState.value.sessions.firstOrNull { it.cid == cleanCid || it.id == cleanCid }
+        if (existing != null) {
+            _uiState.update { it.copy(screen = AppScreen.CHAT, isTemporaryChat = false) }
+            selectChat(existing.id)
+            return
+        }
+        val newSession = ChatSession(
+            id = cleanCid,
+            title = fallbackTitle,
+            cid = cleanCid,
+            updatedAt = System.currentTimeMillis()
+        )
+        _uiState.update { state ->
+            state.copy(
+                sessions = listOf(newSession) + state.sessions,
+                activeSessionId = newSession.id,
+                isTemporaryChat = false,
+                screen = AppScreen.CHAT
+            )
+        }
+        viewModelScope.launch {
+            persistSessions()
+            selectChat(newSession.id)
+        }
+    }
+
+    fun openAgentChat() {
+        if (_uiState.value.isGuestMode) {
+            showSnackbar("Режим Agent доступен после входа в аккаунт Google")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingAgent = true) }
+            val cidRes = webClient.getAgentMonothreadId()
+            val proactRes = webClient.getProactivitySettings()
+            proactRes.onSuccess { enabled ->
+                _uiState.update { it.copy(proactivityEnabled = enabled) }
+            }
+            cidRes.onSuccess { cid ->
+                _uiState.update { it.copy(agentConversationId = cid, isLoadingAgent = false) }
+                openRemoteConversationByCid(cid, fallbackTitle = "Gemini Agent")
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingAgent = false) }
+                showSnackbar(err.message ?: "Не удалось открыть ленту Agent")
+            }
+        }
+    }
+
+    fun refreshSkills() {
+        if (_uiState.value.isGuestMode) {
+            showSnackbar("Навыки доступны после входа в аккаунт Google")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSkills = true) }
+            webClient.listManagedSkills().onSuccess { skills ->
+                _uiState.update { it.copy(managedSkills = skills, isLoadingSkills = false) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingSkills = false) }
+                showSnackbar(err.message ?: "Не удалось загрузить навыки")
+            }
+        }
+    }
+
+    fun toggleManagedSkill(skillId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    managedSkills = state.managedSkills.map {
+                        if (it.id == skillId) it.copy(enabled = enabled) else it
+                    }
+                )
+            }
+            webClient.setManagedSkillEnabled(skillId, enabled).onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        managedSkills = state.managedSkills.map {
+                            if (it.id == skillId) it.copy(enabled = !enabled) else it
+                        }
+                    )
+                }
+                showSnackbar(err.message ?: "Не удалось переключить навык")
+            }
+        }
+    }
+
     fun addCameraBitmapAttachment(bitmap: Bitmap) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
@@ -1866,7 +2133,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.screen
         when (current) {
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
-            AppScreen.SETTINGS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.SETTINGS, AppScreen.SCHEDULED, AppScreen.SKILLS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.NOTEBOOKS -> {
+                if (_uiState.value.selectedNotebook != null) {
+                    closeNotebookDetail()
+                } else {
+                    _uiState.update { it.copy(screen = AppScreen.CHAT) }
+                }
+            }
             AppScreen.AUTH -> {
                 if (_uiState.value.canNavigateBackFromAuth) {
                     if (cookieVault.hasSession()) {
