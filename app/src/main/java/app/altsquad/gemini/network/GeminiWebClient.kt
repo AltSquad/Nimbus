@@ -5,6 +5,7 @@ import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.NotebookSource
 import app.altsquad.gemini.data.RecommendedSchedule
+import app.altsquad.gemini.data.RecommendedSkill
 import app.altsquad.gemini.data.ScheduledAction
 import java.util.TimeZone
 import app.altsquad.gemini.data.LibraryDocument
@@ -1537,37 +1538,39 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun listRecommendedSchedules(): Result<List<RecommendedSchedule>> = withContext(Dispatchers.IO) {
         runCatching {
+            val lang = Locale.getDefault().language.ifBlank { "ru" }
             val raw = executeBatchRpc(
                 rpcId = RPC_LIST_RECOMMENDED_SCHEDULES,
                 payloadJson = "[]",
-                sourcePath = "/scheduled"
+                sourcePath = "/scheduled",
+                hlOverride = lang
             )
             val parsed = mutableListOf<RecommendedSchedule>()
             val seen = mutableSetOf<String>()
-            fun walk(el: JsonElement, depth: Int) {
-                if (depth > 6) return
-                val arr = el as? JsonArray ?: return
-                val s0 = arr.strAt(0)?.trim()
-                val s1 = arr.strAt(1)?.trim()
-                val s2 = arr.strAt(2)?.trim()
-                if (!s0.isNullOrBlank() && !s1.isNullOrBlank() && s0.length in 3..120 && s1.length in 10..600 && !s0.startsWith("http")) {
-                    val promptCandidate = if (!s2.isNullOrBlank() && s2.length >= 10 && !s2.startsWith("http")) s2 else s1
-                    if (seen.add(s0)) {
+            val root = raw as? JsonArray
+            val listArr = root?.arrAt(0)
+            if (listArr != null) {
+                for (el in listArr) {
+                    val item = el as? JsonArray ?: continue
+                    val schedProto = item.arrAt(0)
+                    val title = schedProto?.strAt(1)?.trim().orEmpty()
+                        .ifEmpty { item.strAt(1)?.trim().orEmpty() }
+                    val subtitle = item.strAt(1)?.trim().orEmpty()
+                    val desc = item.strAt(2)?.trim().orEmpty()
+                        .ifEmpty { subtitle }
+                    val prompt = schedProto?.strAt(7)?.trim().orEmpty()
+                        .ifEmpty { desc }
+                    if (title.isNotBlank() && seen.add(title)) {
                         parsed.add(
                             RecommendedSchedule(
-                                title = s0,
-                                description = s1,
-                                prompt = promptCandidate
+                                title = title,
+                                description = desc.ifBlank { title },
+                                prompt = prompt.ifBlank { title }
                             )
                         )
-                        return
                     }
                 }
-                for (child in arr) {
-                    if (child is JsonArray) walk(child, depth + 1)
-                }
             }
-            walk(raw, 0)
             parsed
         }
     }
@@ -1662,22 +1665,43 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun getAgentMonothreadId(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val raw = executeBatchRpc(
-                rpcId = RPC_GET_MONOTHREAD,
-                payloadJson = "[]",
-                sourcePath = "/agent"
+            val attempts = listOf(
+                RPC_GET_MONOTHREAD to "[]",
+                RPC_GET_MONOTHREAD to "[null,null,null,[1]]",
+                RPC_GET_MONOTHREAD_META to "[]"
             )
-            val cid = (raw as? JsonArray)?.strAt(0)?.takeIf { it.isNotBlank() }
-                ?: findFirstStringMatching(raw) { it.startsWith("c_") && it.length > 6 }
-            if (!cid.isNullOrBlank()) return@runCatching cid
-
-            val metaRaw = executeBatchRpc(
-                rpcId = RPC_GET_MONOTHREAD_META,
-                payloadJson = "[]",
-                sourcePath = "/agent"
+            var lastPayloadSnippet = ""
+            for ((rpc, payload) in attempts) {
+                val res = runCatching {
+                    executeBatchRpc(
+                        rpcId = rpc,
+                        payloadJson = payload,
+                        sourcePath = "/agent"
+                    )
+                }.getOrNull() ?: continue
+                val snippet = res.toString().take(400)
+                lastPayloadSnippet = snippet
+                NetworkDebugLog.log(
+                    tag = "AgentMonothread:$rpc",
+                    method = "POST",
+                    url = "$GEMINI_ORIGIN/agent",
+                    statusCode = 200,
+                    requestSummary = payload,
+                    responseSnippet = snippet
+                )
+                val direct = (res as? JsonArray)?.strAt(0)?.takeIf { it.length > 4 }
+                    ?: (res as? JsonArray)?.arrAt(0)?.strAt(0)?.takeIf { it.length > 4 }
+                    ?: findFirstStringMatching(res) { str ->
+                        (str.startsWith("c_") || str.startsWith("m_") || str.startsWith("h_")) && str.length > 6
+                    }
+                if (!direct.isNullOrBlank()) {
+                    return@runCatching direct
+                }
+            }
+            throw GeminiApiException(
+                if (lastPayloadSnippet.isNotBlank()) "Монотред Agent не найден (ответ записан в Debug Log)"
+                else "Монотред Agent недоступен на этом аккаунте"
             )
-            findFirstStringMatching(metaRaw) { it.startsWith("c_") && it.length > 6 }
-                ?: throw GeminiApiException("Монотред Agent недоступен на этом аккаунте")
         }
     }
 
@@ -1772,6 +1796,62 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             )
             executeBatchRpc(
                 rpcId = RPC_SET_SKILL_ENABLED,
+                payloadJson = payload,
+                sourcePath = "/agent/skills"
+            )
+            Unit
+        }
+    }
+
+    suspend fun listRecommendedSkills(): Result<List<RecommendedSkill>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val lang = Locale.getDefault().language.ifBlank { "ru" }
+            val raw = executeBatchRpc(
+                rpcId = RPC_LIST_RECOMMENDED_SKILLS,
+                payloadJson = "[]",
+                sourcePath = "/agent/skills",
+                hlOverride = lang
+            )
+            val root = raw as? JsonArray ?: return@runCatching emptyList()
+            val listArr = root.arrAt(0) ?: return@runCatching emptyList()
+            val result = mutableListOf<RecommendedSkill>()
+            for (el in listArr) {
+                val item = el as? JsonArray ?: continue
+                val id = item.strAt(0)?.trim().orEmpty()
+                val name = item.strAt(1)?.trim().orEmpty()
+                if (id.isBlank() || name.isBlank()) continue
+                val desc = item.strAt(2)?.trim().orEmpty()
+                val instr = item.strAt(3)?.trim().orEmpty()
+                result.add(
+                    RecommendedSkill(
+                        id = id,
+                        name = name,
+                        description = desc,
+                        instructions = instr
+                    )
+                )
+            }
+            result
+        }
+    }
+
+    suspend fun addRecommendedSkill(skillId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(skillId)) })
+            executeBatchRpc(
+                rpcId = RPC_ADD_RECOMMENDED_SKILL,
+                payloadJson = payload,
+                sourcePath = "/agent/skills"
+            )
+            Unit
+        }
+    }
+
+    suspend fun deleteManagedSkill(skillId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(skillId)) })
+            executeBatchRpc(
+                rpcId = RPC_DELETE_MANAGED_SKILL,
                 payloadJson = payload,
                 sourcePath = "/agent/skills"
             )
@@ -3407,6 +3487,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_UPDATE_PROACTIVITY = "ErnRvf"
         private const val RPC_LIST_SKILLS = "cCSu7"
         private const val RPC_SET_SKILL_ENABLED = "pdelZc"
+        private const val RPC_LIST_RECOMMENDED_SKILLS = "z11P6b"
+        private const val RPC_ADD_RECOMMENDED_SKILL = "fqaGEc"
+        private const val RPC_DELETE_MANAGED_SKILL = "SL49ud"
 
         private const val MIN_VALID_USAGE_EPOCH_SEC = 1_700_000_000L
         private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L

@@ -50,6 +50,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Assistant
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -313,7 +315,9 @@ fun SettingsScreen(
             when (page) {
                 SettingsPage.MAIN -> MainSettingsList(
                     uiState = uiState,
-                    onNavigate = { currentPage = it }
+                    onNavigate = { currentPage = it },
+                    onOpenScheduled = { viewModel.navigateTo(AppScreen.SCHEDULED) },
+                    onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) }
                 )
 
                 SettingsPage.ACCOUNT -> AccountSubPage(
@@ -429,7 +433,9 @@ fun SettingsScreen(
 @Composable
 private fun MainSettingsList(
     uiState: GeminiUiState,
-    onNavigate: (SettingsPage) -> Unit
+    onNavigate: (SettingsPage) -> Unit,
+    onOpenScheduled: () -> Unit,
+    onOpenSkills: () -> Unit
 ) {
     val settings = uiState.settings
     val themeLabel = when (ThemeMode.fromString(settings.themeMode)) {
@@ -512,6 +518,24 @@ private fun MainSettingsList(
                     "Персонализированный интеллект выключен"
                 },
                 onClick = { onNavigate(SettingsPage.PERSONALIZATION) }
+            )
+            PastelSettingsRow(
+                position = SegmentedPosition.MIDDLE,
+                icon = Icons.Rounded.Schedule,
+                badgeBg = PastelBadges.UsageBg,
+                badgeFg = PastelBadges.UsageFg,
+                title = "Запланировано",
+                subtitle = "Регулярные задачи и расписание Gemini",
+                onClick = onOpenScheduled
+            )
+            PastelSettingsRow(
+                position = SegmentedPosition.MIDDLE,
+                icon = Icons.Rounded.Extension,
+                badgeBg = PastelBadges.InstructionsGemsBg,
+                badgeFg = PastelBadges.InstructionsGemsFg,
+                title = "Навыки (Skills)",
+                subtitle = "Мои и рекомендуемые навыки Gemini",
+                onClick = onOpenSkills
             )
             PastelSettingsRow(
                 position = SegmentedPosition.LAST,

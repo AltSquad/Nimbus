@@ -3382,34 +3382,19 @@ private fun ChatNavigationDrawerContent(
                 }
 
                 DrawerMenuItem(
-                    icon = Icons.Rounded.Apps,
-                    label = "Библиотека",
-                    onClick = onOpenLibrary
-                )
-                DrawerMenuItem(
-                    icon = Icons.Rounded.Movie,
-                    label = "Видео",
-                    onClick = onOpenVideos
-                )
-                DrawerMenuItem(
                     icon = Icons.Rounded.SmartToy,
                     label = "Agent",
                     onClick = onOpenAgent
                 )
                 DrawerMenuItem(
-                    icon = Icons.Rounded.Schedule,
-                    label = "Запланировано",
-                    onClick = onOpenScheduled
+                    icon = Icons.Rounded.Apps,
+                    label = "Библиотека",
+                    onClick = onOpenLibrary
                 )
                 DrawerMenuItem(
                     icon = Icons.Rounded.Book,
                     label = "Блокноты",
                     onClick = onOpenNotebooks
-                )
-                DrawerMenuItem(
-                    icon = Icons.Rounded.AutoAwesome,
-                    label = "Навыки",
-                    onClick = onOpenSkills
                 )
                 DrawerMenuItem(
                     icon = Icons.Rounded.Settings,
