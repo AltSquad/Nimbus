@@ -51,7 +51,10 @@ fun Hero3DBadge(
     isMonochrome: Boolean = false,
     badgeAlpha: Float = 1f,
     showDashedOutline: Boolean = false,
-    outlineColor: Color = MaterialTheme.colorScheme.onSurfaceVariant
+    outlineColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modelAssetPath: String = "models/nimbus_logo.binobj",
+    isActiveSpin: Boolean = false,
+    onTap: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -72,14 +75,16 @@ fun Hero3DBadge(
         else -> surfaceColor
     }
 
-    val badgeView = remember(context) {
-        Hero3DTextureView(context).apply {
+    val badgeView = remember(context, modelAssetPath) {
+        Hero3DTextureView(context, modelAssetPath).apply {
             setColors(
                 effectivePrimary,
                 effectiveSecondary,
                 effectiveSurface,
                 effectiveAlpha
             )
+            setActiveSpin(isActiveSpin)
+            setOnTapListener(onTap)
         }
     }
 
@@ -113,18 +118,28 @@ fun Hero3DBadge(
                     effectiveSurface,
                     effectiveAlpha
                 )
+                view.setActiveSpin(isActiveSpin)
+                view.setOnTapListener(onTap)
             }
         )
     }
 }
 
 @SuppressLint("ViewConstructor")
-private class Hero3DTextureView(context: Context) :
+private class Hero3DTextureView(
+    context: Context,
+    modelAssetPath: String = "models/nimbus_logo.binobj"
+) :
     TextureView(context),
     TextureView.SurfaceTextureListener,
     SensorEventListener {
 
-    private val renderer = Nimbus3DRenderer(context.applicationContext)
+    private val renderer = Nimbus3DRenderer(context.applicationContext, modelAssetPath)
+    private var onTapCallback: (() -> Unit)? = null
+    private var downX = 0f
+    private var downY = 0f
+    private var downTimeNs = 0L
+    private var maxMoveSq = 0f
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val tiltSensor: Sensor? =
         sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
@@ -152,6 +167,14 @@ private class Hero3DTextureView(context: Context) :
         alpha: Float = 1f
     ) {
         renderer.updateColors(primary, secondary, surface, alpha)
+    }
+
+    fun setActiveSpin(active: Boolean) {
+        renderer.setActiveSpin(active)
+    }
+
+    fun setOnTapListener(callback: (() -> Unit)?) {
+        onTapCallback = callback
     }
 
     fun startInteractiveSession() {
@@ -249,9 +272,13 @@ private class Hero3DTextureView(context: Context) :
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
                 isDragging = true
+                downX = event.x
+                downY = event.y
+                downTimeNs = System.nanoTime()
+                maxMoveSq = 0f
                 lastTouchX = event.x
                 lastTouchY = event.y
-                lastTouchTimeNs = System.nanoTime()
+                lastTouchTimeNs = downTimeNs
                 velocityX = 0f
                 velocityY = 0f
                 renderer.setTouchDragging(true)
@@ -264,6 +291,10 @@ private class Hero3DTextureView(context: Context) :
                     val dtSec = ((now - lastTouchTimeNs) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
                     val dx = event.x - lastTouchX
                     val dy = event.y - lastTouchY
+                    val totalDx = event.x - downX
+                    val totalDy = event.y - downY
+                    val moveSq = totalDx * totalDx + totalDy * totalDy
+                    if (moveSq > maxMoveSq) maxMoveSq = moveSq
                     lastTouchX = event.x
                     lastTouchY = event.y
                     lastTouchTimeNs = now
@@ -282,10 +313,18 @@ private class Hero3DTextureView(context: Context) :
                 parent?.requestDisallowInterceptTouchEvent(false)
                 if (isDragging) {
                     isDragging = false
-                    renderer.releaseTouchDrag(
-                        flingYawVel = velocityX.coerceIn(-420f, 420f),
-                        flingPitchVel = velocityY.coerceIn(-260f, 260f)
-                    )
+                    val elapsedMs = (System.nanoTime() - downTimeNs) / 1_000_000L
+                    val isTap = event.actionMasked == MotionEvent.ACTION_UP &&
+                        maxMoveSq < 400f && elapsedMs < 260L
+                    if (isTap) {
+                        renderer.releaseTouchDrag(flingYawVel = 180f, flingPitchVel = 0f)
+                        onTapCallback?.invoke()
+                    } else {
+                        renderer.releaseTouchDrag(
+                            flingYawVel = velocityX.coerceIn(-420f, 420f),
+                            flingPitchVel = velocityY.coerceIn(-260f, 260f)
+                        )
+                    }
                 }
                 return true
             }
@@ -513,7 +552,18 @@ private class Hero3DTextureView(context: Context) :
     }
 }
 
-private class Nimbus3DRenderer(private val context: Context) {
+private class Nimbus3DRenderer(
+    private val context: Context,
+    private val modelAssetPath: String = MODEL_ASSET_PATH
+) {
+    @Volatile
+    private var activeSpinEnabled = false
+    private var activeSpinSpeed = 0f
+    private var activeSpinAngle = 0f
+
+    fun setActiveSpin(active: Boolean) {
+        activeSpinEnabled = active
+    }
 
     private val projectionMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
@@ -720,7 +770,17 @@ private class Nimbus3DRenderer(private val context: Context) {
         val idlePitch = cos(elapsedSec * 0.85f) * 3.8f
         val idleBobY = sin(elapsedSec * 1.45f) * 0.045f
 
-        val totalYaw = sensorYaw + currentTouchYaw + idleYaw
+        val targetSpinSpeed = if (activeSpinEnabled) 210f else 0f
+        activeSpinSpeed += (targetSpinSpeed - activeSpinSpeed) * (dt * 4.5f).coerceAtMost(1f)
+        if (activeSpinSpeed > 0.5f) {
+            activeSpinAngle = (activeSpinAngle + activeSpinSpeed * dt) % 360f
+        } else if (activeSpinAngle > 0.5f) {
+            val shortest = if (activeSpinAngle > 180f) activeSpinAngle - 360f else activeSpinAngle
+            activeSpinAngle = (activeSpinAngle - shortest * (dt * 6f).coerceAtMost(1f) + 360f) % 360f
+            if (activeSpinAngle < 0.5f || activeSpinAngle > 359.5f) activeSpinAngle = 0f
+        }
+
+        val totalYaw = sensorYaw + currentTouchYaw + idleYaw + activeSpinAngle
         val totalPitch = (sensorPitch + currentTouchPitch + idlePitch).coerceIn(-75f, 75f)
 
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
@@ -847,7 +907,7 @@ private class Nimbus3DRenderer(private val context: Context) {
     }
 
     private fun loadMeshFromAssets() {
-        val bytes = context.assets.open(MODEL_ASSET_PATH).use { raw ->
+        val bytes = context.assets.open(modelAssetPath).use { raw ->
             BufferedInputStream(raw, 16384).readBytes()
         }
         if (bytes.size < 4) return
