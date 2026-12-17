@@ -1506,6 +1506,17 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun ensureMentionsLoaded() {
+        val st = _uiState.value
+        if (st.isGuestMode) return
+        if (st.managedSkills.isEmpty() && st.recommendedSkills.isEmpty() && !st.isLoadingSkills) {
+            refreshSkills()
+        }
+        if (st.connectors.isEmpty() && !st.isLoadingConnectors) {
+            refreshConnectors()
+        }
+    }
+
     fun refreshConnectors() {
         if (_uiState.value.isGuestMode) return
         viewModelScope.launch {

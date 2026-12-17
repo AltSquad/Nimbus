@@ -325,6 +325,7 @@ fun ChatScreen(
     onRemoveAttachment: (String) -> Unit,
     onSendMessage: (String) -> Unit,
     onUpdateDraftText: (String) -> Unit = {},
+    onEnsureMentionsLoaded: () -> Unit = {},
     onStopGeneration: () -> Unit,
     onRegenerateLast: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -959,9 +960,13 @@ fun ChatScreen(
                         attachments = uiState.pendingAttachments,
                         onRemoveAttachment = onRemoveAttachment,
                         onAddQuickMediaUri = { uri -> onAddAttachments(listOf(uri)) },
+                        managedSkills = uiState.managedSkills,
+                        recommendedSkills = uiState.recommendedSkills,
+                        connectors = uiState.connectors,
+                        onEnsureMentionsLoaded = onEnsureMentionsLoaded,
                         onPickPhotos = {
                             photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         },
                         onPickFiles = {
