@@ -8,8 +8,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.RuntimeShader
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,11 +22,11 @@ import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -42,26 +44,33 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -94,11 +103,14 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -106,29 +118,34 @@ import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import app.altsquad.gemini.MainActivity
 import app.altsquad.gemini.data.AppSettings
+import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.TaskStep
-import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.network.GeminiWebClient
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.NimbusAttachSheetContent
 import app.altsquad.gemini.ui.components.NimbusHaptics
+import app.altsquad.gemini.ui.components.QuickMediaEntry
+import app.altsquad.gemini.ui.components.QuickMediaHoldRowOverlay
 import app.altsquad.gemini.ui.components.ThinkingCard
+import app.altsquad.gemini.ui.components.loadRecentQuickMedia
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.voice.VoiceInputController
+import coil.compose.AsyncImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -154,10 +171,18 @@ object AssistantOverlayHolder {
     @Volatile
     var pendingAction: String? = null
 
+    @Volatile
+    var pendingConversationCid: String? = null
+
+    @Volatile
+    var pendingConversationTitle: String? = null
+
     fun clearPendingLaunch() {
         pendingPrompt = null
         pendingToolMode = null
         pendingAction = null
+        pendingConversationCid = null
+        pendingConversationTitle = null
     }
 }
 
@@ -165,6 +190,7 @@ private data class OverlayTurn(
     val id: Long,
     val userPrompt: String,
     val attachedScreen: Boolean,
+    val attachedMediaCount: Int = 0,
     val responseText: String = "",
     val thoughts: String = "",
     val taskStatus: String? = null,
@@ -173,11 +199,9 @@ private data class OverlayTurn(
     val errorMessage: String? = null
 )
 
-/**
- * Fallback Activity when launched directly via shortcut/intent.
- * When invoked by holding the power button (Digital Assistant), [GeminiVoiceInteractionSession]
- * renders [AssistantOverlayContent] directly inside its own system window without an Activity transition.
- */
+private val EmphasizedDecelerateEasing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
+private val EmphasizedAccelerateEasing = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
+
 class AssistantOverlayActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -201,6 +225,15 @@ class AssistantOverlayActivity : ComponentActivity() {
                 pendingMicStart = granted
             }
 
+            var mediaReloadToken by remember { mutableStateOf(0) }
+            val mediaPermLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) { result ->
+                if (result.values.any { it }) {
+                    mediaReloadToken += 1
+                }
+            }
+
             GeminiTheme(
                 themeMode = ThemeMode.fromString(settings.themeMode),
                 useDynamicColor = settings.useDynamicColor,
@@ -211,7 +244,17 @@ class AssistantOverlayActivity : ComponentActivity() {
                     screenshotVersion = 0,
                     voiceLanguage = settings.voiceLanguage,
                     initialPersonalAi = settings.personalIntelligenceEnabled,
+                    mapsEnabled = settings.mapsEnabled,
                     onRequestMicPermission = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    onRequestMediaPermission = {
+                        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+                        } else {
+                            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                        }
+                        mediaPermLauncher.launch(perms)
+                    },
+                    mediaReloadToken = mediaReloadToken,
                     externalMicGrantPulse = pendingMicStart,
                     onConsumeMicGrantPulse = { pendingMicStart = false },
                     onDismiss = {
@@ -219,8 +262,16 @@ class AssistantOverlayActivity : ComponentActivity() {
                         @Suppress("DEPRECATION")
                         overridePendingTransition(0, 0)
                     },
-                    onLaunchMain = { prompt, toolMode, action, attachScreenshot ->
-                        launchMainFromAssistant(context, prompt, toolMode, action, attachScreenshot)
+                    onLaunchMain = { prompt, toolMode, action, attachScreenshot, cid, title ->
+                        launchMainFromAssistant(
+                            context = context,
+                            prompt = prompt,
+                            toolMode = toolMode,
+                            action = action,
+                            attachScreenshot = attachScreenshot,
+                            conversationCid = cid,
+                            conversationTitle = title
+                        )
                         finish()
                         @Suppress("DEPRECATION")
                         overridePendingTransition(0, 0)
@@ -236,7 +287,9 @@ internal fun launchMainFromAssistant(
     prompt: String?,
     toolMode: Int?,
     action: String?,
-    attachScreenshot: Boolean
+    attachScreenshot: Boolean,
+    conversationCid: String? = null,
+    conversationTitle: String? = null
 ) {
     if (!attachScreenshot) {
         AssistantOverlayHolder.pendingScreenshot = null
@@ -245,6 +298,8 @@ internal fun launchMainFromAssistant(
     AssistantOverlayHolder.pendingPrompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
     AssistantOverlayHolder.pendingToolMode = toolMode
     AssistantOverlayHolder.pendingAction = action
+    AssistantOverlayHolder.pendingConversationCid = conversationCid?.trim()?.takeIf { it.isNotEmpty() }
+    AssistantOverlayHolder.pendingConversationTitle = conversationTitle?.trim()?.takeIf { it.isNotEmpty() }
     val mainIntent = Intent(context, MainActivity::class.java).apply {
         this.action = Intent.ACTION_ASSIST
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -255,11 +310,15 @@ internal fun launchMainFromAssistant(
     context.startActivity(mainIntent)
 }
 
-private const val AURORA_EDGE_AGSL = """
+/**
+ * Entrance-only & voice-active subtle edge + bottom pill halo (matches 8625.mp4):
+ * sweeps cleanly on reveal (0..270ms) and decays to 0% over ~680ms so idle screen stays completely clean.
+ */
+private const val ENTRANCE_AURORA_AGSL = """
 uniform float2 iResolution;
 uniform float iTime;
-uniform float iProgress;
-uniform float iEnergy;
+uniform float iSweep;
+uniform float iBottomHalo;
 uniform float3 iColorA;
 uniform float3 iColorB;
 uniform float3 iColorC;
@@ -276,44 +335,41 @@ half4 main(float2 fragCoord) {
 
     float2 centered = uv - float2(0.5, 0.5);
     float angle = atan(centered.y, centered.x);
-    float speed = 1.0 + iEnergy * 1.15;
-    float t = iTime * speed;
+    float t = iTime * 1.45;
 
-    float w1 = 0.5 + 0.5 * sin(angle * 2.0 + t * 1.35 + uv.x * 2.8);
-    float w2 = 0.5 + 0.5 * cos(angle * 3.0 - t * 1.05 + uv.y * 2.4);
-
+    float w1 = 0.5 + 0.5 * sin(angle * 2.0 + t + uv.x * 2.5);
+    float w2 = 0.5 + 0.5 * cos(angle * 3.0 - t * 0.9 + uv.y * 2.0);
     float3 col = mix(iColorA, iColorB, smoothstep(0.15, 0.85, w1));
-    col = mix(col, iColorC, smoothstep(0.25, 0.90, w2) * 0.58);
+    col = mix(col, iColorC, smoothstep(0.25, 0.90, w2) * 0.45);
 
-    float edgeThin = 0.042 + iEnergy * 0.022;
-    float sideGlow = exp(-dLeft / edgeThin) + exp(-dRight / edgeThin);
-    float topGlow = exp(-dTop / (edgeThin * 0.85)) * 0.72;
+    // Thin perimeter sweep (10-12dp sides, ~34dp top) visible ONLY during entrance pulse
+    float sideGlow = (exp(-dLeft / 0.026) + exp(-dRight / 0.026)) * 0.65;
+    float topGlow = exp(-dTop / 0.068) * 0.55;
+    float perimeter = clamp(sideGlow + topGlow, 0.0, 1.0) * iSweep;
 
-    float bottomReach = 0.24 + iEnergy * 0.09;
-    float bottomEdge = exp(-dBottom / bottomReach);
-    float bottomBloom = exp(-length(float2((uv.x - 0.5) * 1.25, (1.0 - uv.y) * 2.7)) * (2.6 - iEnergy * 0.5));
+    // Localized soft bottom pill halo rising ~175dp behind the pill
+    float2 pillCenter = float2(0.5, 0.965);
+    float2 delta = float2((uv.x - pillCenter.x) * 1.35, (uv.y - pillCenter.y) * 3.2);
+    float bottomBloom = exp(-length(delta) * 2.45) * 0.78 * iBottomHalo;
+    float bottomEdge = exp(-dBottom / 0.14) * 0.42 * iBottomHalo;
 
-    float perimeter = clamp(sideGlow * 0.62 + topGlow * 0.55 + bottomEdge * 0.88 + bottomBloom * 0.72, 0.0, 1.0);
-
-    float ripple = 0.86 + 0.14 * sin(t * 2.6 + uv.x * 7.0 - uv.y * 4.5);
-    float intensity = (0.58 + iEnergy * 0.30) * iProgress * ripple;
-    float alpha = clamp(perimeter * intensity, 0.0, 0.82);
-
+    float alpha = clamp(perimeter * 0.62 + bottomBloom + bottomEdge, 0.0, 0.78);
     return half4(col * alpha, alpha);
 }
 """
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @Composable
-private fun AuroraShaderBackdrop(
-    progress: Float,
-    energy: Float,
+private fun EntranceAuroraShader(
+    sweepAlpha: Float,
+    bottomHaloAlpha: Float,
     colorA: Color,
     colorB: Color,
     colorC: Color,
     modifier: Modifier = Modifier
 ) {
-    val shader = remember { RuntimeShader(AURORA_EDGE_AGSL) }
+    if (sweepAlpha <= 0.004f && bottomHaloAlpha <= 0.004f) return
+    val shader = remember { RuntimeShader(ENTRANCE_AURORA_AGSL) }
     var timeSec by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(Unit) {
@@ -327,11 +383,11 @@ private fun AuroraShaderBackdrop(
     }
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        if (progress <= 0.005f || size.width <= 0f || size.height <= 0f) return@Canvas
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
         shader.setFloatUniform("iResolution", size.width, size.height)
         shader.setFloatUniform("iTime", timeSec)
-        shader.setFloatUniform("iProgress", progress.coerceIn(0f, 1f))
-        shader.setFloatUniform("iEnergy", energy.coerceIn(0f, 1f))
+        shader.setFloatUniform("iSweep", sweepAlpha.coerceIn(0f, 1f))
+        shader.setFloatUniform("iBottomHalo", bottomHaloAlpha.coerceIn(0f, 1f))
         shader.setFloatUniform("iColorA", colorA.red, colorA.green, colorA.blue)
         shader.setFloatUniform("iColorB", colorB.red, colorB.green, colorB.blue)
         shader.setFloatUniform("iColorC", colorC.red, colorC.green, colorC.blue)
@@ -340,65 +396,76 @@ private fun AuroraShaderBackdrop(
 }
 
 @Composable
-private fun AuroraFallbackBackdrop(
-    progress: Float,
-    energy: Float,
+private fun EntranceAuroraFallback(
+    sweepAlpha: Float,
+    bottomHaloAlpha: Float,
     colorA: Color,
     colorB: Color,
-    colorC: Color,
     modifier: Modifier = Modifier
 ) {
-    val infinite = rememberInfiniteTransition(label = "assistant_fallback_aurora")
-    val drift by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "aurora_drift"
-    )
+    if (sweepAlpha <= 0.004f && bottomHaloAlpha <= 0.004f) return
     Canvas(modifier = modifier.fillMaxSize()) {
-        if (progress <= 0.005f) return@Canvas
-        val boost = (0.65f + energy * 0.35f) * progress
-        val leftX = size.width * (0.20f + 0.16f * drift)
-        val rightX = size.width * (0.80f - 0.16f * drift)
-        val bottomY = size.height * 0.99f
-
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(colorA.copy(alpha = 0.56f * boost), Color.Transparent),
-                center = Offset(leftX, bottomY),
-                radius = size.width * 0.78f
-            ),
-            radius = size.width * 0.78f,
-            center = Offset(leftX, bottomY)
-        )
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(colorB.copy(alpha = 0.50f * boost), Color.Transparent),
-                center = Offset(rightX, bottomY),
-                radius = size.width * 0.74f
-            ),
-            radius = size.width * 0.74f,
-            center = Offset(rightX, bottomY)
-        )
-        val edgeWidth = 22.dp.toPx() * (1f + energy * 0.35f)
-        drawRect(
-            brush = Brush.horizontalGradient(
-                colors = listOf(colorC.copy(alpha = 0.34f * boost), Color.Transparent),
-                startX = 0f,
-                endX = edgeWidth
+        if (bottomHaloAlpha > 0.004f) {
+            val center = Offset(size.width * 0.5f, size.height * 0.97f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        colorA.copy(alpha = 0.45f * bottomHaloAlpha),
+                        colorB.copy(alpha = 0.22f * bottomHaloAlpha),
+                        Color.Transparent
+                    ),
+                    center = center,
+                    radius = size.width * 0.72f
+                ),
+                radius = size.width * 0.72f,
+                center = center
             )
-        )
-        drawRect(
-            brush = Brush.horizontalGradient(
-                colors = listOf(Color.Transparent, colorA.copy(alpha = 0.34f * boost)),
-                startX = size.width - edgeWidth,
-                endX = size.width
+        }
+        if (sweepAlpha > 0.004f) {
+            val edgeW = 14.dp.toPx()
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(colorA.copy(alpha = 0.35f * sweepAlpha), Color.Transparent),
+                    startX = 0f,
+                    endX = edgeW
+                )
             )
-        )
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, colorB.copy(alpha = 0.35f * sweepAlpha)),
+                    startX = size.width - edgeW,
+                    endX = size.width
+                )
+            )
+        }
     }
+}
+
+/**
+ * Draws the reference Gemini dark core + soft inward-feathered Monet tonal sheen (zero hard stroke border).
+ */
+private fun Modifier.geminiSoftContainer(
+    coreColor: Color,
+    sheenColor: Color,
+    cornerRadiusDp: Float
+): Modifier = this.drawBehind {
+    val r = cornerRadiusDp.dp.toPx()
+    drawRoundRect(
+        color = coreColor,
+        cornerRadius = CornerRadius(r, r)
+    )
+    // Soft inward-feathered bottom-to-top tonal sheen matching 8625.mp4
+    drawRoundRect(
+        brush = Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to sheenColor.copy(alpha = 0.14f),
+                0.35f to Color.Transparent,
+                0.72f to sheenColor.copy(alpha = 0.12f),
+                1.0f to sheenColor.copy(alpha = 0.30f)
+            )
+        ),
+        cornerRadius = CornerRadius(r, r)
+    )
 }
 
 @Composable
@@ -406,13 +473,22 @@ fun AssistantOverlayContent(
     showTrigger: Int,
     screenshotVersion: Int = 0,
     voiceLanguage: String,
-    useImePadding: Boolean = true,
     initialPersonalAi: Boolean,
+    mapsEnabled: Boolean = false,
     onRequestMicPermission: (() -> Unit)? = null,
+    onRequestMediaPermission: (() -> Unit)? = null,
+    mediaReloadToken: Int = 0,
     externalMicGrantPulse: Boolean = false,
     onConsumeMicGrantPulse: () -> Unit = {},
     onDismiss: () -> Unit,
-    onLaunchMain: (prompt: String?, toolMode: Int?, action: String?, attachScreenshot: Boolean) -> Unit
+    onLaunchMain: (
+        prompt: String?,
+        toolMode: Int?,
+        action: String?,
+        attachScreenshot: Boolean,
+        conversationCid: String?,
+        conversationTitle: String?
+    ) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -425,6 +501,7 @@ fun AssistantOverlayContent(
     var personalAiEnabled by remember(showTrigger) { mutableStateOf(initialPersonalAi) }
     var showAttachSheet by remember(showTrigger) { mutableStateOf(false) }
     var attachScreenToNext by remember(showTrigger) { mutableStateOf(false) }
+    var attachedMediaUris by remember(showTrigger) { mutableStateOf<List<Uri>>(emptyList()) }
     var turns by remember(showTrigger) { mutableStateOf<List<OverlayTurn>>(emptyList()) }
     var sessionCid by remember(showTrigger) { mutableStateOf<String?>(null) }
     var sessionRid by remember(showTrigger) { mutableStateOf<String?>(null) }
@@ -433,10 +510,34 @@ fun AssistantOverlayContent(
     var copiedTurnId by remember(showTrigger) { mutableStateOf<Long?>(null) }
     var isDismissing by remember(showTrigger) { mutableStateOf(false) }
 
+    // Quick media hold-drag gesture state (reused from GeminiComposer)
+    var isHoldingQuickMedia by remember(showTrigger) { mutableStateOf(false) }
+    var hoveredMediaIndex by remember(showTrigger) { mutableStateOf<Int?>(null) }
+    var isHoveringAllMedia by remember(showTrigger) { mutableStateOf(false) }
+    var quickMediaItems by remember(showTrigger) { mutableStateOf<List<QuickMediaEntry>>(emptyList()) }
+
+    fun hasAnyMediaPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    LaunchedEffect(showTrigger, mediaReloadToken, isHoldingQuickMedia) {
+        if (hasAnyMediaPermission()) {
+            val loaded = withContext(Dispatchers.IO) { loadRecentQuickMedia(context, limit = 5) }
+            quickMediaItems = loaded
+        }
+    }
+
+    // Entrance, sweep glow, and drag-morph animatables
     val enterProgress = remember { Animatable(0f) }
     val chipProgress = remember { Animatable(0f) }
-    val glowAlpha = remember { Animatable(0f) }
-    val dragOffsetPx = remember { Animatable(0f) }
+    val entranceSweepAlpha = remember { Animatable(0f) }
+    val entranceBottomHalo = remember { Animatable(0f) }
+    val dragOffsetPx = remember { Animatable(0f) } // > 0 = drag down to dismiss, < 0 = drag up to morph/expand
 
     val hasScreenshot = remember(showTrigger, screenshotVersion) {
         AssistantOverlayHolder.pendingScreenshotPath != null ||
@@ -452,34 +553,36 @@ fun AssistantOverlayContent(
         }
     }
 
+    // Exact 8625.mp4 entrance choreography: 0..270ms EmphasizedDecelerate pill + sweep, +100ms chip stagger, 680ms glow decay to 0%
     LaunchedEffect(showTrigger) {
         isDismissing = false
         dragOffsetPx.snapTo(0f)
         enterProgress.snapTo(0f)
         chipProgress.snapTo(0f)
-        glowAlpha.snapTo(0f)
+        entranceSweepAlpha.snapTo(0f)
+        entranceBottomHalo.snapTo(0f)
         NimbusHaptics.confirm(context)
-        launch {
-            glowAlpha.animateTo(1f, tween(durationMillis = 320, easing = FastOutSlowInEasing))
-        }
+
         launch {
             enterProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 0.80f,
-                    stiffness = 440f
-                )
+                animationSpec = tween(durationMillis = 270, easing = EmphasizedDecelerateEasing)
             )
         }
         launch {
-            delay(45)
+            delay(100)
             chipProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 0.82f,
-                    stiffness = 380f
-                )
+                animationSpec = tween(durationMillis = 170, easing = EmphasizedDecelerateEasing)
             )
+        }
+        launch {
+            entranceSweepAlpha.animateTo(1f, tween(durationMillis = 260, easing = EmphasizedDecelerateEasing))
+            entranceSweepAlpha.animateTo(0f, tween(durationMillis = 680, easing = FastOutSlowInEasing))
+        }
+        launch {
+            entranceBottomHalo.animateTo(1f, tween(durationMillis = 270, easing = EmphasizedDecelerateEasing))
+            entranceBottomHalo.animateTo(0f, tween(durationMillis = 720, easing = FastOutSlowInEasing))
         }
     }
 
@@ -489,21 +592,28 @@ fun AssistantOverlayContent(
         activeStreamJob?.cancel()
         activeStreamJob = null
         scope.launch {
-            launch { glowAlpha.animateTo(0f, tween(170, easing = FastOutLinearInEasing)) }
-            launch { chipProgress.animateTo(0f, tween(140, easing = FastOutLinearInEasing)) }
-            enterProgress.animateTo(0f, tween(185, easing = FastOutLinearInEasing))
+            launch { entranceSweepAlpha.animateTo(0f, tween(140)) }
+            launch { entranceBottomHalo.animateTo(0f, tween(140)) }
+            launch { chipProgress.animateTo(0f, tween(120, easing = EmphasizedAccelerateEasing)) }
+            enterProgress.animateTo(0f, tween(175, easing = EmphasizedAccelerateEasing))
             onDismiss()
         }
     }
 
-    fun submitInlinePrompt(rawPrompt: String, includeScreenshot: Boolean) {
-        val prompt = rawPrompt.trim()
-        if (prompt.isEmpty()) return
+    fun submitInlinePrompt(rawPrompt: String, includeScreenshot: Boolean, mediaUrisSnapshot: List<Uri> = attachedMediaUris) {
+        val prompt = rawPrompt.trim().ifEmpty {
+            when {
+                includeScreenshot -> "Кратко объясни, что на этом экране."
+                mediaUrisSnapshot.isNotEmpty() -> "Что на этом изображении?"
+                else -> return
+            }
+        }
 
         activeStreamJob?.cancel()
         inputText = ""
         showAttachSheet = false
         attachScreenToNext = false
+        attachedMediaUris = emptyList()
         NimbusHaptics.send(context)
 
         val turnId = System.currentTimeMillis()
@@ -511,12 +621,14 @@ fun AssistantOverlayContent(
             id = turnId,
             userPrompt = prompt,
             attachedScreen = includeScreenshot,
+            attachedMediaCount = mediaUrisSnapshot.size,
             isStreaming = true
         )
 
         activeStreamJob = scope.launch {
             try {
                 val uploadedAttachments = mutableListOf<Pair<String, String>>()
+
                 if (includeScreenshot) {
                     val shotBytes = withContext(Dispatchers.IO) {
                         val path = AssistantOverlayHolder.pendingScreenshotPath
@@ -550,6 +662,29 @@ fun AssistantOverlayContent(
                                 return@launch
                             }
                         )
+                    }
+                }
+
+                for (uri in mediaUrisSnapshot) {
+                    val payload = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                ?: return@runCatching null
+                            val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                            var name = "media_${System.currentTimeMillis()}.jpg"
+                            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                                if (c.moveToFirst()) {
+                                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                    if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                                }
+                            }
+                            Triple(bytes, name, mime)
+                        }.getOrNull()
+                    }
+                    if (payload != null) {
+                        val (bytes, name, mime) = payload
+                        val res = withContext(Dispatchers.IO) { webClient.uploadFile(bytes, name, mime) }
+                        res.onSuccess { url -> uploadedAttachments += (url to name) }
                     }
                 }
 
@@ -651,29 +786,54 @@ fun AssistantOverlayContent(
         }
     }
 
-    val targetEnergy = when {
-        isListening -> (0.72f + (rmsLevel / 12f).coerceIn(0f, 0.28f))
-        isAnyStreaming -> 0.58f
-        turns.isNotEmpty() -> 0.30f
-        else -> 0.08f
-    }
-    val smoothEnergy by animateFloatAsState(
-        targetValue = targetEnergy,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 220f),
-        label = "aurora_energy"
+    // Voice-reactive localized bottom halo (idle = 0%, listening = gentle bloom behind pill)
+    val voiceHaloTarget = if (isListening) (0.55f + (rmsLevel / 14f).coerceIn(0f, 0.30f)) else 0f
+    val voiceHaloAlpha by animateFloatAsState(
+        targetValue = voiceHaloTarget,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "voice_halo"
+    )
+    val effectiveBottomHalo = maxOf(entranceBottomHalo.value, voiceHaloAlpha)
+
+    val attachScrimAlpha by animateFloatAsState(
+        targetValue = if (showAttachSheet) 0.32f else 0f,
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "attach_scrim"
     )
 
+    val isDarkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val coreSurfaceColor = if (isDarkTheme) Color(0xFF000403) else MaterialTheme.colorScheme.surfaceContainerLowest
+    val sheenColor = MaterialTheme.colorScheme.primaryContainer
     val colorPrimary = MaterialTheme.colorScheme.primary
     val colorTertiary = MaterialTheme.colorScheme.tertiary
     val colorSecondary = MaterialTheme.colorScheme.secondary
-    val scrimColor = Color.Black.copy(alpha = (if (turns.isNotEmpty()) 0.32f else 0.14f) * glowAlpha.value)
-    val dismissThresholdPx = with(density) { 96.dp.toPx() }
-    val slideDistancePx = with(density) { 120.dp.toPx() }
+
+    val dismissThresholdPx = with(density) { 88.dp.toPx() }
+    val expandHandoffThresholdPx = with(density) { 210.dp.toPx() }
+    val slideDistancePx = with(density) { 110.dp.toPx() }
+
+    // Drag-up morph factor (0f = normal pill, 1f = full-app handoff preview, matching 8625.mp4 12.3s-16.8s)
+    val dragUpPx = (-dragOffsetPx.value).coerceAtLeast(0f)
+    val dragUpProgress = (dragUpPx / expandHandoffThresholdPx).coerceIn(0f, 1.35f)
+    val dragDownPx = dragOffsetPx.value.coerceAtLeast(0f)
+
+    // Pill geometry interpolation during upward drag
+    val baseHorizontalMarginDp = if (turns.isNotEmpty()) 16f else 32f
+    val morphHorizontalMarginDp = (baseHorizontalMarginDp * (1f - (dragUpProgress - 0.55f).coerceIn(0f, 0.8f) * 0.7f)).coerceAtLeast(12f)
+    val morphExtraHeightDp = with(density) { (dragUpPx * 0.92f).toDp() }
+    val morphCornerRadiusDp = (40f - 12f * dragUpProgress.coerceIn(0f, 1f)).coerceAtLeast(24f)
+    val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
+
+    val latestQuickMediaItems by rememberUpdatedState(quickMediaItems)
+    val latestHasAttachments by rememberUpdatedState(attachedMediaUris.isNotEmpty())
+    val latestShowAttach by rememberUpdatedState(showAttachSheet)
+    val latestInputText by rememberUpdatedState(inputText)
+    val latestSelectedTool by rememberUpdatedState(selectedToolMode)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(scrimColor)
+            .background(Color.Black.copy(alpha = attachScrimAlpha))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -685,94 +845,54 @@ fun AssistantOverlayContent(
                 }
             }
     ) {
-        // Full-bleed perimeter aurora glow: AGSL RuntimeShader on Android 13+, smooth Canvas fallback below
+        // Entrance-only 4-edge sweep + localized bottom pill halo (0% on idle!)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            AuroraShaderBackdrop(
-                progress = glowAlpha.value,
-                energy = smoothEnergy,
+            EntranceAuroraShader(
+                sweepAlpha = entranceSweepAlpha.value,
+                bottomHaloAlpha = effectiveBottomHalo,
                 colorA = colorPrimary,
                 colorB = colorTertiary,
                 colorC = colorSecondary
             )
         } else {
-            AuroraFallbackBackdrop(
-                progress = glowAlpha.value,
-                energy = smoothEnergy,
+            EntranceAuroraFallback(
+                sweepAlpha = entranceSweepAlpha.value,
+                bottomHaloAlpha = effectiveBottomHalo,
                 colorA = colorPrimary,
-                colorB = colorTertiary,
-                colorC = colorSecondary
+                colorB = colorTertiary
             )
         }
 
-        // Bottom-anchored floating assistant stack (response card + quick chips + input pill)
+        // Bottom-anchored floating assistant stack (response card + quick media row + contextual chip + pill)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .navigationBarsPadding()
-                .then(if (useImePadding) Modifier.imePadding() else Modifier)
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                .padding(bottom = 14.dp)
                 .graphicsLayer {
                     val p = enterProgress.value
-                    translationY = (1f - p) * slideDistancePx + dragOffsetPx.value
+                    translationY = (1f - p) * slideDistancePx + dragDownPx
                     alpha = p.coerceIn(0f, 1f)
-                    val s = 0.94f + 0.06f * p
+                    val s = 0.95f + 0.05f * p
                     scaleX = s
                     scaleY = s
                     transformOrigin = TransformOrigin(0.5f, 1f)
-                }
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragEnd = {
-                            if (dragOffsetPx.value > dismissThresholdPx) {
-                                smoothDismiss()
-                            } else {
-                                scope.launch {
-                                    dragOffsetPx.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = spring(
-                                            dampingRatio = 0.72f,
-                                            stiffness = 460f
-                                        )
-                                    )
-                                }
-                            }
-                        },
-                        onDragCancel = {
-                            scope.launch {
-                                dragOffsetPx.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = 0.72f,
-                                        stiffness = 460f
-                                    )
-                                )
-                            }
-                        },
-                        onVerticalDrag = { _, dragAmount ->
-                            val next = (dragOffsetPx.value + dragAmount).coerceAtLeast(0f)
-                            scope.launch { dragOffsetPx.snapTo(next) }
-                        }
-                    )
                 },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Inline streaming response card directly inside the overlay
+            // Inline streaming response card directly above the pill (zero border, soft inner sheen)
             AnimatedVisibility(
-                visible = turns.isNotEmpty(),
+                visible = turns.isNotEmpty() && dragUpProgress < 0.15f,
                 enter = expandVertically(
                     expandFrom = Alignment.Bottom,
-                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
-                ) + fadeIn(tween(220)) + scaleIn(
-                    initialScale = 0.96f,
-                    transformOrigin = TransformOrigin(0.5f, 1f),
-                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 380f)
-                ),
+                    animationSpec = tween(durationMillis = 260, easing = EmphasizedDecelerateEasing)
+                ) + fadeIn(tween(200)),
                 exit = shrinkVertically(
                     shrinkTowards = Alignment.Bottom,
-                    animationSpec = tween(180)
-                ) + fadeOut(tween(150))
+                    animationSpec = tween(durationMillis = 170, easing = EmphasizedAccelerateEasing)
+                ) + fadeOut(tween(140))
             ) {
                 val scrollState = rememberScrollState()
                 val lastTurn = turns.lastOrNull()
@@ -783,23 +903,16 @@ fun AssistantOverlayContent(
                     }
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    tonalElevation = 6.dp,
-                    shadowElevation = 14.dp,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
                         .padding(bottom = 10.dp)
-                        .border(
-                            width = 1.dp,
-                            brush = Brush.linearGradient(
-                                colors = listOf(
-                                    colorPrimary.copy(alpha = if (isAnyStreaming) 0.55f else 0.24f),
-                                    colorTertiary.copy(alpha = if (isAnyStreaming) 0.48f else 0.16f)
-                                )
-                            ),
-                            shape = RoundedCornerShape(28.dp)
+                        .clip(RoundedCornerShape(28.dp))
+                        .geminiSoftContainer(
+                            coreColor = coreSurfaceColor,
+                            sheenColor = sheenColor,
+                            cornerRadiusDp = 28f
                         )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -809,9 +922,8 @@ fun AssistantOverlayContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .padding(horizontal = 16.dp, vertical = 14.dp)
                     ) {
-                        // Response card header
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -827,7 +939,7 @@ fun AssistantOverlayContent(
                                     isAnyStreaming -> "Отвечает..."
                                     else -> "Nimbus"
                                 },
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f)
                             )
@@ -894,10 +1006,17 @@ fun AssistantOverlayContent(
                             Surface(
                                 onClick = {
                                     NimbusHaptics.tap(context)
-                                    onLaunchMain(null, selectedToolMode, null, false)
+                                    onLaunchMain(
+                                        null,
+                                        selectedToolMode,
+                                        null,
+                                        false,
+                                        sessionCid,
+                                        turns.firstOrNull()?.userPrompt?.take(48)
+                                    )
                                 },
                                 shape = CircleShape,
-                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -907,25 +1026,24 @@ fun AssistantOverlayContent(
                                     Text(
                                         text = "В чат",
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(13.dp)
                                     )
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
 
-                        // Scrollable inline conversation
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 380.dp)
+                                .heightIn(max = 360.dp)
                                 .verticalScroll(scrollState),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
@@ -934,20 +1052,19 @@ fun AssistantOverlayContent(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    // Compact user prompt pill
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.End
                                     ) {
                                         Surface(
                                             shape = RoundedCornerShape(18.dp),
-                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh
                                         ) {
                                             Column(
                                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                                 verticalArrangement = Arrangement.spacedBy(3.dp)
                                             ) {
-                                                if (turn.attachedScreen) {
+                                                if (turn.attachedScreen || turn.attachedMediaCount > 0) {
                                                     Row(
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -955,26 +1072,29 @@ fun AssistantOverlayContent(
                                                         Icon(
                                                             imageVector = Icons.Outlined.Screenshot,
                                                             contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                             modifier = Modifier.size(13.dp)
                                                         )
                                                         Text(
-                                                            text = "Скриншот экрана",
+                                                            text = buildString {
+                                                                if (turn.attachedScreen) append("Скриншот экрана")
+                                                                if (turn.attachedScreen && turn.attachedMediaCount > 0) append(" + ")
+                                                                if (turn.attachedMediaCount > 0) append("Медиа: ${turn.attachedMediaCount}")
+                                                            },
                                                             style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                                         )
                                                     }
                                                 }
                                                 Text(
                                                     text = turn.userPrompt,
                                                     style = MaterialTheme.typography.bodyMedium,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                    color = MaterialTheme.colorScheme.onSurface
                                                 )
                                             }
                                         }
                                     }
 
-                                    // Thinking timeline if present
                                     if (turn.thoughts.isNotBlank() || turn.taskSteps.isNotEmpty()) {
                                         ThinkingCard(
                                             thoughts = turn.thoughts,
@@ -985,7 +1105,6 @@ fun AssistantOverlayContent(
                                         )
                                     }
 
-                                    // Markdown answer body
                                     if (turn.responseText.isNotBlank()) {
                                         MarkdownRenderer(
                                             content = turn.responseText,
@@ -999,7 +1118,6 @@ fun AssistantOverlayContent(
                                         )
                                     }
 
-                                    // Inline error state
                                     if (turn.errorMessage != null) {
                                         Surface(
                                             shape = RoundedCornerShape(16.dp),
@@ -1041,61 +1159,77 @@ fun AssistantOverlayContent(
                 }
             }
 
-            // Quick context chips above input pill
+            // Quick Media Hold Row rendered directly above the pill (zero sub-window Popup clipping issues)
             AnimatedVisibility(
-                visible = !showAttachSheet && (hasScreenshot || attachScreenToNext),
-                enter = fadeIn(tween(180)) + slideInVertically(initialOffsetY = { it / 2 }),
-                exit = fadeOut(tween(130)) + slideOutVertically(targetOffsetY = { it / 2 })
+                visible = isHoldingQuickMedia && quickMediaItems.isNotEmpty(),
+                enter = fadeIn(tween(130)) + scaleIn(
+                    initialScale = 0.88f,
+                    transformOrigin = TransformOrigin(0.15f, 1f),
+                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f)
+                ),
+                exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.90f, animationSpec = tween(110))
             ) {
-                Row(
+                Box(
                     modifier = Modifier
-                        .padding(bottom = 8.dp)
-                        .horizontalScroll(rememberScrollState())
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 10.dp),
+                    contentAlignment = Alignment.BottomStart
+                ) {
+                    QuickMediaHoldRowOverlay(
+                        items = quickMediaItems,
+                        hoveredIndex = hoveredMediaIndex,
+                        showAllMediaPill = isHoveringAllMedia,
+                        attachedUris = attachedMediaUris.map { it.toString() }.toSet()
+                    )
+                }
+            }
+
+            // Single flush-left contextual chip above the pill (matches 8625.mp4: 24dp radius, 0dp border, 0dp shadow)
+            AnimatedVisibility(
+                visible = !showAttachSheet && !isHoldingQuickMedia && (hasScreenshot || attachScreenToNext) && dragUpProgress < 0.08f,
+                enter = fadeIn(tween(170, easing = EmphasizedDecelerateEasing)) + slideInVertically(initialOffsetY = { it / 2 }),
+                exit = fadeOut(tween(120, easing = EmphasizedAccelerateEasing))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = baseHorizontalMarginDp.dp)
+                        .padding(bottom = 12.dp)
                         .graphicsLayer {
                             val p = chipProgress.value
-                            alpha = p.coerceIn(0f, 1f)
-                            translationY = (1f - p) * 20f
+                            alpha = p.coerceIn(0f, 1f) * morphInteriorAlpha
+                            translationY = (1f - p) * 16f
                         },
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Surface(
-                        onClick = {
-                            NimbusHaptics.tap(context)
-                            if (inputText.isNotBlank()) {
-                                submitInlinePrompt(inputText, includeScreenshot = true)
-                            } else {
-                                attachScreenToNext = !attachScreenToNext
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(24.dp))
+                            .geminiSoftContainer(
+                                coreColor = if (attachScreenToNext) MaterialTheme.colorScheme.primaryContainer else coreSurfaceColor,
+                                sheenColor = sheenColor,
+                                cornerRadiusDp = 24f
+                            )
+                            .clickable {
+                                NimbusHaptics.tap(context)
+                                if (inputText.isNotBlank()) {
+                                    submitInlinePrompt(inputText, includeScreenshot = true)
+                                } else {
+                                    attachScreenToNext = !attachScreenToNext
+                                }
                             }
-                        },
-                        shape = CircleShape,
-                        color = if (attachScreenToNext) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
-                        tonalElevation = 4.dp,
-                        shadowElevation = 6.dp,
-                        modifier = Modifier.border(
-                            width = 1.dp,
-                            color = if (attachScreenToNext) {
-                                colorPrimary.copy(alpha = 0.65f)
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                            },
-                            shape = CircleShape
-                        )
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
                                 imageVector = if (attachScreenToNext) Icons.Rounded.Check else Icons.Outlined.Screenshot,
                                 contentDescription = null,
-                                tint = if (attachScreenToNext) MaterialTheme.colorScheme.onPrimaryContainer else colorPrimary,
-                                modifier = Modifier.size(16.dp)
+                                tint = if (attachScreenToNext) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(19.dp)
                             )
                             Text(
                                 text = if (attachScreenToNext) "Экран прикреплён" else "Спросить об этом экране",
@@ -1104,111 +1238,71 @@ fun AssistantOverlayContent(
                             )
                         }
                     }
-
-                    if (hasScreenshot && turns.isEmpty()) {
-                        Surface(
-                            onClick = {
-                                submitInlinePrompt(
-                                    "Кратко объясни, что на этом экране, и выдели главное.",
-                                    includeScreenshot = true
-                                )
-                            },
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            tonalElevation = 4.dp,
-                            shadowElevation = 6.dp,
-                            modifier = Modifier.border(
-                                width = 1.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                shape = CircleShape
-                            )
-                        ) {
-                            Text(
-                                text = "Что на экране?",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                            )
-                        }
-                    }
                 }
             }
 
-            // Expandable attach/tools panel
-            AnimatedVisibility(
-                visible = showAttachSheet,
-                enter = expandVertically(
-                    expandFrom = Alignment.Bottom,
-                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 420f)
-                ) + fadeIn(tween(180)),
-                exit = shrinkVertically(
-                    shrinkTowards = Alignment.Bottom,
-                    animationSpec = tween(150)
-                ) + fadeOut(tween(130))
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    tonalElevation = 6.dp,
-                    shadowElevation = 12.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 8.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {}
-                ) {
-                    NimbusAttachSheetContent(
-                        selectedToolMode = selectedToolMode,
-                        personalIntelligenceEnabled = personalAiEnabled,
-                        onTogglePersonalIntelligence = { enabled ->
-                            personalAiEnabled = enabled
-                            NimbusHaptics.toggle(context, enabled)
-                        },
-                        onPickPhotos = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "pick_photos", false)
-                        },
-                        onTakePhoto = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "take_photo", false)
-                        },
-                        onPickFiles = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "pick_files", false)
-                        },
-                        onPickDrive = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "pick_drive", false)
-                        },
-                        onSelectTool = { mode ->
-                            selectedToolMode = if (selectedToolMode == mode) null else mode
-                            NimbusHaptics.tap(context)
-                            showAttachSheet = false
-                        }
-                    )
-                }
-            }
-
-            // Floating Material 3 Expressive input pill
-            Surface(
-                shape = RoundedCornerShape(30.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                tonalElevation = 8.dp,
-                shadowElevation = 16.dp,
+            // Reference Gemini floating pill (0dp border, dark core + soft inward sheen, drag-up morph & drag-down dismiss)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(
-                        width = if (isListening || isAnyStreaming) 1.5.dp else 1.dp,
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                colorPrimary.copy(alpha = if (isListening || isAnyStreaming) 0.78f else 0.30f),
-                                colorTertiary.copy(alpha = if (isListening || isAnyStreaming) 0.65f else 0.20f)
-                            )
-                        ),
-                        shape = RoundedCornerShape(30.dp)
+                    .padding(horizontal = morphHorizontalMarginDp.dp)
+                    .heightIn(min = 76.dp + morphExtraHeightDp)
+                    .clip(RoundedCornerShape(morphCornerRadiusDp.dp))
+                    .geminiSoftContainer(
+                        coreColor = coreSurfaceColor,
+                        sheenColor = sheenColor,
+                        cornerRadiusDp = morphCornerRadiusDp
                     )
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures(
+                            onDragEnd = {
+                                val current = dragOffsetPx.value
+                                when {
+                                    current > dismissThresholdPx -> smoothDismiss()
+                                    current < -expandHandoffThresholdPx -> {
+                                        NimbusHaptics.confirm(context)
+                                        onLaunchMain(
+                                            latestInputText.takeIf { it.isNotBlank() },
+                                            latestSelectedTool,
+                                            null,
+                                            attachScreenToNext,
+                                            sessionCid,
+                                            turns.firstOrNull()?.userPrompt?.take(48)
+                                        )
+                                    }
+                                    else -> {
+                                        scope.launch {
+                                            dragOffsetPx.animateTo(
+                                                targetValue = 0f,
+                                                animationSpec = spring(
+                                                    dampingRatio = 0.76f,
+                                                    stiffness = 440f
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            onDragCancel = {
+                                scope.launch {
+                                    dragOffsetPx.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = 0.76f,
+                                            stiffness = 440f
+                                        )
+                                    )
+                                }
+                            },
+                            onVerticalDrag = { _, dragAmount ->
+                                val next = (dragOffsetPx.value + dragAmount).coerceIn(
+                                    -expandHandoffThresholdPx * 1.45f,
+                                    dismissThresholdPx * 2.2f
+                                )
+                                scope.launch { dragOffsetPx.snapTo(next) }
+                            }
+                        )
+                    }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -1217,43 +1311,161 @@ fun AssistantOverlayContent(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 7.dp, bottom = 10.dp, start = 10.dp, end = 10.dp),
+                        .padding(top = 6.dp, bottom = 12.dp, start = 14.dp, end = 14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Subtle drag handle
+                    // Top drag handle (32dp x 2.5dp, matches 8625.mp4)
                     Box(
                         modifier = Modifier
-                            .width(34.dp)
-                            .height(3.5.dp)
+                            .width(32.dp)
+                            .height(2.5.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f))
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f))
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
+                    // Attached quick-media thumbnails strip (if any selected via '+' hold gesture)
+                    AnimatedVisibility(
+                        visible = attachedMediaUris.isNotEmpty() && morphInteriorAlpha > 0.2f
+                    ) {
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(attachedMediaUris, key = { it.toString() }) { uri ->
+                                Box(modifier = Modifier.size(54.dp)) {
+                                    AsyncImage(
+                                        model = uri,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(14.dp))
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(2.dp)
+                                            .size(18.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.65f))
+                                            .clickable {
+                                                attachedMediaUris = attachedMediaUris.filterNot { it == uri }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Удалить",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Main pill interior row (fades smoothly during drag-up morph)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer { alpha = morphInteriorAlpha },
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(
-                            onClick = {
-                                NimbusHaptics.tap(context)
-                                showAttachSheet = !showAttachSheet
-                            },
-                            modifier = Modifier.size(40.dp)
+                        // '+' button with tap -> full-width attach sheet, hold (220ms) -> quick media strip
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        val quickUp = withTimeoutOrNull(220L) {
+                                            waitForUpOrCancellation()
+                                        }
+                                        if (quickUp != null) {
+                                            NimbusHaptics.tap(context)
+                                            showAttachSheet = !latestShowAttach
+                                            return@awaitEachGesture
+                                        }
+
+                                        if (!hasAnyMediaPermission()) {
+                                            if (onRequestMediaPermission != null) {
+                                                onRequestMediaPermission()
+                                            } else {
+                                                onLaunchMain(latestInputText, latestSelectedTool, "pick_photos", false, sessionCid, null)
+                                            }
+                                            return@awaitEachGesture
+                                        }
+
+                                        isHoldingQuickMedia = true
+                                        hoveredMediaIndex = null
+                                        isHoveringAllMedia = false
+                                        NimbusHaptics.confirm(context)
+
+                                        var lastHovered: Int? = null
+                                        var lastAll = false
+
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull() ?: break
+                                            change.consume()
+
+                                            val dxDp = change.position.x.toDp().value
+                                            val dyDp = change.position.y.toDp().value + (if (latestHasAttachments) 64f else 0f)
+                                            val curItems = latestQuickMediaItems
+
+                                            val nowAll = dyDp < -104f
+                                            val nowIdx = if (!nowAll && dyDp in -104f..-8f && dxDp >= -14f && curItems.isNotEmpty()) {
+                                                ((dxDp + 8f) / 72f).toInt().coerceIn(0, curItems.lastIndex)
+                                            } else {
+                                                null
+                                            }
+
+                                            if (nowIdx != lastHovered || nowAll != lastAll) {
+                                                if (nowIdx != null || nowAll) NimbusHaptics.tick(context)
+                                                lastHovered = nowIdx
+                                                lastAll = nowAll
+                                                hoveredMediaIndex = nowIdx
+                                                isHoveringAllMedia = nowAll
+                                            }
+
+                                            if (!change.pressed) {
+                                                isHoldingQuickMedia = false
+                                                hoveredMediaIndex = null
+                                                isHoveringAllMedia = false
+                                                if (lastAll) {
+                                                    onLaunchMain(latestInputText, latestSelectedTool, "pick_photos", false, sessionCid, null)
+                                                } else if (lastHovered != null && lastHovered in curItems.indices) {
+                                                    val chosen = curItems[lastHovered].uri
+                                                    if (chosen !in attachedMediaUris) {
+                                                        attachedMediaUris = attachedMediaUris + chosen
+                                                        NimbusHaptics.confirm(context)
+                                                    }
+                                                }
+                                                break
+                                            }
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (showAttachSheet) Icons.Rounded.Close else Icons.Rounded.Add,
-                                contentDescription = "Инструменты",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Вложения и инструменты",
+                                tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(22.dp)
                             )
                         }
 
+                        Spacer(modifier = Modifier.width(6.dp))
+
                         Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 4.dp),
+                            modifier = Modifier.weight(1f),
                             contentAlignment = Alignment.CenterStart
                         ) {
                             if (isListening) {
@@ -1282,7 +1494,7 @@ fun AssistantOverlayContent(
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                     keyboardActions = KeyboardActions(
                                         onSend = {
-                                            if (inputText.isNotBlank()) {
+                                            if (inputText.isNotBlank() || attachedMediaUris.isNotEmpty() || attachScreenToNext) {
                                                 submitInlinePrompt(inputText, attachScreenToNext)
                                             }
                                         }
@@ -1290,9 +1502,9 @@ fun AssistantOverlayContent(
                                     decorationBox = { innerTextField ->
                                         if (inputText.isEmpty()) {
                                             Text(
-                                                text = if (turns.isEmpty()) "Спросить Nimbus..." else "Уточнить...",
+                                                text = if (turns.isEmpty()) "Спросить Nimbus" else "Уточнить...",
                                                 style = MaterialTheme.typography.bodyLarge,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
                                             )
                                         }
                                         innerTextField()
@@ -1302,72 +1514,164 @@ fun AssistantOverlayContent(
                             }
                         }
 
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
 
+                        // Right action slot: Send (when text/attachments present) or Reference Mic (filled green circle when listening, clean icon when idle)
+                        val canSend = inputText.isNotBlank() || attachedMediaUris.isNotEmpty()
                         AnimatedContent(
-                            targetState = inputText.isNotBlank(),
+                            targetState = canSend,
                             transitionSpec = {
-                                (scaleIn(spring(dampingRatio = 0.75f, stiffness = 500f)) + fadeIn(tween(120))) togetherWith
-                                    (scaleOut(tween(100)) + fadeOut(tween(100)))
+                                (scaleIn(spring(dampingRatio = 0.78f, stiffness = 500f)) + fadeIn(tween(120))) togetherWith
+                                    (scaleOut(tween(90)) + fadeOut(tween(90)))
                             },
-                            label = "overlay_action_btn"
-                        ) { hasText ->
-                            if (hasText) {
+                            label = "overlay_trailing_btn"
+                        ) { sendMode ->
+                            if (sendMode) {
                                 Surface(
                                     onClick = { submitInlinePrompt(inputText, attachScreenToNext) },
                                     shape = CircleShape,
                                     color = colorPrimary,
-                                    modifier = Modifier.size(40.dp)
+                                    modifier = Modifier.size(44.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             imageVector = Icons.Rounded.ArrowUpward,
                                             contentDescription = "Отправить",
                                             tint = MaterialTheme.colorScheme.onPrimary,
-                                            modifier = Modifier.size(20.dp)
+                                            modifier = Modifier.size(21.dp)
                                         )
                                     }
                                 }
                             } else {
-                                Surface(
-                                    onClick = {
-                                        NimbusHaptics.tap(context)
-                                        if (isListening) {
-                                            voiceController.stopListening()
-                                        } else {
-                                            val granted = ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.RECORD_AUDIO
-                                            ) == PackageManager.PERMISSION_GRANTED
-                                            if (granted) {
-                                                startOverlayVoice()
-                                            } else if (onRequestMicPermission != null) {
-                                                onRequestMicPermission()
-                                            } else {
-                                                Toast.makeText(
-                                                    context,
-                                                    "Разреши доступ к микрофону в настройках Nimbus",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            }
+                                val micScale by animateFloatAsState(
+                                    targetValue = if (isListening) (1.0f + (rmsLevel / 120f).coerceIn(0f, 0.08f)) else 1.0f,
+                                    animationSpec = tween(durationMillis = 90),
+                                    label = "mic_pulse"
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .graphicsLayer {
+                                            scaleX = micScale
+                                            scaleY = micScale
                                         }
-                                    },
-                                    shape = CircleShape,
-                                    color = if (isListening) colorPrimary else MaterialTheme.colorScheme.surfaceContainerHighest,
-                                    modifier = Modifier.size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isListening) colorPrimary else Color.Transparent)
+                                        .clickable {
+                                            NimbusHaptics.tap(context)
+                                            if (isListening) {
+                                                voiceController.stopListening()
+                                            } else {
+                                                val granted = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.RECORD_AUDIO
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (granted) {
+                                                    startOverlayVoice()
+                                                } else if (onRequestMicPermission != null) {
+                                                    onRequestMicPermission()
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Разреши доступ к микрофону в настройках Nimbus",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = if (isListening) Icons.Rounded.Stop else Icons.Outlined.Mic,
-                                            contentDescription = if (isListening) "Остановить запись" else "Голосовой ввод",
-                                            tint = if (isListening) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Outlined.Mic,
+                                        contentDescription = if (isListening) "Остановить запись" else "Голосовой ввод",
+                                        tint = if (isListening) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(22.dp)
+                                    )
                                 }
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Full-width bottom attach/tools sheet (matches 8625.mp4 00:08-00:11: 100% width, 42dp top radius, surfaceContainerLow)
+        val attachRowState = rememberLazyListState()
+        LaunchedEffect(showAttachSheet) {
+            if (showAttachSheet) {
+                attachRowState.scrollToItem(0)
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showAttachSheet,
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = tween(durationMillis = 280, easing = EmphasizedDecelerateEasing)
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = tween(durationMillis = 180, easing = EmphasizedAccelerateEasing)
+            ) + fadeOut(tween(150)),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 42.dp, topEnd = 42.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    // Reference drag handle (54dp x 4.5dp)
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 10.dp, bottom = 10.dp)
+                            .width(54.dp)
+                            .height(4.5.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f))
+                    )
+                    NimbusAttachSheetContent(
+                        selectedToolMode = selectedToolMode,
+                        personalIntelligenceEnabled = personalAiEnabled,
+                        onTogglePersonalIntelligence = { enabled ->
+                            personalAiEnabled = enabled
+                            NimbusHaptics.toggle(context, enabled)
+                        },
+                        onPickPhotos = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "pick_photos", false, sessionCid, null)
+                        },
+                        onTakePhoto = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "take_photo", false, sessionCid, null)
+                        },
+                        onPickFiles = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "pick_files", false, sessionCid, null)
+                        },
+                        onPickDrive = {
+                            showAttachSheet = false
+                            onLaunchMain(inputText, selectedToolMode, "pick_drive", false, sessionCid, null)
+                        },
+                        mapsEnabled = mapsEnabled,
+                        applyNavigationBarsPadding = true,
+                        tileRowState = attachRowState,
+                        onSelectTool = { mode ->
+                            selectedToolMode = if (selectedToolMode == mode) null else mode
+                            NimbusHaptics.tap(context)
+                            showAttachSheet = false
+                        }
+                    )
                 }
             }
         }

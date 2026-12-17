@@ -2909,12 +2909,13 @@ private fun AssistantMessageBlock(
         }
 
         if (!message.thoughts.isNullOrBlank()) {
+            val hasDedicatedTaskCard = message.taskStatus != null || message.taskSteps.isNotEmpty()
             ThinkingCard(
                 thoughts = message.thoughts,
                 isStreaming = message.isStreaming && message.text.isBlank(),
                 defaultExpanded = showThoughtsByDefault,
-                taskSteps = message.taskSteps,
-                taskStatus = message.taskStatus
+                taskSteps = if (hasDedicatedTaskCard) emptyList() else message.taskSteps,
+                taskStatus = if (hasDedicatedTaskCard) null else message.taskStatus
             )
         }
 
@@ -3012,17 +3013,20 @@ private fun AssistantMessageBlock(
             )
         }
 
-        if (!message.browserScreenshotUrl.isNullOrBlank()) {
+        if (!message.browserScreenshotUrl.isNullOrBlank() || (!message.browserUrl.isNullOrBlank() && message.taskSteps.any { it.status == "Браузер" })) {
             val liveSessionUrl = sessionCid?.takeIf { it.isNotBlank() }?.let {
                 "https://gemini.google.com/app/${it.removePrefix("c_")}"
             } ?: message.browserUrl ?: "https://gemini.google.com/app"
             TaskBrowserViewportCard(
                 screenshotUrl = message.browserScreenshotUrl,
-                browserUrl = liveSessionUrl,
+                visitedUrl = message.browserUrl,
+                takeoverUrl = liveSessionUrl,
+                isLive = message.isStreaming,
                 imageLoader = imageLoader,
                 onControlClick = { url -> onOpenBrowser(url) },
+                onOpenSiteClick = { url -> onOpenBrowser(url) },
                 onPreviewScreenshot = { url ->
-                    onImageClick(GeneratedImage(url = url, title = "Экран браузера"))
+                    onImageClick(GeneratedImage(url = url, title = "Экран облачного браузера"))
                 }
             )
         }
@@ -3317,9 +3321,99 @@ private fun TaskProgressCard(
                 )
             }
 
-            if (steps.isNotEmpty()) {
+            val subagentSteps = remember(steps) { steps.filter { it.isSubagent } }
+            val regularSteps = remember(steps) { steps.filterNot { it.isSubagent } }
+
+            if (subagentSteps.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    steps.forEach { step ->
+                    Text(
+                        text = "Субагенты (${subagentSteps.size})",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    subagentSteps.forEach { agent ->
+                        var expanded by remember(agent.title, agent.subagentId) { mutableStateOf(false) }
+                        Surface(
+                            onClick = { expanded = !expanded },
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (agent.isRunning && isStreaming) {
+                                        GeminiOfficialSparkle(size = 15.dp, isAnimating = true)
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = agent.title,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = if (expanded) 4 else 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (agent.isRunning && isStreaming) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (agent.isRunning && isStreaming) "Работает" else "Готово",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (agent.isRunning && isStreaming) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                if (expanded && !agent.details.isNullOrBlank()) {
+                                    Text(
+                                        text = agent.details,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (expanded && !agent.url.isNullOrBlank()) {
+                                    Text(
+                                        text = agent.url,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.clickable { onOpenBrowser(agent.url) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (regularSteps.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    regularSteps.forEach { step ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -3409,21 +3503,21 @@ private fun TaskProgressCard(
 
 @Composable
 private fun TaskBrowserViewportCard(
-    screenshotUrl: String,
-    browserUrl: String,
+    screenshotUrl: String?,
+    visitedUrl: String?,
+    takeoverUrl: String,
+    isLive: Boolean,
     imageLoader: ImageLoader,
     onControlClick: (String) -> Unit,
+    onOpenSiteClick: (String) -> Unit,
     onPreviewScreenshot: (String) -> Unit
 ) {
     val context = LocalContext.current
     var retryKey by remember(screenshotUrl) { mutableIntStateOf(0) }
     var naturalRatio by remember(screenshotUrl) { mutableFloatStateOf(16f / 10f) }
-    val request = remember(screenshotUrl, retryKey) {
-        ImageRequest.Builder(context)
-            .data(screenshotUrl)
-            .setParameter("retry", retryKey)
-            .crossfade(true)
-            .build()
+    val hostLabel = remember(visitedUrl) {
+        visitedUrl?.let { runCatching { Uri.parse(it).host?.removePrefix("www.") }.getOrNull() }
+            ?.takeIf { it.isNotBlank() } ?: "Облачный браузер"
     }
 
     Surface(
@@ -3434,82 +3528,162 @@ private fun TaskBrowserViewportCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            SubcomposeAsyncImage(
-                model = request,
-                imageLoader = imageLoader,
-                contentDescription = "Экран браузера",
-                contentScale = ContentScale.Fit,
-                onSuccess = { state ->
-                    val drawable = state.result.drawable
-                    val w = drawable.intrinsicWidth
-                    val h = drawable.intrinsicHeight
-                    if (w > 0 && h > 0) {
-                        naturalRatio = (w.toFloat() / h.toFloat()).coerceIn(0.6f, 2.2f)
-                    }
-                },
-                loading = {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 10f)
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        GeminiOfficialSparkle(size = 24.dp, isAnimating = true)
-                    }
-                },
-                error = {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 10f)
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                            .clickable { retryKey++ },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Повторить загрузку",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Text(
-                                text = "Повторить загрузку экрана",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                },
+            // Browser chrome header with live indicator & active domain
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(naturalRatio)
-                    .clip(RoundedCornerShape(16.dp))
-                    .border(
-                        width = 1.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        shape = RoundedCornerShape(16.dp)
-                    )
-                    .clickable { onPreviewScreenshot(screenshotUrl) }
-            )
-
-            FilledTonalButton(
-                onClick = { onControlClick(browserUrl) },
-                shape = RoundedCornerShape(999.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "Управление",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isLive) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant
+                        )
                 )
+                Text(
+                    text = if (isLive) "LIVE · $hostLabel" else hostLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.Rounded.Language,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            if (!screenshotUrl.isNullOrBlank()) {
+                val request = remember(screenshotUrl, retryKey) {
+                    ImageRequest.Builder(context)
+                        .data(screenshotUrl)
+                        .setParameter("retry", retryKey)
+                        .crossfade(true)
+                        .build()
+                }
+                SubcomposeAsyncImage(
+                    model = request,
+                    imageLoader = imageLoader,
+                    contentDescription = "Экран облачного браузера",
+                    contentScale = ContentScale.Fit,
+                    onSuccess = { state ->
+                        val drawable = state.result.drawable
+                        val w = drawable.intrinsicWidth
+                        val h = drawable.intrinsicHeight
+                        if (w > 0 && h > 0) {
+                            naturalRatio = (w.toFloat() / h.toFloat()).coerceIn(0.6f, 2.2f)
+                        }
+                    },
+                    loading = {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 10f)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            GeminiOfficialSparkle(size = 24.dp, isAnimating = true)
+                        }
+                    },
+                    error = {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 10f)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                .clickable { retryKey++ },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Повторить загрузку",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Text(
+                                    text = "Повторить загрузку экрана",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(naturalRatio)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onPreviewScreenshot(screenshotUrl) }
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(132.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GeminiOfficialSparkle(size = 22.dp, isAnimating = isLive)
+                        Text(
+                            text = if (isLive) "Агент работает в браузере ($hostLabel)..." else "Сессия браузера ($hostLabel)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { onControlClick(takeoverUrl) },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Взять управление",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium)
+                    )
+                }
+                if (!visitedUrl.isNullOrBlank() &&
+                    !visitedUrl.contains("gemini.google.com", ignoreCase = true) &&
+                    !visitedUrl.contains("googleusercontent.com", ignoreCase = true)
+                ) {
+                    FilledTonalButton(
+                        onClick = { onOpenSiteClick(visitedUrl) },
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInNew,
+                            contentDescription = "Открыть сайт",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
         }
     }

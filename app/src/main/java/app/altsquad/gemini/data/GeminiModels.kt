@@ -62,7 +62,11 @@ data class SavedAccount(
 data class TaskStep(
     val title: String,
     val url: String? = null,
-    val status: String = ""
+    val status: String = "",
+    val isSubagent: Boolean = false,
+    val subagentId: String? = null,
+    val isRunning: Boolean = false,
+    val details: String? = null
 )
 
 @Serializable

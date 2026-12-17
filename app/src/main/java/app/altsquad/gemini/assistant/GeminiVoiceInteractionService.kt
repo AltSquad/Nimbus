@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -132,11 +133,22 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
         window?.window?.let { win ->
             win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             win.setWindowAnimations(0)
-            win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            win.addFlags(
-                WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
+            // Never set FLAG_LAYOUT_NO_LIMITS: it blocks live WindowInsets.Type.ime() dispatch
+            win.clearFlags(
+                WindowManager.LayoutParams.FLAG_DIM_BEHIND or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
             )
+            win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            win.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                win.attributes = win.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
             @Suppress("DEPRECATION")
             win.statusBarColor = Color.TRANSPARENT
             @Suppress("DEPRECATION")
@@ -151,7 +163,6 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onCreateContentView(): View {
         return ComposeView(context).apply {
-            // Keep Compose warm across hide/show cycles so re-opening has zero cold-start jank
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(composeOwner))
             setViewTreeLifecycleOwner(composeOwner)
             setViewTreeSavedStateRegistryOwner(composeOwner)
@@ -167,11 +178,19 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         showTrigger = showTrigger,
                         screenshotVersion = screenshotVersion,
                         voiceLanguage = settings.voiceLanguage,
-                        useImePadding = false,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
+                        mapsEnabled = settings.mapsEnabled,
                         onDismiss = { hide() },
-                        onLaunchMain = { prompt, toolMode, action, attachScreenshot ->
-                            launchMainFromAssistant(context, prompt, toolMode, action, attachScreenshot)
+                        onLaunchMain = { prompt, toolMode, action, attachScreenshot, cid, title ->
+                            launchMainFromAssistant(
+                                context = context,
+                                prompt = prompt,
+                                toolMode = toolMode,
+                                action = action,
+                                attachScreenshot = attachScreenshot,
+                                conversationCid = cid,
+                                conversationTitle = title
+                            )
                             hide()
                         }
                     )
@@ -210,9 +229,9 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        // Never block UI thread on disk I/O during reveal
         refreshSettingsAsync()
         composeOwner.onResume()
+        window?.window?.decorView?.let { ViewCompat.requestApplyInsets(it) }
         showTrigger += 1
     }
 
