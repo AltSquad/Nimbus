@@ -676,6 +676,14 @@ fun AssistantOverlayContent(
     val density = LocalDensity.current
 
     val webClient = remember(context) { GeminiWebClient(CookieVault(context.applicationContext)) }
+    LaunchedEffect(webClient, showTrigger) {
+        withContext(Dispatchers.IO) {
+            runCatching { webClient.initSession(allowGuest = true) }
+            if (!webClient.isGuestSession.value) {
+                runCatching { webClient.discoverModels() }
+            }
+        }
+    }
 
     var inputText by remember(showTrigger) { mutableStateOf("") }
     var selectedToolMode by remember(showTrigger) { mutableStateOf<Int?>(null) }
