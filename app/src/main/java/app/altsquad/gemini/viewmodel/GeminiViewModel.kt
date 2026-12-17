@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.altsquad.gemini.assistant.AssistantOverlayHolder
 import app.altsquad.gemini.data.AppSettings
+import app.altsquad.gemini.data.TaskStep
 import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.ChatAttachment
 import app.altsquad.gemini.data.ChatDraft
