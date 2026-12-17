@@ -62,6 +62,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.withFrameNanos
+import kotlin.math.ceil
 import kotlinx.coroutines.delay
 
 private sealed interface MarkdownBlock {
@@ -73,16 +76,67 @@ private sealed interface MarkdownBlock {
     data class Paragraph(val text: String) : MarkdownBlock
 }
 
+private fun applyStreamingTailFade(
+    annotated: AnnotatedString,
+    baseColor: Color,
+    tailChars: Int = 12
+): AnnotatedString {
+    val len = annotated.length
+    if (len == 0) return annotated
+    val start = (len - tailChars).coerceAtLeast(0)
+    return buildAnnotatedString {
+        append(annotated)
+        for (i in start until len) {
+            val frac = (len - i).toFloat() / (tailChars + 1).toFloat()
+            val alpha = (0.18f + 0.82f * frac).coerceIn(0.18f, 1f)
+            addStyle(SpanStyle(color = baseColor.copy(alpha = alpha)), i, i + 1)
+        }
+    }
+}
+
 @Composable
 fun MarkdownRenderer(
     content: String,
     modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
     onQuoteSelected: ((String) -> Unit)? = null
 ) {
-    val blocks = remember(content) { parseMarkdownBlocks(content) }
+    var everStreamed by remember { mutableStateOf(isStreaming) }
+    if (isStreaming && !everStreamed) everStreamed = true
+
+    var revealedLen by remember { mutableIntStateOf(if (isStreaming) 0 else content.length) }
+
+    LaunchedEffect(content, isStreaming, everStreamed) {
+        if (!everStreamed) {
+            revealedLen = content.length
+            return@LaunchedEffect
+        }
+        if (content.length < revealedLen) {
+            revealedLen = content.length
+        }
+        while (revealedLen < content.length) {
+            val remaining = content.length - revealedLen
+            val step = when {
+                !isStreaming -> ceil(remaining * 0.35f).toInt().coerceAtLeast(3)
+                remaining > 140 -> ceil(remaining * 0.24f).toInt().coerceAtLeast(6)
+                remaining > 50 -> ceil(remaining * 0.16f).toInt().coerceAtLeast(3)
+                remaining > 16 -> 2
+                else -> 1
+            }
+            revealedLen = (revealedLen + step).coerceAtMost(content.length)
+            withFrameNanos { }
+        }
+    }
+
+    val isActivelyRevealing = everStreamed && (isStreaming || revealedLen < content.length)
+    val effectiveContent = remember(content, revealedLen, everStreamed) {
+        if (!everStreamed || revealedLen >= content.length) content else content.take(revealedLen)
+    }
+    val blocks = remember(effectiveContent) { parseMarkdownBlocks(effectiveContent) }
     val codeBackground = MaterialTheme.colorScheme.surfaceContainerHighest
     val codeForeground = MaterialTheme.colorScheme.onSurface
     val linkColor = MaterialTheme.colorScheme.primary
+    val textBaseColor = MaterialTheme.colorScheme.onSurface
     val view = LocalView.current
     val defaultToolbar = LocalTextToolbar.current
     val customToolbar = remember(view, onQuoteSelected) {
@@ -99,7 +153,8 @@ fun MarkdownRenderer(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            for (block in blocks) {
+            blocks.forEachIndexed { blockIdx, block ->
+                val fadeTail = isActivelyRevealing && blockIdx == blocks.lastIndex
                 when (block) {
                     is MarkdownBlock.Heading -> {
                         val style = when (block.level) {
@@ -213,15 +268,16 @@ fun MarkdownRenderer(
                     }
 
                     is MarkdownBlock.Paragraph -> {
+                        val parsed = parseInlineMarkdown(
+                            rawText = block.text,
+                            codeBg = codeBackground,
+                            codeFg = codeForeground,
+                            linkColor = linkColor
+                        )
                         Text(
-                            text = parseInlineMarkdown(
-                                rawText = block.text,
-                                codeBg = codeBackground,
-                                codeFg = codeForeground,
-                                linkColor = linkColor
-                            ),
+                            text = if (fadeTail) applyStreamingTailFade(parsed, textBaseColor) else parsed,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = textBaseColor
                         )
                     }
                 }
