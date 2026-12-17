@@ -1986,10 +1986,8 @@ private fun VoiceAssistantSubPage(
 ) {
     val context = LocalContext.current
     val ttsController = remember(context) { LocalTtsController(context) }
-    val localVoices by ttsController.availableVoices.collectAsState()
     var geminiVoices by remember { mutableStateOf<List<app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice>>(emptyList()) }
     LaunchedEffect(settings.voiceLanguage, webClient) {
-        ttsController.refreshVoices(settings.voiceLanguage)
         val fetched = runCatching {
             webClient.fetchAvailableTtsVoices(settings.voiceLanguage).first
         }.getOrDefault(emptyList())
@@ -2057,16 +2055,13 @@ private fun VoiceAssistantSubPage(
         }
 
         SettingsGroup(title = "Голос ответа (Gemini TTS)") {
-            val geminiOptions = listOf(Triple("", "Авто (голос Gemini по умолчанию)", "Использует серверную озвучку Gemini с офлайн-резервом")) +
+            val geminiOptions = listOf(Triple("", "Авто (голос Gemini по умолчанию)", "Серверная нейросетевая озвучка Gemini")) +
                 geminiVoices.map { v ->
                     Triple(
                         v.name,
-                        "${v.displayName} (Gemini)",
+                        v.displayName,
                         v.description.ifBlank { "Серверный нейросетевой голос Gemini" }
                     )
-                } +
-                localVoices.map { lv ->
-                    Triple(lv.name, lv.displayName, "Офлайн-голос устройства")
                 }
 
             geminiOptions.forEachIndexed { idx, (voiceId, label, desc) ->

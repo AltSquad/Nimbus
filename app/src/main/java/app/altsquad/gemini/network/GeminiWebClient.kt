@@ -353,6 +353,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val _isGuestSession = MutableStateFlow(false)
     val isGuestSession: StateFlow<Boolean> = _isGuestSession.asStateFlow()
 
+    @Volatile
+    private var modelsDiscovered = false
     private val _availableModels = MutableStateFlow<List<DiscoveredModel>>(DEFAULT_FALLBACK_MODELS)
     val availableModels: StateFlow<List<DiscoveredModel>> = _availableModels.asStateFlow()
 
@@ -703,6 +705,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
                 if (parsed.isNotEmpty()) {
                     _availableModels.value = parsed
+                    modelsDiscovered = true
                 }
                 val hasPaidModel = parsed.any { model ->
                     model.tierCode == 2 || isProModelIndicator(model.displayName, model.description)
@@ -2581,6 +2584,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         if (!isGuest && activeAt.isNullOrBlank()) {
             throw GeminiAuthException("Токен сессии отсутствует. Выполните вход заново.")
         }
+        if (!isGuest && model == null && !modelsDiscovered) {
+            runCatching { discoverModels() }
+        }
         val activeModel = if (isGuest) {
             GUEST_MODEL
         } else {
@@ -2908,6 +2914,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         _isGuestSession.value = false
         _hasProSubscription.value = false
         _supportsPersonalIntelligence.value = false
+        modelsDiscovered = false
         _availableModels.value = DEFAULT_FALLBACK_MODELS
     }
 
@@ -3924,10 +3931,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val DEFAULT_FALLBACK_MODELS: List<DiscoveredModel> = listOf(
             DiscoveredModel(
                 id = "auto",
-                hash = "cf41b0e0dd7d53e5",
+                hash = "8c46e95b1a07cecc",
                 displayName = "Авто",
                 description = "",
-                modelNumber = 6,
+                modelNumber = 2,
                 tierCode = 1,
                 thinkingLevel = null,
                 shortName = "Авто"
