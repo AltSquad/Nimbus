@@ -5,7 +5,10 @@ import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.NotebookSource
 import app.altsquad.gemini.data.RecommendedSchedule
+import app.altsquad.gemini.data.AgentTurn
+import app.altsquad.gemini.data.GeminiConnector
 import app.altsquad.gemini.data.RecommendedSkill
+import java.net.URLEncoder
 import app.altsquad.gemini.data.ScheduledAction
 import java.util.TimeZone
 import app.altsquad.gemini.data.LibraryDocument
@@ -870,7 +873,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     suspend fun listChats(limit: Int = 29): Result<List<RemoteChatSummary>> = withContext(Dispatchers.IO) {
         runCatching {
             val clampedLimit = limit.coerceIn(1, 100)
-            val payload = "[$clampedLimit,null,[null,null,1,null,null,null,null,null,null,1]]"
+            val payload = "[$clampedLimit,null,[null,null,1,null,null,null,null,null,null,1,null,null,null,1]]"
             val parsed = parseChatSummaries(
                 executeBatchRpc(RPC_LIST_CHATS, payload),
                 defaultPinned = false
@@ -1558,7 +1561,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     val subtitle = item.strAt(1)?.trim().orEmpty()
                     val desc = item.strAt(2)?.trim().orEmpty()
                         .ifEmpty { subtitle }
-                    val prompt = schedProto?.strAt(7)?.trim().orEmpty()
+                    val prompt = item.strAt(3)?.trim().orEmpty()
+                        .ifEmpty { schedProto?.strAt(7)?.trim().orEmpty() }
                         .ifEmpty { desc }
                     if (title.isNotBlank() && seen.add(title)) {
                         parsed.add(
@@ -1854,6 +1858,247 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 rpcId = RPC_DELETE_MANAGED_SKILL,
                 payloadJson = payload,
                 sourcePath = "/agent/skills"
+            )
+            Unit
+        }
+    }
+
+    private suspend fun executeGraphqlGet(
+        querySignature: String,
+        variablesJson: String? = null
+    ): JsonObject {
+        ensureSessionReady()
+        val encodedSig = URLEncoder.encode(querySignature, "UTF-8")
+        val urlBuilder = StringBuilder("https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?query_signature=")
+            .append(encodedSig)
+        if (!variablesJson.isNullOrBlank()) {
+            urlBuilder.append("&variables=").append(URLEncoder.encode(variablesJson, "UTF-8"))
+        }
+        val url = urlBuilder.toString()
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Referer", "https://gemini.google.com/agent")
+            .build()
+        httpClient.newCall(request).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            NetworkDebugLog.log(
+                tag = "GraphQL:GET",
+                method = "GET",
+                url = url,
+                statusCode = resp.code,
+                requestSummary = "sig=${querySignature.take(18)}",
+                responsePreview = bodyStr.take(400),
+                error = if (!resp.isSuccessful) "HTTP ${resp.code}" else null
+            )
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("GraphQL HTTP ${resp.code}")
+            }
+            val cleaned = bodyStr.trimStart().removePrefix(")]}'").trim()
+            val el = json.parseToJsonElement(cleaned)
+            return when (el) {
+                is JsonArray -> el.firstOrNull() as? JsonObject ?: JsonObject(emptyMap())
+                is JsonObject -> el
+                else -> JsonObject(emptyMap())
+            }
+        }
+    }
+
+    private suspend fun executeGraphqlPost(
+        querySignature: String,
+        variablesJson: String
+    ): JsonObject {
+        ensureSessionReady()
+        val url = "https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+        val bodyPayload = """{"querySignature":${json.encodeToString(JsonPrimitive(querySignature))},"variables":$variablesJson}"""
+        val request = Request.Builder()
+            .url(url)
+            .post(bodyPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Origin", "https://gemini.google.com")
+            .header("Referer", "https://gemini.google.com/agent")
+            .build()
+        httpClient.newCall(request).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("GraphQL POST HTTP ${resp.code}")
+            }
+            val cleaned = bodyStr.trimStart().removePrefix(")]}'").trim()
+            val el = json.parseToJsonElement(cleaned)
+            return when (el) {
+                is JsonArray -> el.firstOrNull() as? JsonObject ?: JsonObject(emptyMap())
+                is JsonObject -> el
+                else -> JsonObject(emptyMap())
+            }
+        }
+    }
+
+    suspend fun loadAgentHistory(count: Int = 25): Result<Pair<String?, List<AgentTurn>>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clamped = count.coerceIn(5, 50)
+            val rootObj = runCatching {
+                executeGraphqlGet(GQL_AGENT_HISTORY_SIG, """{"count":$clamped}""")
+            }.getOrElse {
+                executeGraphqlGet(GQL_AGENT_HISTORY_FALLBACK_SIG, null)
+            }
+            val edges = rootObj["data"]
+                ?.let { it as? JsonObject }?.get("viewer")
+                ?.let { it as? JsonObject }?.get("monothreadConversationTurns")
+                ?.let { it as? JsonObject }?.get("edges") as? JsonArray
+                ?: JsonArray(emptyList())
+
+            var resolvedCid: String? = null
+            val turns = mutableListOf<AgentTurn>()
+            for (edgeEl in edges) {
+                val node = (edgeEl as? JsonObject)?.get("node") as? JsonObject ?: continue
+                val ids = node["currentTurnIdentifiers"] as? JsonObject
+                val cid = (ids?.get("conversationId") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                val rid = (ids?.get("requestId") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                if (cid.isNotBlank() && resolvedCid == null) {
+                    resolvedCid = cid
+                }
+                val reqObj = node["request"] as? JsonObject
+                val queryObj = reqObj?.get("query") as? JsonObject
+                val userText = (queryObj?.get("text") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                val highlightObj = reqObj?.get("highlightToAskContext") as? JsonObject
+                val quotedText = (highlightObj?.get("highlightedText") as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?.takeIf { it.isNotBlank() }
+
+                val respObj = node["response"] as? JsonObject
+                val rcid = (respObj?.get("selectedResponseId") as? JsonPrimitive)?.contentOrNull?.trim()
+                val modelResponses = respObj?.get("modelResponses") as? JsonArray
+                val firstResp = modelResponses?.firstOrNull() as? JsonObject
+                val textResp = ((firstResp?.get("textResponse") as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull
+                    ?: ((firstResp?.get("markdownResponse") as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull
+                    ?: extractAstText(respObj?.get("selectedParsedResponse") as? JsonObject)
+
+                val tsMicros = (node["requestTimestampMicros"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+                    ?: (respObj?.get("responseTimestampMicros") as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+                    ?: 0L
+                val tsMs = if (tsMicros > 1_000_000_000_000_000L) tsMicros / 1000L else tsMicros
+
+                if (userText.isNotBlank() || textResp.isNotBlank()) {
+                    turns.add(
+                        AgentTurn(
+                            requestId = rid.ifBlank { "turn_${turns.size}" },
+                            conversationId = cid,
+                            responseId = rcid,
+                            userText = userText,
+                            assistantText = textResp.trim(),
+                            quotedText = quotedText,
+                            timestampMs = tsMs
+                        )
+                    )
+                }
+            }
+            val chronological = turns.reversed()
+            resolvedCid to chronological
+        }
+    }
+
+    private fun extractAstText(obj: JsonObject?): String {
+        if (obj == null) return ""
+        val sb = StringBuilder()
+        fun walk(el: JsonElement?) {
+            when (el) {
+                is JsonObject -> {
+                    val t = (el["text"] as? JsonPrimitive)?.contentOrNull
+                    if (!t.isNullOrBlank()) {
+                        if (sb.isNotEmpty()) sb.append("\n")
+                        sb.append(t)
+                    }
+                    el["constrainedChildren"]?.let { walk(it) }
+                    el["children"]?.let { walk(it) }
+                }
+                is JsonArray -> el.forEach { walk(it) }
+                else -> Unit
+            }
+        }
+        walk(obj)
+        return sb.toString().trim()
+    }
+
+    suspend fun markAgentRead(conversationId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val vars = """{"conversationId":${json.encodeToString(JsonPrimitive(conversationId))},"unreadMetadata":{"unreadTurnCount":"0"}}"""
+            executeGraphqlPost(GQL_MARK_AGENT_READ_SIG, vars)
+            Unit
+        }
+    }
+
+    suspend fun listConnectors(): Result<List<GeminiConnector>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val lang = Locale.getDefault().language.ifBlank { "ru" }
+            val categoryById = mutableMapOf<String, String>()
+            runCatching {
+                val catPayload = """[1,null,null,null,null,1,null,${json.encodeToString(JsonPrimitive(lang))},1,0]"""
+                val catRaw = executeBatchRpc(
+                    rpcId = RPC_LIST_DISCOVER_CATALOG,
+                    payloadJson = catPayload,
+                    sourcePath = "/customize/connectors",
+                    hlOverride = lang
+                ) as? JsonArray
+                val catList = catRaw?.arrAt(0)
+                if (catList != null) {
+                    for (el in catList) {
+                        val it = el as? JsonArray ?: continue
+                        val id = it.strAt(0)?.trim().orEmpty()
+                        val cat = it.strAt(5)?.trim().orEmpty()
+                        if (id.isNotBlank() && cat.isNotBlank()) {
+                            categoryById[id] = cat
+                        }
+                    }
+                }
+            }
+
+            val detailPayload = """[${json.encodeToString(JsonPrimitive(lang))},null,null,null,1]"""
+            val raw = executeBatchRpc(
+                rpcId = RPC_LIST_CONNECTORS_DETAIL,
+                payloadJson = detailPayload,
+                sourcePath = "/customize/connectors",
+                hlOverride = lang
+            ) as? JsonArray
+            val listArr = raw?.arrAt(0) ?: return@runCatching emptyList()
+            val result = mutableListOf<GeminiConnector>()
+            val seen = mutableSetOf<String>()
+            for (el in listArr) {
+                val item = el as? JsonArray ?: continue
+                val id = item.strAt(0)?.trim().orEmpty()
+                val name = item.strAt(1)?.trim().orEmpty()
+                if (id.isBlank() || name.isBlank() || !seen.add(id)) continue
+                val desc = item.strAt(2)?.trim().orEmpty()
+                val statusCode = item.arrAt(4)?.intAt(0) ?: 1
+                val iconUrl = item.strAt(5)?.trim()?.takeIf { it.startsWith("http") }
+                val metaArr = item.arrAt(15)
+                val oauthArr = metaArr?.arrAt(4)
+                val requiresOAuth = oauthArr?.boolAt(0) == true
+                result.add(
+                    GeminiConnector(
+                        id = id,
+                        name = name,
+                        description = desc,
+                        iconUrl = iconUrl,
+                        category = categoryById[id].orEmpty(),
+                        isInstalled = statusCode == 3,
+                        requiresOAuth = requiresOAuth
+                    )
+                )
+            }
+            result
+        }
+    }
+
+    suspend fun setConnectorEnabled(connectorId: String, enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val statusCode = if (enabled) 3 else 2
+            val payload = """[[null,null,null,[[$statusCode,null,${json.encodeToString(JsonPrimitive(connectorId))}]]],null,[4]]"""
+            executeBatchRpc(
+                rpcId = RPC_WRITE_PREFS,
+                payloadJson = payload,
+                sourcePath = "/customize/connectors"
             )
             Unit
         }
@@ -3490,6 +3735,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_LIST_RECOMMENDED_SKILLS = "z11P6b"
         private const val RPC_ADD_RECOMMENDED_SKILL = "fqaGEc"
         private const val RPC_DELETE_MANAGED_SKILL = "SL49ud"
+        private const val RPC_LIST_CONNECTORS_DETAIL = "uPDUsc"
+        private const val RPC_LIST_DISCOVER_CATALOG = "zkZXrc"
+        private const val GQL_AGENT_HISTORY_SIG = "2/QMolJZ96XV6jxlahv89nYS8oBR/FI1cyzIJoE3KJyOw="
+        private const val GQL_AGENT_HISTORY_FALLBACK_SIG = "2/Y51MFTmp0NkjNFqhUGVifTT8YFwXWzriyE69LJxeDWY="
+        private const val GQL_MARK_AGENT_READ_SIG = "2/vQEyuJ/E8fLV1ln/Z9qqL7HEDeUo+FcV1dsCYDJwOEQ="
 
         private const val MIN_VALID_USAGE_EPOCH_SEC = 1_700_000_000L
         private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L

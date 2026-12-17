@@ -17,6 +17,8 @@ import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.RecommendedSchedule
+import app.altsquad.gemini.data.AgentTurn
+import app.altsquad.gemini.data.GeminiConnector
 import app.altsquad.gemini.data.RecommendedSkill
 import app.altsquad.gemini.data.ScheduledAction
 import app.altsquad.gemini.data.LibraryDocument
@@ -62,6 +64,7 @@ import java.util.UUID
 enum class AppScreen {
     AUTH,
     CHAT,
+    AGENT,
     SCHEDULED,
     NOTEBOOKS,
     SKILLS,
@@ -107,10 +110,16 @@ data class GeminiUiState(
     val isLoadingSchedules: Boolean = false,
     val isLoadingAgent: Boolean = false,
     val agentConversationId: String? = null,
+    val agentTurns: List<AgentTurn> = emptyList(),
+    val isAgentStreaming: Boolean = false,
+    val agentStreamingStatus: String? = null,
+    val agentReplyQuote: String? = null,
     val proactivityEnabled: Boolean? = null,
     val managedSkills: List<ManagedSkill> = emptyList(),
     val recommendedSkills: List<RecommendedSkill> = emptyList(),
     val isLoadingSkills: Boolean = false,
+    val connectors: List<GeminiConnector> = emptyList(),
+    val isLoadingConnectors: Boolean = false,
     val libraryDocuments: List<LibraryDocument> = emptyList(),
     val libraryMedia: List<LibraryMediaItem> = emptyList(),
     val isLoadingLibrary: Boolean = false,
@@ -1265,21 +1274,166 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             showSnackbar("Режим Agent доступен после входа в аккаунт Google")
             return
         }
+        _uiState.update { it.copy(screen = AppScreen.AGENT) }
+        refreshAgentHistory()
+        if (_uiState.value.recommendedSchedules.isEmpty()) {
+            refreshSchedules()
+        }
+    }
+
+    fun refreshAgentHistory() {
+        if (_uiState.value.isGuestMode) return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingAgent = true) }
-            val cidRes = webClient.getAgentMonothreadId()
-            val proactRes = webClient.getProactivitySettings()
-            proactRes.onSuccess { enabled ->
-                _uiState.update { it.copy(proactivityEnabled = enabled) }
-            }
-            cidRes.onSuccess { cid ->
-                _uiState.update { it.copy(agentConversationId = cid, isLoadingAgent = false) }
-                openRemoteConversationByCid(cid, fallbackTitle = "Gemini Agent")
+            val historyRes = webClient.loadAgentHistory(count = 30)
+            historyRes.onSuccess { (cid, turns) ->
+                val resolvedCid = cid ?: _uiState.value.agentConversationId
+                _uiState.update { state ->
+                    state.copy(
+                        agentConversationId = resolvedCid,
+                        agentTurns = turns,
+                        isLoadingAgent = false
+                    )
+                }
+                if (!resolvedCid.isNullOrBlank()) {
+                    webClient.markAgentRead(resolvedCid)
+                }
             }.onFailure { err ->
                 _uiState.update { it.copy(isLoadingAgent = false) }
-                showSnackbar(err.message ?: "Не удалось открыть ленту Agent")
+                showSnackbar(err.message ?: "Не удалось загрузить историю Agent")
             }
         }
+    }
+
+    fun setAgentReplyQuote(quote: String?) {
+        _uiState.update { it.copy(agentReplyQuote = quote?.trim()?.takeIf { q -> q.isNotBlank() }) }
+    }
+
+    fun sendAgentMessage(rawText: String) {
+        val text = rawText.trim()
+        if (text.isBlank() || _uiState.value.isAgentStreaming) return
+        val quote = _uiState.value.agentReplyQuote
+        val effectivePrompt = if (!quote.isNullOrBlank()) {
+            "> $quote
+
+$text"
+        } else {
+            text
+        }
+        val stateNow = _uiState.value
+        val cid = stateNow.agentConversationId
+        val lastTurn = stateNow.agentTurns.lastOrNull()
+        val tempReqId = "local_${System.currentTimeMillis()}"
+        val optimisticTurn = AgentTurn(
+            requestId = tempReqId,
+            conversationId = cid.orEmpty(),
+            userText = text,
+            assistantText = "",
+            quotedText = quote,
+            timestampMs = System.currentTimeMillis(),
+            isStreaming = true
+        )
+        _uiState.update {
+            it.copy(
+                agentTurns = it.agentTurns + optimisticTurn,
+                isAgentStreaming = true,
+                agentStreamingStatus = "Поиск решения",
+                agentReplyQuote = null
+            )
+        }
+        viewModelScope.launch {
+            var latestCid = cid
+            var latestText = ""
+            var latestRcid: String? = null
+            runCatching {
+                val activeModel = _uiState.value.selectedModel
+                webClient.streamGenerate(
+                    prompt = effectivePrompt,
+                    cid = cid,
+                    rid = lastTurn?.requestId?.takeIf { it.startsWith("r_") },
+                    rcid = lastTurn?.responseId?.takeIf { it.startsWith("rc_") },
+                    model = activeModel,
+                    featureMode = 40,
+                    previousTurnCount = _uiState.value.agentTurns.size
+                ).collect { chunk ->
+                    if (!chunk.cid.isNullOrBlank()) latestCid = chunk.cid
+                    if (!chunk.rcid.isNullOrBlank()) latestRcid = chunk.rcid
+                    if (chunk.text.isNotBlank()) latestText = chunk.text
+                    val statusLabel = when {
+                        !chunk.taskStatus.isNullOrBlank() -> chunk.taskStatus
+                        !chunk.thoughts.isNullOrBlank() && latestText.isBlank() -> "Обработка..."
+                        latestText.isBlank() -> "Поиск решения"
+                        else -> null
+                    }
+                    _uiState.update { st ->
+                        st.copy(
+                            agentConversationId = latestCid ?: st.agentConversationId,
+                            agentStreamingStatus = statusLabel,
+                            agentTurns = st.agentTurns.map { turn ->
+                                if (turn.requestId == tempReqId) {
+                                    turn.copy(
+                                        conversationId = latestCid ?: turn.conversationId,
+                                        responseId = latestRcid ?: turn.responseId,
+                                        assistantText = latestText
+                                    )
+                                } else turn
+                            }
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                showSnackbar(err.message ?: "Ошибка отправки в Agent")
+            }
+            _uiState.update { st ->
+                st.copy(
+                    isAgentStreaming = false,
+                    agentStreamingStatus = null,
+                    agentTurns = st.agentTurns.map { turn ->
+                        if (turn.requestId == tempReqId) turn.copy(isStreaming = false) else turn
+                    }
+                )
+            }
+            refreshAgentHistory()
+        }
+    }
+
+    fun refreshConnectors() {
+        if (_uiState.value.isGuestMode) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingConnectors = true) }
+            webClient.listConnectors().onSuccess { list ->
+                _uiState.update { it.copy(connectors = list, isLoadingConnectors = false) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingConnectors = false) }
+                showSnackbar(err.message ?: "Не удалось загрузить коннекторы")
+            }
+        }
+    }
+
+    fun toggleConnector(connector: GeminiConnector, enabled: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { st ->
+                st.copy(connectors = st.connectors.map {
+                    if (it.id == connector.id) it.copy(isInstalled = enabled) else it
+                })
+            }
+            webClient.setConnectorEnabled(connector.id, enabled).onSuccess {
+                showSnackbar(if (enabled) "${connector.name} подключён" else "${connector.name} отключён")
+                refreshConnectors()
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    st.copy(connectors = st.connectors.map {
+                        if (it.id == connector.id) it.copy(isInstalled = !enabled) else it
+                    })
+                }
+                showSnackbar(err.message ?: "Не удалось изменить статус коннектора")
+            }
+        }
+    }
+
+    fun useConnectorInChat(connector: GeminiConnector) {
+        _uiState.update { it.copy(screen = AppScreen.CHAT) }
+        showSnackbar("Упомяните @${connector.name} в сообщении")
     }
 
     fun refreshSkills() {
@@ -1302,6 +1456,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 showSnackbar(err.message ?: "Не удалось загрузить навыки")
             }
         }
+        refreshConnectors()
     }
 
     fun addRecommendedSkill(skillId: String) {
@@ -2168,7 +2323,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         when (current) {
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
             AppScreen.SCHEDULED, AppScreen.SKILLS -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
-            AppScreen.SETTINGS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.SETTINGS, AppScreen.AGENT -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
             AppScreen.NOTEBOOKS -> {
                 if (_uiState.value.selectedNotebook != null) {
                     closeNotebookDetail()

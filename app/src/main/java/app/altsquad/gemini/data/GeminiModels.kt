@@ -159,6 +159,29 @@ data class RecommendedSkill(
 )
 
 @Serializable
+data class AgentTurn(
+    val requestId: String,
+    val conversationId: String,
+    val responseId: String? = null,
+    val userText: String = "",
+    val assistantText: String = "",
+    val quotedText: String? = null,
+    val timestampMs: Long = 0L,
+    val isStreaming: Boolean = false
+)
+
+@Serializable
+data class GeminiConnector(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val iconUrl: String? = null,
+    val category: String = "",
+    val isInstalled: Boolean = false,
+    val requiresOAuth: Boolean = false
+)
+
+@Serializable
 data class ElicitationOption(
     val label: String,
     val query: String

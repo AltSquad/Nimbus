@@ -31,7 +31,8 @@ import app.altsquad.gemini.ui.screens.DebugLogScreen
 import app.altsquad.gemini.ui.screens.NotebooksScreen
 import app.altsquad.gemini.ui.screens.ScheduledActionsScreen
 import app.altsquad.gemini.ui.screens.SettingsScreen
-import app.altsquad.gemini.ui.screens.SkillsScreen
+import app.altsquad.gemini.ui.screens.AgentScreen
+import app.altsquad.gemini.ui.screens.CustomizeChatsScreen
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
@@ -54,7 +55,7 @@ class MainActivity : ComponentActivity() {
             val authenticatedImageClient = remember { viewModel.getAuthenticatedImageClient() }
 
             val canHandleBack = when (uiState.screen) {
-                AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS -> true
+                AppScreen.AGENT, AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS -> true
                 AppScreen.AUTH -> uiState.canNavigateBackFromAuth
                 AppScreen.CHAT -> false
             }
@@ -223,17 +224,37 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
+                            AppScreen.AGENT -> {
+                                AgentScreen(
+                                    turns = uiState.agentTurns,
+                                    recommendedTasks = uiState.recommendedSchedules,
+                                    isLoading = uiState.isLoadingAgent,
+                                    isStreaming = uiState.isAgentStreaming,
+                                    streamingStatus = uiState.agentStreamingStatus,
+                                    replyQuote = uiState.agentReplyQuote,
+                                    onBack = viewModel::navigateBack,
+                                    onRefresh = viewModel::refreshAgentHistory,
+                                    onOpenScheduled = { viewModel.navigateTo(AppScreen.SCHEDULED) },
+                                    onSetReplyQuote = viewModel::setAgentReplyQuote,
+                                    onSendMessage = viewModel::sendAgentMessage
+                                )
+                            }
+
                             AppScreen.SKILLS -> {
-                                SkillsScreen(
+                                CustomizeChatsScreen(
                                     skills = uiState.managedSkills,
                                     recommendedSkills = uiState.recommendedSkills,
-                                    isLoading = uiState.isLoadingSkills,
+                                    connectors = uiState.connectors,
+                                    isLoadingSkills = uiState.isLoadingSkills,
+                                    isLoadingConnectors = uiState.isLoadingConnectors,
                                     isGuestMode = uiState.isGuestMode,
-                                    onNavigateBack = viewModel::navigateBack,
+                                    onBack = viewModel::navigateBack,
                                     onRefresh = viewModel::refreshSkills,
                                     onToggleSkill = viewModel::toggleManagedSkill,
                                     onAddRecommendedSkill = viewModel::addRecommendedSkill,
                                     onDeleteSkill = viewModel::deleteManagedSkill,
+                                    onToggleConnector = viewModel::toggleConnector,
+                                    onUseConnector = viewModel::useConnectorInChat,
                                     onSignIn = viewModel::openAuthForAccountSwitch
                                 )
                             }
@@ -295,7 +316,7 @@ class MainActivity : ComponentActivity() {
     private fun screenDepth(screen: AppScreen): Int = when (screen) {
         AppScreen.AUTH -> 0
         AppScreen.CHAT -> 1
-        AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS, AppScreen.SETTINGS -> 2
+        AppScreen.AGENT, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS, AppScreen.SETTINGS -> 2
         AppScreen.DEBUG -> 3
     }
 }
