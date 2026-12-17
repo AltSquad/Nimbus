@@ -76,7 +76,7 @@ class LocalTtsController(context: Context) {
                     refreshVoices()
                     pendingSpeak?.let { (text, voiceName) ->
                         pendingSpeak = null
-                        speakLocal(text = text, preferredVoiceName = voiceName.ifBlank { pendingVoiceName })
+                        speakLocal(cleaned = text, preferredVoiceName = voiceName.ifBlank { pendingVoiceName })
                     }
                 }
             }
