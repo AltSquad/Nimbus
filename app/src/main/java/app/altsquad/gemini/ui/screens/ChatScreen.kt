@@ -95,6 +95,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -1570,6 +1573,66 @@ fun ChatScreen(
                                 .padding(top = headerClearanceDp)
                                 .zIndex(11f)
                         )
+                    }
+
+                    val showScrollToBottom by remember(listState, activeMessages.size) {
+                        derivedStateOf {
+                            if (activeMessages.isEmpty() || !listState.canScrollForward) {
+                                false
+                            } else {
+                                val layoutInfo = listState.layoutInfo
+                                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
+                                if (lastVisible == null) {
+                                    false
+                                } else {
+                                    val total = layoutInfo.totalItemsCount
+                                    val farFromLastItem = lastVisible.index < total - 1
+                                    val hiddenTailPx = (lastVisible.offset + lastVisible.size) - layoutInfo.viewportEndOffset
+                                    farFromLastItem || hiddenTailPx > 140
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = showScrollToBottom && snackbarHostState.currentSnackbarData == null,
+                        enter = fadeIn(tween(150)) + scaleIn(tween(180), initialScale = 0.85f),
+                        exit = fadeOut(tween(120)) + scaleOut(tween(140), targetScale = 0.85f),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .zIndex(11f)
+                            .padding(bottom = bottomBarClearanceDp + 12.dp)
+                    ) {
+                        Surface(
+                            onClick = {
+                                NimbusHaptics.tap(context)
+                                scope.launch {
+                                    val targetIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                    listState.animateScrollToItem(targetIdx)
+                                    if (listState.canScrollForward) {
+                                        listState.animateScrollBy(20_000f)
+                                    }
+                                }
+                            },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            shadowElevation = 4.dp,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
+                            ),
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowDownward,
+                                    contentDescription = "Вниз чата",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
                     }
 
                     // Centered, clean, non-overlapping swipeable toast right above the composer
