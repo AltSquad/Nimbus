@@ -1,6 +1,7 @@
 package app.altsquad.gemini.ui.screens
 
 import android.content.Intent
+import app.altsquad.gemini.voice.LocalTtsController
 import android.net.Uri
 import android.os.Build
 import android.annotation.SuppressLint
@@ -55,6 +56,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Assistant
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Schedule
@@ -465,6 +467,9 @@ fun SettingsScreen(
                     },
                     onVoiceAutoSendChange = { enabled ->
                         viewModel.updateSettings { it.copy(voiceAutoSend = enabled) }
+                    },
+                    onTtsVoiceNameChange = { voiceName ->
+                        viewModel.updateSettings { it.copy(ttsVoiceName = voiceName) }
                     }
                 )
 
@@ -1949,9 +1954,18 @@ private fun GeminiActivitySubPage(
 private fun VoiceAssistantSubPage(
     settings: AppSettings,
     onVoiceLanguageChange: (String) -> Unit,
-    onVoiceAutoSendChange: (Boolean) -> Unit
+    onVoiceAutoSendChange: (Boolean) -> Unit,
+    onTtsVoiceNameChange: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val ttsController = remember(context) { LocalTtsController(context) }
+    val localVoices by ttsController.availableVoices.collectAsState()
+    LaunchedEffect(settings.voiceLanguage) {
+        ttsController.refreshVoices(settings.voiceLanguage)
+    }
+    DisposableEffect(ttsController) {
+        onDispose { ttsController.destroy() }
+    }
     val languageOptions = listOf(
         "auto" to "Авто",
         "ru-RU" to "Русский",
@@ -1999,6 +2013,45 @@ private fun VoiceAssistantSubPage(
                 checked = settings.voiceAutoSend,
                 onCheckedChange = onVoiceAutoSendChange
             )
+        }
+
+        SettingsGroup(title = "Голос ответа (локальный TTS)") {
+            val allOptions = listOf("" to "Авто (лучший локальный)") + localVoices.map { it.name to it.displayName }
+            allOptions.forEachIndexed { idx, (voiceId, label) ->
+                val pos = when {
+                    allOptions.size == 1 -> SegmentedPosition.SINGLE
+                    idx == 0 -> SegmentedPosition.FIRST
+                    idx == allOptions.lastIndex -> SegmentedPosition.LAST
+                    else -> SegmentedPosition.MIDDLE
+                }
+                val selected = settings.ttsVoiceName == voiceId
+                SettingsActionCard(
+                    position = pos,
+                    icon = Icons.Rounded.RecordVoiceOver,
+                    title = label,
+                    subtitle = if (voiceId.isEmpty()) "Выбирает офлайн-голос устройства с максимальным качеством" else if (selected) "Выбран для озвучки ответов" else "Нажмите, чтобы выбрать",
+                    trailing = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = {
+                                    onTtsVoiceNameChange(voiceId)
+                                    ttsController.speak("Привет! Я Nimbus, говорю локально.", voiceId, settings.voiceLanguage)
+                                }
+                            ) {
+                                Text("Тест")
+                            }
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Выбрано",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    },
+                    onClick = { onTtsVoiceNameChange(voiceId) }
+                )
+            }
         }
 
         SettingsGroup(title = "Системный ассистент") {
