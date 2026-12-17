@@ -305,8 +305,7 @@ fun GeminiComposer(
         } else {
             val validPrefix = atIdx == 0 || text[atIdx - 1].isWhitespace()
             val afterAt = text.substring(atIdx + 1)
-            if (validPrefix && !afterAt.contains(' ') && !afterAt.contains('
-')) {
+            if (validPrefix && !afterAt.contains(' ') && !afterAt.contains('\n')) {
                 atIdx to afterAt
             } else {
                 null
