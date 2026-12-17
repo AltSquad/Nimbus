@@ -533,8 +533,8 @@ private fun MainSettingsList(
                 icon = Icons.Rounded.Extension,
                 badgeBg = PastelBadges.InstructionsGemsBg,
                 badgeFg = PastelBadges.InstructionsGemsFg,
-                title = "Навыки (Skills)",
-                subtitle = "Мои и рекомендуемые навыки Gemini",
+                title = "Настройка чатов",
+                subtitle = "Коннекторы, навыки и поиск инструментов",
                 onClick = onOpenSkills
             )
             PastelSettingsRow(
