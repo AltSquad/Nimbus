@@ -443,10 +443,6 @@ fun AssistantOverlayContent(
                             showAttachSheet = false
                             onLaunchMain(inputText, selectedToolMode, "pick_drive", false)
                         },
-                        onOpenNotebooks = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "open_notebooks", false)
-                        },
                         onOpenMaps = {
                             showAttachSheet = false
                             onLaunchMain(inputText, selectedToolMode, "open_maps", false)

@@ -350,7 +350,6 @@ fun ChatScreen(
     var drawerSearch by rememberSaveable { mutableStateOf("") }
     var showModelMenu by remember { mutableStateOf(false) }
     var showAccountSheet by remember { mutableStateOf(false) }
-    var showNotebooksSheet by remember { mutableStateOf(false) }
     var showLibrarySheet by remember { mutableStateOf(false) }
     var showMapPickerDialog by remember { mutableStateOf(false) }
     var showVideosSheet by remember { mutableStateOf(false) }
@@ -660,27 +659,6 @@ fun ChatScreen(
         )
     }
 
-    if (showNotebooksSheet) {
-        NotebooksSheet(
-            notebooks = uiState.notebooks,
-            isLoading = uiState.isLoadingNotebooks,
-            isGuestMode = uiState.isGuestMode,
-            onDismiss = { showNotebooksSheet = false },
-            onRefresh = onRefreshNotebooks,
-            onCreateNotebook = onCreateNotebook,
-            onOpenNotebook = { notebook ->
-                showNotebooksSheet = false
-                if (notebook.url.isNotBlank()) {
-                    activeBrowserUrl = notebook.url
-                }
-            },
-            onSignIn = {
-                showNotebooksSheet = false
-                onAddAccount()
-            }
-        )
-    }
-
     if (showMapPickerDialog && uiState.settings.mapsEnabled) {
         MapPlacePickerDialog(
             onDismiss = { showMapPickerDialog = false },
@@ -801,11 +779,6 @@ fun ChatScreen(
                     scope.launch { drawerState.close() }
                     showVideosSheet = true
                             onRefreshLibrary()
-                },
-                onOpenNotebooks = {
-                    scope.launch { drawerState.close() }
-                    showNotebooksSheet = true
-                    onRefreshNotebooks()
                 },
                 onOpenSettings = {
                     scope.launch { drawerState.close() }
@@ -1020,10 +993,6 @@ fun ChatScreen(
                         },
                         onAttachCode = {
                             showAttachCodeDialog = true
-                        },
-                        onOpenNotebooks = {
-                            showNotebooksSheet = true
-                            onRefreshNotebooks()
                         },
                         mapsEnabled = uiState.settings.mapsEnabled,
                         onOpenMaps = {
@@ -3268,7 +3237,6 @@ private fun ChatNavigationDrawerContent(
     onAddAccount: () -> Unit,
     onOpenLibrary: () -> Unit,
     onOpenVideos: () -> Unit,
-    onOpenNotebooks: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     var searchVisible by rememberSaveable { mutableStateOf(false) }
@@ -3402,35 +3370,6 @@ private fun ChatNavigationDrawerContent(
                     onClick = onOpenSettings
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .clickable(onClick = onOpenNotebooks)
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Book,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = "Блокноты",
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.ChevronRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
 
                 if (isGuestMode) {
                     Spacer(modifier = Modifier.height(6.dp))

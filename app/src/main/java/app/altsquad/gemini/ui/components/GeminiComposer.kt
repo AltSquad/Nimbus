@@ -939,14 +939,6 @@ fun NimbusAttachSheetContent(
                     modifier = Modifier.width(108.dp).height(104.dp)
                 )
             }
-            item {
-                AttachSquircleTile(
-                    icon = Icons.Outlined.Book,
-                    label = "Блокноты",
-                    onClick = onOpenNotebooks,
-                    modifier = Modifier.width(108.dp).height(104.dp)
-                )
-            }
             if (mapsEnabled) {
                 item {
                     AttachSquircleTile(
