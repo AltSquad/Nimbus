@@ -100,6 +100,8 @@ import app.altsquad.gemini.data.GeminiConnector
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.RecommendedSchedule
 import app.altsquad.gemini.data.RecommendedSkill
+import app.altsquad.gemini.ui.components.Hero3DBadge
+import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import coil.compose.AsyncImage
 import java.text.SimpleDateFormat
@@ -176,21 +178,20 @@ fun AgentScreen(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { showOverlay = true }
-                            .padding(vertical = 4.dp),
+                            .padding(vertical = 2.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "Gemini Agent",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .rotate(if (isStreaming || isLoading) starRotation else 0f)
-                                .scale(if (isStreaming || isLoading) starPulse else 1f)
+                        Hero3DBadge(
+                            modifier = Modifier.size(56.dp),
+                            modelAssetPath = "models/gemini_star.binobj",
+                            isActiveSpin = isStreaming || isLoading,
+                            onTap = { showOverlay = true }
                         )
                         Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { showOverlay = true }
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
@@ -352,11 +353,10 @@ fun AgentScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(44.dp)
+                        Hero3DBadge(
+                            modifier = Modifier.size(116.dp),
+                            modelAssetPath = "models/gemini_star.binobj",
+                            isActiveSpin = isStreaming || isLoading
                         )
                         Text(
                             text = "Gemini Agent",
@@ -382,7 +382,8 @@ fun AgentScreen(
                     items(turns, key = { it.requestId }) { turn ->
                         AgentTurnBubbles(
                             turn = turn,
-                            onMessageClick = { msg -> selectedMessageForActions = msg }
+                            onMessageClick = { msg -> selectedMessageForActions = msg },
+                            onQuoteSelected = onSetReplyQuote
                         )
                     }
                 }
@@ -423,11 +424,10 @@ fun AgentScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(48.dp)
+                        Hero3DBadge(
+                            modifier = Modifier.size(124.dp),
+                            modelAssetPath = "models/gemini_star.binobj",
+                            isActiveSpin = isStreaming || isLoading
                         )
                         Text(
                             text = "Gemini",
@@ -557,7 +557,8 @@ fun AgentScreen(
 @Composable
 private fun AgentTurnBubbles(
     turn: AgentTurn,
-    onMessageClick: (String) -> Unit
+    onMessageClick: (String) -> Unit,
+    onQuoteSelected: (String) -> Unit
 ) {
     val timeText = remember(turn.timestampMs) {
         if (turn.timestampMs > 0L) {
@@ -624,39 +625,71 @@ private fun AgentTurnBubbles(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.CenterStart
             ) {
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .widthIn(max = 320.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .clickable(enabled = turn.assistantText.isNotBlank()) {
-                            onMessageClick(turn.assistantText)
-                        }
+                Column(
+                    modifier = Modifier.widthIn(max = 336.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (turn.assistantText.isBlank() && turn.isStreaming) {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (turn.assistantText.isBlank() && turn.isStreaming) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Думает...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            MarkdownRenderer(
+                                content = turn.assistantText,
+                                onQuoteSelected = onQuoteSelected,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                            )
+                        }
+                    }
+                    if (turn.assistantText.isNotBlank() && !turn.isStreaming) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(start = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Text(
-                                text = "Думает...",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onMessageClick(turn.assistantText) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Reply,
+                                        contentDescription = "Ответить",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Ответить",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
-                    } else {
-                        Text(
-                            text = turn.assistantText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                        )
                     }
                 }
             }
