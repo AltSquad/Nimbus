@@ -266,7 +266,7 @@ internal object GeminiFrameParser {
         )
     }
 
-    fun parseCandidate(candidate: JsonArray, parentCid: String? = null): ParsedCandidate {
+    fun parseCandidate(candidate: JsonArray, parentCid: String? = null, extraTurnContext: JsonElement? = null): ParsedCandidate {
         val rcid = candidate.strAt(0)?.takeIf { it.isNotBlank() }
 
         var rawText = candidate.arrAt(1)?.strAt(0).orEmpty()
@@ -315,6 +315,7 @@ internal object GeminiFrameParser {
             extractCanvasArtifact(
                 richContent = richContent,
                 candidate = candidate,
+                extraTurnContext = extraTurnContext,
                 rawText = rawText,
                 cleanedText = resolvedText,
                 thoughts = thoughts
@@ -1321,6 +1322,7 @@ internal object GeminiFrameParser {
     private fun extractCanvasArtifact(
         richContent: JsonElement?,
         candidate: JsonArray?,
+        extraTurnContext: JsonElement? = null,
         rawText: String,
         cleanedText: String,
         thoughts: String?
@@ -1355,7 +1357,7 @@ internal object GeminiFrameParser {
             }
 
             for (index in candidate.indices) {
-                if (index == 0 || index == 1 || index == 12 || index == 22 || index == 23 || index == 37) {
+                if (index == 0 || index == 1 || index == 12 || index == 23 || index == 37) {
                     continue
                 }
                 val slot = candidate.getOrNull(index) ?: continue
@@ -1368,11 +1370,19 @@ internal object GeminiFrameParser {
             }
         }
 
+        if (extraTurnContext != null && extraTurnContext !is JsonNull) {
+            findImmersiveArtifactInJson(
+                element = extraTurnContext,
+                excludedTexts = excludedTexts,
+                allowMarkdownDocument = hasImmersiveHint
+            )?.let { return it }
+        }
+
         var bestBlock: Pair<String, String>? = null
         for (match in CODE_FENCE_REGEX.findAll(cleanedText)) {
             val lang = match.groupValues.getOrNull(1)?.trim().orEmpty()
             val code = match.groupValues.getOrNull(2)?.trim().orEmpty()
-            val minLen = if (hasImmersiveHint) 80 else 200
+            val minLen = if (hasImmersiveHint) 40 else 120
             if (code.length > minLen) {
                 val isWebOrRichCode = lang.equals("html", ignoreCase = true) ||
                     lang.equals("htm", ignoreCase = true) ||

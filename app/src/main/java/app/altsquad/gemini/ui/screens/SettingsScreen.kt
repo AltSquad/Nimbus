@@ -106,6 +106,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -652,6 +653,40 @@ private fun AccountSubPage(
     onEnterGuestMode: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    var pendingDeleteAccount by remember { mutableStateOf<app.altsquad.gemini.data.SavedAccount?>(null) }
+    pendingDeleteAccount?.let { accToDelete ->
+        var secondsLeft by remember(accToDelete.id) { mutableIntStateOf(5) }
+        LaunchedEffect(accToDelete.id) {
+            while (secondsLeft > 0) {
+                kotlinx.coroutines.delay(1000)
+                secondsLeft -= 1
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteAccount = null },
+            title = { Text("Удалить аккаунт?") },
+            text = { Text("Аккаунт ${accToDelete.label} будет удалён из Nimbus.") },
+            confirmButton = {
+                TextButton(
+                    enabled = secondsLeft == 0,
+                    onClick = {
+                        val targetId = accToDelete.id
+                        pendingDeleteAccount = null
+                        onRemoveAccount(targetId)
+                    }
+                ) {
+                    Text(
+                        text = if (secondsLeft > 0) "Удалить (${secondsLeft}с)" else "Удалить",
+                        color = if (secondsLeft == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteAccount = null }) { Text("Отмена") }
+            }
+        )
+    }
+
     var showSignOutDialog by remember { mutableStateOf(false) }
     val planBadgeText = when {
         uiState.isGuestMode -> "Гость"
@@ -843,7 +878,7 @@ private fun AccountSubPage(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (isActive) "Активный аккаунт" else "Нажмите для переключения",
+                                    text = if (isActive) "Активный • Удержите для удаления" else "Нажмите для входа • Удержите для удаления",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (isActive) {
                                         MaterialTheme.colorScheme.primary
@@ -860,17 +895,7 @@ private fun AccountSubPage(
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
-                            IconButton(
-                                onClick = { onRemoveAccount(acc.id) },
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Удалить аккаунт",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
+
                         }
                     }
                 }

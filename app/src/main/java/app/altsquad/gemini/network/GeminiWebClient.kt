@@ -974,7 +974,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val candidates = turn.arrAt(3)?.arrAt(0)
                 val firstCandidate = candidates?.arrAt(0)
                 if (firstCandidate != null) {
-                    val parsed = GeminiFrameParser.parseCandidate(firstCandidate, parentCid = cid)
+                    val parsed = GeminiFrameParser.parseCandidate(firstCandidate, parentCid = cid, extraTurnContext = turn)
                     if (parsed.text.isNotEmpty() ||
                         parsed.generatedImages.isNotEmpty() ||
                         parsed.generatedVideos.isNotEmpty() ||
