@@ -39,7 +39,13 @@ import kotlin.concurrent.withLock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 @Suppress("UNUSED_PARAMETER")
 @Composable
@@ -54,6 +60,7 @@ fun Hero3DBadge(
     outlineColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     modelAssetPath: String = "models/nimbus_logo.binobj",
     isActiveSpin: Boolean = false,
+    enableSquishPhysics: Boolean = modelAssetPath.contains("gemini_star"),
     onTap: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -75,8 +82,8 @@ fun Hero3DBadge(
         else -> surfaceColor
     }
 
-    val badgeView = remember(context, modelAssetPath) {
-        Hero3DTextureView(context, modelAssetPath).apply {
+    val badgeView = remember(context, modelAssetPath, enableSquishPhysics) {
+        Hero3DTextureView(context, modelAssetPath, enableSquishPhysics).apply {
             setColors(
                 effectivePrimary,
                 effectiveSecondary,
@@ -128,18 +135,27 @@ fun Hero3DBadge(
 @SuppressLint("ViewConstructor")
 private class Hero3DTextureView(
     context: Context,
-    modelAssetPath: String = "models/nimbus_logo.binobj"
+    modelAssetPath: String = "models/nimbus_logo.binobj",
+    private val squishPhysicsEnabled: Boolean = false
 ) :
     TextureView(context),
     TextureView.SurfaceTextureListener,
     SensorEventListener {
 
-    private val renderer = Nimbus3DRenderer(context.applicationContext, modelAssetPath)
+    private enum class DragMode { NONE, PENDING, SPIN, GRAB }
+
+    private val renderer = Nimbus3DRenderer(
+        context = context.applicationContext,
+        modelAssetPath = modelAssetPath,
+        squishEnabled = squishPhysicsEnabled
+    )
     private var onTapCallback: (() -> Unit)? = null
     private var downX = 0f
     private var downY = 0f
     private var downTimeNs = 0L
     private var maxMoveSq = 0f
+    private var dragMode = DragMode.NONE
+
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val tiltSensor: Sensor? =
         sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
@@ -272,6 +288,7 @@ private class Hero3DTextureView(
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
                 isDragging = true
+                dragMode = if (squishPhysicsEnabled) DragMode.PENDING else DragMode.SPIN
                 downX = event.x
                 downY = event.y
                 downTimeNs = System.nanoTime()
@@ -299,12 +316,34 @@ private class Hero3DTextureView(
                     lastTouchY = event.y
                     lastTouchTimeNs = now
 
-                    val scale = 0.42f
-                    val dYaw = dx * scale
-                    val dPitch = dy * scale
-                    velocityX = dYaw / dtSec
-                    velocityY = dPitch / dtSec
-                    renderer.addTouchDrag(dYaw, dPitch)
+                    if (dragMode == DragMode.PENDING) {
+                        val slopPx = (6f * resources.displayMetrics.density).coerceAtLeast(8f)
+                        if (moveSq >= slopPx * slopPx) {
+                            val heldMs = (now - downTimeNs) / 1_000_000L
+                            dragMode = if (heldMs >= 115L) {
+                                renderer.beginSquishGrab()
+                                DragMode.GRAB
+                            } else {
+                                DragMode.SPIN
+                            }
+                        }
+                    }
+
+                    if (dragMode == DragMode.GRAB) {
+                        val bodyRadius = (min(width, height) * 0.42f).coerceAtLeast(24f)
+                        val cx = width * 0.5f
+                        val cy = height * 0.5f
+                        val normPullX = (event.x - cx) / bodyRadius
+                        val normPullY = -(event.y - cy) / bodyRadius
+                        renderer.updateSquishGrab(normPullX, normPullY)
+                    } else if (dragMode == DragMode.SPIN) {
+                        val scale = 0.44f
+                        val dYaw = dx * scale
+                        val dPitch = dy * scale
+                        velocityX = dYaw / dtSec
+                        velocityY = dPitch / dtSec
+                        renderer.addTouchDrag(dYaw, dPitch)
+                    }
                 }
                 return true
             }
@@ -313,16 +352,27 @@ private class Hero3DTextureView(
                 parent?.requestDisallowInterceptTouchEvent(false)
                 if (isDragging) {
                     isDragging = false
+                    val finishedMode = dragMode
+                    dragMode = DragMode.NONE
                     val elapsedMs = (System.nanoTime() - downTimeNs) / 1_000_000L
                     val isTap = event.actionMasked == MotionEvent.ACTION_UP &&
                         maxMoveSq < 400f && elapsedMs < 260L
+                    if (finishedMode == DragMode.GRAB) {
+                        renderer.endSquishGrab()
+                    }
                     if (isTap) {
-                        renderer.releaseTouchDrag(flingYawVel = 180f, flingPitchVel = 0f)
+                        if (squishPhysicsEnabled) {
+                            renderer.triggerSquishHop()
+                        } else {
+                            renderer.releaseTouchDrag(flingYawVel = 180f, flingPitchVel = 0f)
+                        }
                         onTapCallback?.invoke()
+                    } else if (finishedMode == DragMode.GRAB) {
+                        renderer.releaseTouchDrag(flingYawVel = 0f, flingPitchVel = 0f)
                     } else {
                         renderer.releaseTouchDrag(
-                            flingYawVel = velocityX.coerceIn(-420f, 420f),
-                            flingPitchVel = velocityY.coerceIn(-260f, 260f)
+                            flingYawVel = velocityX.coerceIn(-460f, 460f),
+                            flingPitchVel = velocityY.coerceIn(-280f, 280f)
                         )
                     }
                 }
@@ -554,7 +604,8 @@ private class Hero3DTextureView(
 
 private class Nimbus3DRenderer(
     private val context: Context,
-    private val modelAssetPath: String = MODEL_ASSET_PATH
+    private val modelAssetPath: String = MODEL_ASSET_PATH,
+    private val squishEnabled: Boolean = false
 ) {
     @Volatile
     private var activeSpinEnabled = false
@@ -567,8 +618,8 @@ private class Nimbus3DRenderer(
 
     private val projectionMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
+    private val vpMatrix = FloatArray(16)
     private val worldMatrix = FloatArray(16)
-    private val mvpMatrix = FloatArray(16)
 
     private var program = 0
     private var vboId = 0
@@ -579,8 +630,13 @@ private class Nimbus3DRenderer(
     private var aPositionLoc = -1
     private var aNormalLoc = -1
     private var aTexCoordLoc = -1
-    private var uMvpMatrixLoc = -1
+    private var uVpMatrixLoc = -1
     private var uWorldMatrixLoc = -1
+    private var uWhipLocalLoc = -1
+    private var uWhipBendLoc = -1
+    private var uPullStretchLoc = -1
+    private var uSpinStretchLoc = -1
+    private var uThinkWaveLoc = -1
     private var uNormalMapLoc = -1
     private var uColor1Loc = -1
     private var uColor2Loc = -1
@@ -614,13 +670,45 @@ private class Nimbus3DRenderer(
     private var sensorYawVel = 0f
     private var sensorPitchVel = 0f
 
-    // Interactive touch-drag spring state
+    // Interactive touch-drag & Google Squish physics state
     private val touchLock = Any()
     private var touchDragging = false
     private var touchYaw = 0f
     private var touchPitch = 0f
     private var touchYawVel = 0f
     private var touchPitchVel = 0f
+
+    // Squish Grab-Pull spring (ported from Google squishCore Kn class)
+    private var grabHeld = false
+    private var grabTargetPullX = 0f
+    private var grabTargetPullY = 0f
+    private var grabTargetYaw = 0f
+    private var grabTargetPitch = 0f
+    private var pullX = 0f
+    private var pullY = 0f
+    private var velPullX = 0f
+    private var velPullY = 0f
+    private var pullAxisX = 1f
+    private var pullAxisY = 0f
+
+    // Squish Soft-Body Rotational Lag & Limb Whip (ported from squishCore ci.step)
+    private var jPrevYawRad = 0f
+    private var jLag = 0f
+    private var jLagVel = 0f
+    private var jSq = 0f
+    private var jSqVel = 0f
+    private var jBendC2 = 0f
+    private var jBendC2Vel = 0f
+    private var jBendC3 = 0f
+    private var jBendC3Vel = 0f
+
+    // Squish Tap-Hop gesture (ported from squishCore actPop / single_hop)
+    private var hopActive = false
+    private var hopTime = 0f
+
+    // Squish Thinking Surge Wave (ported from squishCore applyThinkingPulseBend)
+    private var thinkWaveW = 0f
+    private var thinkWavePhi = 0f
 
     // Animation timing
     @Volatile private var lastFrameNs = 0L
@@ -672,10 +760,57 @@ private class Nimbus3DRenderer(
         }
     }
 
+    fun beginSquishGrab() {
+        synchronized(touchLock) {
+            grabHeld = true
+            grabTargetPullX = 0f
+            grabTargetPullY = 0f
+            grabTargetYaw = touchYaw
+            grabTargetPitch = touchPitch
+        }
+    }
+
+    fun updateSquishGrab(normX: Float, normY: Float) {
+        synchronized(touchLock) {
+            val mag = hypot(normX, normY)
+            // Exact Google Kn.updateHeld tanh saturation
+            val sat = if (mag > 1e-5f) {
+                min(min(0.88f, mag * 0.72f), 1.35f * tanh(mag * 0.68f))
+            } else {
+                0f
+            }
+            grabTargetPullX = if (mag > 1e-5f) (normX / mag) * sat else 0f
+            grabTargetPullY = if (mag > 1e-5f) (normY / mag) * sat else 0f
+            grabTargetYaw = 34f * tanh(normX * 0.75f)
+            grabTargetPitch = -22f * tanh(normY * 0.65f)
+        }
+    }
+
+    fun endSquishGrab() {
+        synchronized(touchLock) {
+            grabHeld = false
+            grabTargetPullX = 0f
+            grabTargetPullY = 0f
+            velPullX = velPullX.coerceIn(-14f, 14f)
+            velPullY = velPullY.coerceIn(-14f, 14f)
+        }
+    }
+
+    fun triggerSquishHop() {
+        synchronized(touchLock) {
+            touchDragging = false
+            grabHeld = false
+            hopActive = true
+            hopTime = 0f
+            touchYawVel = 240f
+            touchPitchVel = -36f
+        }
+    }
+
     fun releaseTouchDrag(flingYawVel: Float, flingPitchVel: Float) {
         synchronized(touchLock) {
             touchDragging = false
-            touchYawVel = flingYawVel * 0.45f
+            touchYawVel = flingYawVel * 0.48f
             touchPitchVel = flingPitchVel * 0.35f
         }
     }
@@ -706,7 +841,8 @@ private class Nimbus3DRenderer(
         if (width <= 0 || height <= 0) return
         GLES20.glViewport(0, 0, width, height)
         val aspect = width.toFloat() / height.toFloat()
-        cameraZ = if (aspect < 1f) 3.55f / aspect else 3.55f
+        val baseCamZ = if (squishEnabled) 3.72f else 3.55f
+        cameraZ = if (aspect < 1f) baseCamZ / aspect else baseCamZ
         Matrix.perspectiveM(projectionMatrix, 0, 38f, aspect, 0.5f, 20f)
     }
 
@@ -739,38 +875,128 @@ private class Nimbus3DRenderer(
             sensorPitch += sensorPitchVel * dt
         }
 
-        // Spring return on interactive touch drag
+        // Interactive touch drag + Google Squish grab-pull spring
         val currentTouchYaw: Float
         val currentTouchPitch: Float
+        val currentTouchYawVel: Float
+        var hopLiftY = 0f
+        var hopSquash = 0f
+        var hopRoll = 0f
+        var hopBendC2Y = 0f
+
         synchronized(touchLock) {
-            if (!touchDragging) {
-                val stiffness = 36f
-                val damping = 8.2f
-                val ay = (-touchYaw) * stiffness - touchYawVel * damping
-                val ap = (-touchPitch) * stiffness - touchPitchVel * damping
-                touchYawVel += ay * dt
-                touchPitchVel += ap * dt
-                touchYaw += touchYawVel * dt
-                touchPitch += touchPitchVel * dt
-                if (abs(touchYaw) < 0.02f && abs(touchYawVel) < 0.05f) {
-                    touchYaw = 0f
-                    touchYawVel = 0f
+            if (grabHeld) {
+                val follow = 1f - exp(-28f * dt)
+                val prevPx = pullX
+                val prevPy = pullY
+                pullX += (grabTargetPullX - pullX) * follow
+                pullY += (grabTargetPullY - pullY) * follow
+                velPullX = velPullX * 0.65f + ((pullX - prevPx) / dt) * 0.35f
+                velPullY = velPullY * 0.65f + ((pullY - prevPy) / dt) * 0.35f
+                touchYaw += (grabTargetYaw - touchYaw) * follow
+                touchPitch += (grabTargetPitch - touchPitch) * follow
+            } else {
+                // Elastic gummy snap-back spring (Google squishCore Bn=13.8, Vn=0.56)
+                val pullOmega = 13.8f
+                val pullZeta = 0.56f
+                val axP = pullOmega * pullOmega * (-pullX) - 2f * pullZeta * pullOmega * velPullX
+                val ayP = pullOmega * pullOmega * (-pullY) - 2f * pullZeta * pullOmega * velPullY
+                velPullX += axP * dt
+                velPullY += ayP * dt
+                pullX = (pullX + velPullX * dt).coerceIn(-1.25f, 1.25f)
+                pullY = (pullY + velPullY * dt).coerceIn(-1.25f, 1.25f)
+                if (abs(pullX) < 1e-4f && abs(velPullX) < 1e-3f) {
+                    pullX = 0f
+                    velPullX = 0f
                 }
-                if (abs(touchPitch) < 0.02f && abs(touchPitchVel) < 0.05f) {
-                    touchPitch = 0f
-                    touchPitchVel = 0f
+                if (abs(pullY) < 1e-4f && abs(velPullY) < 1e-3f) {
+                    pullY = 0f
+                    velPullY = 0f
+                }
+
+                if (!touchDragging) {
+                    val stiffness = if (squishEnabled) 42f else 36f
+                    val damping = if (squishEnabled) 7.4f else 8.2f
+                    val ay = (-touchYaw) * stiffness - touchYawVel * damping
+                    val ap = (-touchPitch) * stiffness - touchPitchVel * damping
+                    touchYawVel += ay * dt
+                    touchPitchVel += ap * dt
+                    touchYaw += touchYawVel * dt
+                    touchPitch += touchPitchVel * dt
+                    if (abs(touchYaw) < 0.02f && abs(touchYawVel) < 0.05f) {
+                        touchYaw = 0f
+                        touchYawVel = 0f
+                    }
+                    if (abs(touchPitch) < 0.02f && abs(touchPitchVel) < 0.05f) {
+                        touchPitch = 0f
+                        touchPitchVel = 0f
+                    }
                 }
             }
+
+            val pullMag = hypot(pullX, pullY)
+            if (pullMag > 1e-4f) {
+                pullAxisX = pullX / pullMag
+                pullAxisY = pullY / pullMag
+            }
+
+            if (hopActive) {
+                hopTime += dt
+                val dur = 0.68f
+                if (hopTime >= dur) {
+                    hopActive = false
+                    hopTime = 0f
+                } else {
+                    val u = hopTime / dur
+                    if (u < 0.16f) {
+                        val c = sin((u / 0.16f) * PI.toFloat())
+                        hopLiftY = -0.05f * c
+                        hopSquash = -0.11f * c
+                        hopBendC2Y = 0.12f * c
+                    } else if (u < 0.62f) {
+                        val h = (u - 0.16f) / 0.46f
+                        val arc = sin(h * PI.toFloat())
+                        hopLiftY = 0.18f * arc
+                        hopSquash = 0.12f * sin(h * PI.toFloat() * 2f)
+                        hopRoll = 7.5f * sin(h * PI.toFloat())
+                        hopBendC2Y = -0.14f * cos(h * PI.toFloat())
+                    } else {
+                        val l = (u - 0.62f) / 0.38f
+                        val damp = exp(-4.8f * l) * cos(l * PI.toFloat() * 2.5f)
+                        hopSquash = -0.09f * damp
+                        hopBendC2Y = 0.08f * damp
+                    }
+                }
+            }
+
             currentTouchYaw = touchYaw
             currentTouchPitch = touchPitch
+            currentTouchYawVel = touchYawVel
         }
 
-        // Gentle idle floating sway
-        val idleYaw = sin(elapsedSec * 1.15f) * 6.5f
-        val idlePitch = cos(elapsedSec * 0.85f) * 3.8f
-        val idleBobY = sin(elapsedSec * 1.45f) * 0.045f
+        // Gentle idle floating sway (matching Google idleBob harmonics)
+        val idleYaw = if (squishEnabled) {
+            sin(elapsedSec * 0.62f) * 8.5f + sin(elapsedSec * 1.21f + 1.0f) * 2.5f
+        } else {
+            sin(elapsedSec * 1.15f) * 6.5f
+        }
+        val idlePitch = if (squishEnabled) {
+            sin(elapsedSec * 0.51f + 0.7f) * 5.8f + sin(elapsedSec * 1.05f + 2.1f) * 1.6f
+        } else {
+            cos(elapsedSec * 0.85f) * 3.8f
+        }
+        val idleRoll = if (squishEnabled) {
+            sin(elapsedSec * 0.44f + 1.9f) * 2.8f + hopRoll
+        } else {
+            0f
+        }
+        val idleBobY = if (squishEnabled) {
+            (sin(elapsedSec * 1.9f) * 0.036f + sin(elapsedSec * 0.73f + 1.3f) * 0.015f) + hopLiftY
+        } else {
+            sin(elapsedSec * 1.45f) * 0.045f
+        }
 
-        val targetSpinSpeed = if (activeSpinEnabled) 210f else 0f
+        val targetSpinSpeed = if (activeSpinEnabled) 185f else 0f
         activeSpinSpeed += (targetSpinSpeed - activeSpinSpeed) * (dt * 4.5f).coerceAtMost(1f)
         if (activeSpinSpeed > 0.5f) {
             activeSpinAngle = (activeSpinAngle + activeSpinSpeed * dt) % 360f
@@ -783,17 +1009,94 @@ private class Nimbus3DRenderer(
         val totalYaw = sensorYaw + currentTouchYaw + idleYaw + activeSpinAngle
         val totalPitch = (sensorPitch + currentTouchPitch + idlePitch).coerceIn(-75f, 75f)
 
+        // Compute Google Squish soft-body deformation uniforms
+        var whipSx = 1f
+        var whipSy = 1f
+        var whipTwistY = 0f
+        var whipZCup = 0f
+        var whipC2 = 0f
+        var whipC3 = 0f
+        var whipC2Y = 0f
+        var pullLen = 0f
+        var spinSx = 1f
+        var spinSy = 1f
+        var spinSz = 1f
+        var thinkBendAmp = 0f
+        var thinkZShift = 0f
+        var thinkCurl = 0f
+
+        if (squishEnabled) {
+            val yawRad = totalYaw * (PI.toFloat() / 180f)
+            var dYaw = yawRad - jPrevYawRad
+            if (abs(dYaw) > 1.35f) {
+                jLag += Math.round(dYaw / PI.toFloat()) * PI.toFloat()
+            }
+            jPrevYawRad = yawRad
+
+            // Soft-body rotational lag & limb whip springs
+            val lagOmega = 11.5f
+            val lagZeta = 0.44f
+            val aLag = lagOmega * lagOmega * (yawRad - jLag) - 2f * lagZeta * lagOmega * jLagVel
+            jLagVel += aLag * dt
+            jLag += jLagVel * dt
+
+            val targetSq = (hopSquash + (abs(jLagVel) * 0.012f).coerceAtMost(0.05f)).coerceIn(-0.14f, 0.14f)
+            val sqOmega = 12.5f
+            val sqZeta = 0.48f
+            val aSq = sqOmega * sqOmega * (targetSq - jSq) - 2f * sqZeta * sqOmega * jSqVel
+            jSqVel += aSq * dt
+            jSq += jSqVel * dt
+
+            val targetC2 = (-0.12f * tanh(jLagVel * 0.16f)).coerceIn(-0.18f, 0.18f)
+            val targetC3 = (0.14f * tanh((yawRad - jLag) * 0.85f)).coerceIn(-0.16f, 0.16f)
+            val bOmega = 10.5f
+            val bZeta = 0.46f
+            jBendC2Vel += (bOmega * bOmega * (targetC2 - jBendC2) - 2f * bZeta * bOmega * jBendC2Vel) * dt
+            jBendC2 += jBendC2Vel * dt
+            jBendC3Vel += (bOmega * bOmega * (targetC3 - jBendC3) - 2f * bZeta * bOmega * jBendC3Vel) * dt
+            jBendC3 += jBendC3Vel * dt
+
+            whipSy = (1f + jSq).coerceIn(0.84f, 1.18f)
+            whipSx = (1f / sqrt(max(whipSy, 0.5f))).coerceIn(0.84f, 1.18f)
+            whipTwistY = (0.34f * tanh((jLag - yawRad) * 0.65f))
+            whipZCup = (-0.16f * tanh(abs(jLagVel) * 0.14f))
+            whipC2 = jBendC2
+            whipC3 = jBendC3
+            whipC2Y = hopBendC2Y
+
+            pullLen = (pullX * pullAxisX + pullY * pullAxisY).coerceIn(-1.25f, 1.25f)
+
+            val spinRateRad = abs(currentTouchYawVel + activeSpinSpeed) * (PI.toFloat() / 180f)
+            val stretchAmt = (0.09f * tanh(spinRateRad * 0.18f)).coerceIn(0f, 0.11f)
+            spinSx = 1f + stretchAmt
+            spinSy = 1f + stretchAmt * 0.25f
+            spinSz = 1f / (1f + stretchAmt * 0.72f)
+
+            // Thinking pulse wave fade-in/out
+            val targetWave = if (activeSpinEnabled) 1f else 0f
+            thinkWaveW += (targetWave - thinkWaveW) * (1f - exp(-dt * if (targetWave > thinkWaveW) 4.8f else 8.5f))
+            if (thinkWaveW < 1e-4f && targetWave == 0f) thinkWaveW = 0f
+            if (thinkWaveW > 1e-4f) {
+                thinkWavePhi = (thinkWavePhi + dt * 3.8f) % (2f * PI.toFloat())
+                thinkBendAmp = 0.13f * thinkWaveW
+                thinkZShift = 0.035f * sin(thinkWavePhi) * thinkWaveW
+                thinkCurl = 0.16f * thinkWaveW
+            }
+        }
+
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
         if (program == 0 || vboId == 0 || vertexCount <= 0) return
 
         Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, cameraZ, 0f, 0f, 0f, 0f, 1f, 0f)
+        Matrix.multiplyMM(vpMatrix, 0, projectionMatrix, 0, viewMatrix, 0)
+
         Matrix.setIdentityM(worldMatrix, 0)
         Matrix.translateM(worldMatrix, 0, 0f, idleBobY, 0f)
+        if (idleRoll != 0f) {
+            Matrix.rotateM(worldMatrix, 0, idleRoll, 0f, 0f, 1f)
+        }
         Matrix.rotateM(worldMatrix, 0, totalPitch, 1f, 0f, 0f)
         Matrix.rotateM(worldMatrix, 0, totalYaw, 0f, 1f, 0f)
-
-        Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, worldMatrix, 0)
-        Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, mvpMatrix, 0)
 
         val stride = 8 * 4 // 3 pos + 3 normal + 2 uv floats
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboId)
@@ -802,8 +1105,14 @@ private class Nimbus3DRenderer(
         GLES20.glCullFace(GLES20.GL_BACK)
         GLES20.glUseProgram(program)
 
-        GLES20.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(uVpMatrixLoc, 1, false, vpMatrix, 0)
         GLES20.glUniformMatrix4fv(uWorldMatrixLoc, 1, false, worldMatrix, 0)
+        GLES20.glUniform4f(uWhipLocalLoc, whipSx, whipSy, whipTwistY, whipZCup)
+        GLES20.glUniform3f(uWhipBendLoc, whipC2, whipC3, whipC2Y)
+        GLES20.glUniform4f(uPullStretchLoc, pullLen, 0f, pullAxisX, pullAxisY)
+        GLES20.glUniform3f(uSpinStretchLoc, spinSx, spinSy, spinSz)
+        GLES20.glUniform4f(uThinkWaveLoc, thinkBendAmp, thinkZShift, thinkWavePhi, thinkCurl)
+
         GLES20.glUniform3f(uColor1Loc, primaryR, primaryG, primaryB)
         GLES20.glUniform3f(uColor2Loc, secondaryR, secondaryG, secondaryB)
         GLES20.glUniform3f(uSurfaceColorLoc, surfaceR, surfaceG, surfaceB)
@@ -877,8 +1186,13 @@ private class Nimbus3DRenderer(
         aPositionLoc = GLES20.glGetAttribLocation(prog, "a_Position")
         aNormalLoc = GLES20.glGetAttribLocation(prog, "a_Normal")
         aTexCoordLoc = GLES20.glGetAttribLocation(prog, "a_TexCoord")
-        uMvpMatrixLoc = GLES20.glGetUniformLocation(prog, "u_MVPMatrix")
+        uVpMatrixLoc = GLES20.glGetUniformLocation(prog, "u_VPMatrix")
         uWorldMatrixLoc = GLES20.glGetUniformLocation(prog, "u_WorldMatrix")
+        uWhipLocalLoc = GLES20.glGetUniformLocation(prog, "u_WhipLocal")
+        uWhipBendLoc = GLES20.glGetUniformLocation(prog, "u_WhipBend")
+        uPullStretchLoc = GLES20.glGetUniformLocation(prog, "u_PullStretch")
+        uSpinStretchLoc = GLES20.glGetUniformLocation(prog, "u_SpinStretch")
+        uThinkWaveLoc = GLES20.glGetUniformLocation(prog, "u_ThinkWave")
         uNormalMapLoc = GLES20.glGetUniformLocation(prog, "u_NormalMap")
         uColor1Loc = GLES20.glGetUniformLocation(prog, "u_GradientColor1")
         uColor2Loc = GLES20.glGetUniformLocation(prog, "u_GradientColor2")
@@ -889,7 +1203,6 @@ private class Nimbus3DRenderer(
         uSpec1Loc = GLES20.glGetUniformLocation(prog, "u_Spec1")
         uSpec2Loc = GLES20.glGetUniformLocation(prog, "u_Spec2")
         uNormalSpecLoc = GLES20.glGetUniformLocation(prog, "u_NormalSpec")
-
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -961,18 +1274,138 @@ private class Nimbus3DRenderer(
         private const val FLECKS_ASSET_PATH = "flecks.png"
 
         private const val VERTEX_SHADER = """
-            uniform mat4 u_MVPMatrix;
+            uniform mat4 u_VPMatrix;
+            uniform mat4 u_WorldMatrix;
+            uniform vec4 u_WhipLocal;   // (sx, sy, twistY, zCup)
+            uniform vec3 u_WhipBend;    // (c2, c3, c2y)
+            uniform vec4 u_PullStretch; // (sLong, 0, pU.x, pU.y)
+            uniform vec3 u_SpinStretch; // (sx, sy, sz)
+            uniform vec4 u_ThinkWave;   // (bendAmp, zShift, phi, curlContract)
+
             attribute vec3 a_Position;
             attribute vec3 a_Normal;
             attribute vec2 a_TexCoord;
 
-            varying vec3 v_Normal;
+            varying vec3 v_WorldNormal;
             varying vec2 v_UV;
 
             void main() {
-                v_Normal = a_Normal;
+                vec3 objPos = a_Position;
+                vec3 objNrm = a_Normal;
+
+                // 1. Google Squish thinking surge wave (object space)
+                float bendAmp = u_ThinkWave.x;
+                if (abs(bendAmp) > 0.0001) {
+                    vec2 pXY = objPos.xy;
+                    float r2 = dot(pXY, pXY);
+                    float rS = sqrt(r2 + 0.0016);
+                    float r = max(rS - 0.04, 0.0);
+                    vec2 gradR = pXY / rS;
+                    float rSafe = max(r, 0.0001);
+                    float wFall = rSafe * rSafe;
+                    float dwFallDr = 2.0 * rSafe;
+                    float bendLag = 1.65;
+                    float tau = bendLag * (0.35 * r + 0.65 * wFall);
+                    float dTauDr = bendLag * (0.35 + 0.65 * dwFallDr);
+                    float phi = u_ThinkWave.z;
+                    float P0 = sin(phi);
+                    float theta = phi - tau;
+                    float deltaP = sin(theta) - P0;
+                    float dzBend = bendAmp * wFall * deltaP;
+                    float dDzDr = bendAmp * (dwFallDr * deltaP - wFall * cos(theta) * dTauDr);
+                    float bend2 = dzBend * dzBend;
+                    float curl = clamp(u_ThinkWave.w * (bend2 / (0.14 + bend2)), 0.0, 0.24);
+                    float xyScale = 1.0 - curl * (0.30 + 0.70 * min(wFall, 1.25));
+                    objPos.xy = pXY * xyScale;
+                    objPos.z += dzBend;
+                    vec2 gradZ = gradR * dDzDr;
+                    vec2 nXY = (objNrm.xy / max(xyScale, 0.65)) - gradZ * objNrm.z;
+                    objNrm = normalize(vec3(nXY, objNrm.z));
+                }
+
+                // 2. Google Squish local squash/stretch + Y-twist (object space)
+                float sx = max(u_WhipLocal.x, 0.25);
+                float sy = max(u_WhipLocal.y, 0.25);
+                float sz = 0.5 * (sx + sy);
+                objPos = vec3(objPos.x * sx, objPos.y * sy, objPos.z * sz);
+                objNrm = normalize(vec3(objNrm.x / sx, objNrm.y / sy, objNrm.z / sz));
+
+                float twistK = u_WhipLocal.z;
+                if (abs(twistK) > 0.0001) {
+                    float a = twistK * objPos.y;
+                    float cA = cos(a);
+                    float sA = sin(a);
+                    vec3 q = vec3(cA * objPos.x + sA * objPos.z, objPos.y, -sA * objPos.x + cA * objPos.z);
+                    float nrx = cA * objNrm.x + sA * objNrm.z;
+                    float nrz = -sA * objNrm.x + cA * objNrm.z;
+                    float nry = objNrm.y - twistK * (q.z * nrx - q.x * nrz);
+                    objPos = q;
+                    objNrm = normalize(vec3(nrx, nry, nrz));
+                }
+
+                // Transform to world/view space
+                vec3 p = vec3(u_WorldMatrix * vec4(objPos, 1.0));
+                vec3 n = normalize(vec3(u_WorldMatrix * vec4(objNrm, 0.0)));
+
+                // 3. Google Squish spine whip-bend + Z-cupping (world space)
+                float c2 = u_WhipBend.x;
+                float c3 = u_WhipBend.y;
+                if (abs(c2) > 0.0001 || abs(c3) > 0.0001) {
+                    float y = p.y;
+                    float y2 = y * y;
+                    p.x += c2 * y2 + c3 * (y2 * y);
+                    float dfdy = y * (2.0 * c2 + 3.0 * c3 * y);
+                    n.y -= dfdy * n.x;
+                    n = normalize(n);
+                }
+                float c2y = u_WhipBend.z;
+                if (abs(c2y) > 0.0001) {
+                    float x = p.x;
+                    p.y += c2y * x * x;
+                    n.x -= (2.0 * c2y * x) * n.y;
+                    n = normalize(n);
+                }
+                float zCup = u_WhipLocal.w;
+                if (abs(zCup) > 0.0001) {
+                    float r2 = dot(p.xy, p.xy);
+                    p.z += zCup * r2;
+                    n = normalize(vec3(n.xy - (2.0 * zCup * n.z) * p.xy, n.z));
+                }
+
+                // 4. Google Squish elastic grab pull-stretch (verbatim from squishCore)
+                float sLong = u_PullStretch.x;
+                if (abs(sLong) > 0.0001) {
+                    vec2 pU = u_PullStretch.zw;
+                    vec2 pV = vec2(-pU.y, pU.x);
+                    float pullAlong = dot(p.xy, pU);
+                    float pullAcross = dot(p.xy, pV);
+                    float uBack = max(-pullAlong, 0.0);
+                    float invB = 1.0 / (0.55 + uBack);
+                    float gBack = (uBack * uBack) * invB;
+                    float dgDuBack = uBack * (1.10 + uBack) * (invB * invB);
+                    float alongNew = pullAlong + sLong * (0.62 - 0.56 * gBack);
+                    float duPrimeDu = 1.0 + (0.56 * sLong) * dgDuBack;
+                    float kT = exp(-0.22 * sLong * gBack);
+                    float kZ = exp(-0.15 * sLong * (0.30 + 0.70 * gBack));
+                    float dkTDu = (0.22 * sLong) * kT * dgDuBack;
+                    p.xy = pU * alongNew + pV * (pullAcross * kT);
+                    p.z *= kZ;
+                    float nU = dot(n.xy, pU);
+                    float nV = dot(n.xy, pV);
+                    float nUp = kT * nU - (pullAcross * dkTDu) * nV;
+                    float nVp = duPrimeDu * nV;
+                    float nZp = (duPrimeDu * kT / max(kZ, 0.40)) * n.z;
+                    n = normalize(vec3(pU * nUp + pV * nVp, nZp));
+                }
+
+                // 5. Centrifugal spin-stretch + thinking pulse Z-shift
+                p *= u_SpinStretch;
+                n = normalize(n * (u_SpinStretch.yzx * u_SpinStretch.zxy));
+                p.z += u_ThinkWave.y;
+
+                v_WorldNormal = n;
                 v_UV = a_TexCoord;
-                gl_Position = u_MVPMatrix * vec4(a_Position, 1.0);
+                gl_Position = u_VPMatrix * vec4(p, 1.0);
             }
         """
 
@@ -980,7 +1413,6 @@ private class Nimbus3DRenderer(
             precision highp float;
 
             uniform sampler2D u_NormalMap;
-            uniform mat4 u_WorldMatrix;
             uniform vec3 u_GradientColor1;
             uniform vec3 u_GradientColor2;
             uniform vec3 u_SurfaceColor;
@@ -991,7 +1423,7 @@ private class Nimbus3DRenderer(
             uniform float u_Spec2;
             uniform float u_NormalSpec;
 
-            varying vec3 v_Normal;
+            varying vec3 v_WorldNormal;
             varying vec2 v_UV;
 
             void main() {
@@ -1000,9 +1432,9 @@ private class Nimbus3DRenderer(
                 vec3 lightDirFill = normalize(vec3(0.15, -0.10, 1.0));
                 vec3 lightDirFleck = normalize(vec3(0.28, -0.48, 0.86));
 
-                vec3 vNormalW = normalize(vec3(u_WorldMatrix * vec4(v_Normal, 0.0)));
+                vec3 vNormalW = normalize(v_WorldNormal);
 
-                // Parallax animated flecks normal map (MoltenGram style)
+                // Parallax animated flecks normal map (MoltenGram / Nimbus Monet style)
                 vec2 fleckUV = (v_UV + vec2(-u_XOffset, u_XOffset) + u_Parallax) * 2.4;
                 vec3 vTextureNormal = normalize(texture2D(u_NormalMap, fleckUV).xyz * 2.0 - 1.0);
                 vec3 finalNormal = normalize(vNormalW + vTextureNormal * 0.65);
