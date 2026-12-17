@@ -376,6 +376,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     @Volatile
     private var pushId: String = DEFAULT_PUSH_ID
+    private var clientPctx: String? = null
 
     @Volatile
     private var thykhd: String = ""
@@ -500,6 +501,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 fSid = extractedFSid
                 hl = extractedHl
                 pushId = extractedPushId
+                clientPctx = extractRegexGroup(REGEX_YLRO7B, body)?.takeIf { it.isNotBlank() }
                 thykhd = extractedThykhd
                 taskModeOnboarded = false
                 _isGuestSession.value = guestRequested
@@ -972,7 +974,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val candidates = turn.arrAt(3)?.arrAt(0)
                 val firstCandidate = candidates?.arrAt(0)
                 if (firstCandidate != null) {
-                    val parsed = GeminiFrameParser.parseCandidate(firstCandidate)
+                    val parsed = GeminiFrameParser.parseCandidate(firstCandidate, parentCid = cid)
                     if (parsed.text.isNotEmpty() ||
                         parsed.generatedImages.isNotEmpty() ||
                         parsed.generatedVideos.isNotEmpty() ||
@@ -2390,13 +2392,125 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         runCatching {
             ensureSessionReady()
 
-            val mediaType = mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+            val safeMime = mimeType.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+            val mediaType = safeMime.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+            val startBody = "File name: $fileName".toRequestBody(CONTENT_TYPE_FORM.toMediaType())
+
+            val startRequestBuilder = Request.Builder()
+                .url(UPLOAD_URL)
+                .post(startBody)
+                .header("Origin", GEMINI_ORIGIN)
+                .header("Referer", GEMINI_REFERER)
+                .header("User-Agent", CHROME_ANDROID_UA)
+                .header("X-Tenant-Id", UPLOAD_TENANT_ID)
+                .header("Push-ID", pushId)
+                .header("X-Goog-Upload-Protocol", "resumable")
+                .header("X-Goog-Upload-Command", "start")
+                .header("X-Goog-Upload-Header-Content-Length", bytes.size.toString())
+                .header("X-Goog-Upload-Header-Content-Type", safeMime)
+            clientPctx?.takeIf { it.isNotBlank() }?.let {
+                startRequestBuilder.header("X-Client-Pctx", it)
+            }
+
+            var uploadSessionUrl: String? = null
+            var directBody: String? = null
+
+            httpClient.newCall(startRequestBuilder.build()).execute().use { startResp ->
+                val respBody = startResp.body?.string().orEmpty().trim()
+                if (startResp.code == 401 || startResp.code == 403) {
+                    NetworkDebugLog.log(
+                        tag = "UploadFile",
+                        method = "POST",
+                        url = UPLOAD_URL,
+                        statusCode = startResp.code,
+                        requestSummary = "start file=$fileName (${bytes.size} bytes, $safeMime)",
+                        responseSnippet = respBody.take(256),
+                        error = "HTTP ${startResp.code}"
+                    )
+                    throw GeminiAuthException("Нет доступа для загрузки файла (HTTP ${startResp.code}).")
+                }
+                if (startResp.isSuccessful) {
+                    uploadSessionUrl = startResp.header("X-Goog-Upload-URL")
+                        ?: startResp.header("x-goog-upload-url")
+                    if (uploadSessionUrl.isNullOrBlank() && respBody.startsWith("/")) {
+                        directBody = respBody
+                    }
+                } else {
+                    NetworkDebugLog.log(
+                        tag = "UploadFile",
+                        method = "POST",
+                        url = UPLOAD_URL,
+                        statusCode = startResp.code,
+                        requestSummary = "start file=$fileName (${bytes.size} bytes, $safeMime)",
+                        responseSnippet = respBody.take(256),
+                        error = "Resumable start HTTP ${startResp.code}, trying multipart"
+                    )
+                }
+            }
+
+            if (!directBody.isNullOrBlank()) {
+                return@runCatching directBody!!
+            }
+
+            if (!uploadSessionUrl.isNullOrBlank()) {
+                val finalizeRequest = Request.Builder()
+                    .url(uploadSessionUrl!!)
+                    .post(bytes.toRequestBody(mediaType))
+                    .header("Origin", GEMINI_ORIGIN)
+                    .header("Referer", GEMINI_REFERER)
+                    .header("User-Agent", CHROME_ANDROID_UA)
+                    .header("X-Tenant-Id", UPLOAD_TENANT_ID)
+                    .header("Push-ID", pushId)
+                    .header("X-Goog-Upload-Protocol", "resumable")
+                    .header("X-Goog-Upload-Command", "upload, finalize")
+                    .header("X-Goog-Upload-Offset", "0")
+                    .build()
+
+                return@runCatching httpClient.newCall(finalizeRequest).execute().use { response ->
+                    val body = response.body?.string().orEmpty().trim()
+                    if (response.code == 401 || response.code == 403) {
+                        NetworkDebugLog.log(
+                            tag = "UploadFile",
+                            method = "POST",
+                            url = uploadSessionUrl!!,
+                            statusCode = response.code,
+                            requestSummary = "finalize file=$fileName (${bytes.size} bytes, $safeMime)",
+                            responseSnippet = body.take(256),
+                            error = "HTTP ${response.code}"
+                        )
+                        throw GeminiAuthException("Нет доступа для загрузки файла (HTTP ${response.code}).")
+                    }
+                    if (!response.isSuccessful || body.isBlank()) {
+                        NetworkDebugLog.log(
+                            tag = "UploadFile",
+                            method = "POST",
+                            url = uploadSessionUrl!!,
+                            statusCode = response.code,
+                            requestSummary = "finalize file=$fileName (${bytes.size} bytes, $safeMime)",
+                            responseSnippet = body.take(256),
+                            error = "Upload finalize failed: HTTP ${response.code}"
+                        )
+                        throw GeminiApiException("Ошибка загрузки файла (HTTP ${response.code})", response.code)
+                    }
+                    NetworkDebugLog.log(
+                        tag = "UploadFile",
+                        method = "POST",
+                        url = UPLOAD_URL,
+                        statusCode = response.code,
+                        requestSummary = "resumable file=$fileName (${bytes.size} bytes, $safeMime)",
+                        responseSnippet = body.take(256)
+                    )
+                    body
+                }
+            }
+
+            // Fallback: direct multipart POST to push.clients6.google.com/upload/
             val multipartBody = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("file", fileName, bytes.toRequestBody(mediaType))
                 .build()
 
-            val request = Request.Builder()
+            val fallbackRequest = Request.Builder()
                 .url(UPLOAD_URL)
                 .post(multipartBody)
                 .header("Origin", GEMINI_ORIGIN)
@@ -2406,44 +2520,31 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 .header("Push-ID", pushId)
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(fallbackRequest).execute().use { response ->
                 val body = response.body?.string().orEmpty().trim()
-
                 if (response.code == 401 || response.code == 403) {
-                    NetworkDebugLog.log(
-                        tag = "UploadFile",
-                        method = "POST",
-                        url = UPLOAD_URL,
-                        statusCode = response.code,
-                        requestSummary = "file=$fileName (${bytes.size} bytes, $mimeType)",
-                        responseSnippet = body.take(256),
-                        error = "HTTP ${response.code}"
-                    )
                     throw GeminiAuthException("Нет доступа для загрузки файла (HTTP ${response.code}).")
                 }
-
                 if (!response.isSuccessful || body.isBlank()) {
                     NetworkDebugLog.log(
                         tag = "UploadFile",
                         method = "POST",
                         url = UPLOAD_URL,
                         statusCode = response.code,
-                        requestSummary = "file=$fileName (${bytes.size} bytes, $mimeType)",
+                        requestSummary = "multipart file=$fileName (${bytes.size} bytes, $safeMime)",
                         responseSnippet = body.take(256),
                         error = "Upload failed: HTTP ${response.code}"
                     )
                     throw GeminiApiException("Ошибка загрузки файла (HTTP ${response.code})", response.code)
                 }
-
                 NetworkDebugLog.log(
                     tag = "UploadFile",
                     method = "POST",
                     url = UPLOAD_URL,
                     statusCode = response.code,
-                    requestSummary = "file=$fileName (${bytes.size} bytes, $mimeType)",
+                    requestSummary = "multipart file=$fileName (${bytes.size} bytes, $safeMime)",
                     responseSnippet = body.take(256)
                 )
-
                 body
             }
         }
@@ -2794,6 +2895,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         fSid = null
         hl = DEFAULT_HL
         pushId = DEFAULT_PUSH_ID
+        clientPctx = null
         thykhd = ""
         taskModeOnboarded = false
         clientUuid = generateClientUuid()
@@ -3634,7 +3736,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val BATCH_EXECUTE_URL = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
         private const val STREAM_GENERATE_URL =
             "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
-        private const val UPLOAD_URL = "https://content-push.googleapis.com/upload"
+        private const val UPLOAD_URL = "https://push.clients6.google.com/upload/"
 
         private const val CHROME_ANDROID_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -3728,6 +3830,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private val REGEX_FSID_FALLBACK = Regex("\"f\\.sid\":\\s*\"(.*?)\"")
         private val REGEX_TUX5CC = Regex("\"TuX5cc\":\\s*\"(.*?)\"")
         private val REGEX_QKIAYE = Regex("\"qKIAYe\":\\s*\"(.*?)\"")
+        private val REGEX_YLRO7B = Regex("\"Ylro7b\":\\s*\"(.*?)\"")
         private val REGEX_THYKHD = Regex("\"thykhd\":\\s*\"(.*?)\"", RegexOption.IGNORE_CASE)
         private val REGEX_OPEP7C = Regex("\"oPEP7c\":\\s*\"(.*?)\"")
         private val REGEX_AVATAR_URL = Regex("https:(?:/|\\\\/){2}lh3\\.googleusercontent\\.com(?:/|\\\\/)(?:a|ogw)(?:/|\\\\/)[A-Za-z0-9_\\-=%\\\\u]+")

@@ -511,6 +511,19 @@ object GeminiWebMediaBridge {
                         notifyPageWaiters(false)
                     }
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?
+                ): Boolean {
+                    runCatching { view?.destroy() }
+                    if (webView === view) webView = null
+                    pageReady = false
+                    isLoadingGeminiPage = false
+                    activeNavWaiter?.complete(null)
+                    notifyPageWaiters(false)
+                    return true
+                }
             }
         }
 

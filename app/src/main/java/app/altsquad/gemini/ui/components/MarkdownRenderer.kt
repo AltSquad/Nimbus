@@ -510,26 +510,157 @@ private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
     return blocks
 }
 
-private fun cleanLinkDisplayLabel(label: String, resolvedUrl: String): String {
+private fun cleanLinkDisplayLabel(
+    label: String,
+    resolvedUrl: String,
+    preserveTrailingSlash: Boolean = false
+): String {
     val trimmed = label.trim()
     val isRawUrlLabel = trimmed.startsWith("https://", ignoreCase = true) ||
         trimmed.startsWith("http://", ignoreCase = true)
     if (!isRawUrlLabel) return trimmed
+    val hadTrailingSlash = trimmed.endsWith("/")
     return runCatching {
         val uri = Uri.parse(if (trimmed.contains("google.com/url") || trimmed.contains("google.com/search")) resolvedUrl else trimmed)
         val host = uri.host?.removePrefix("www.").orEmpty()
-        val path = uri.encodedPath?.trimEnd('/').orEmpty()
+        val rawPath = uri.encodedPath.orEmpty()
+        val path = if (preserveTrailingSlash && hadTrailingSlash) rawPath else rawPath.trimEnd('/')
         if (host.isNotBlank()) {
-            val combined = if (path.isNotBlank() && path != "/") "$host$path" else host
-            if (combined.length > 48) combined.take(45) + "…" else combined
+            val combined = if (path.isNotBlank() && path != "/") "$host$path" else if (preserveTrailingSlash && hadTrailingSlash) "$host/" else host
+            if (combined.length > 56) combined.take(53) + "…" else combined
         } else {
-            trimmed.removePrefix("https://").removePrefix("http://").trimEnd('/')
+            val stripped = trimmed.removePrefix("https://").removePrefix("http://")
+            if (preserveTrailingSlash && hadTrailingSlash) stripped else stripped.trimEnd('/')
         }
-    }.getOrDefault(trimmed.removePrefix("https://").removePrefix("http://").trimEnd('/'))
+    }.getOrDefault(
+        trimmed.removePrefix("https://").removePrefix("http://").let {
+            if (preserveTrailingSlash && hadTrailingSlash) it else it.trimEnd('/')
+        }
+    )
 }
 
-private val ESCAPED_MD_LINK_REGEX = Regex("""\\\[([^\]]+)\\\]\s*\\?\((https?://[^\s)]+)\\?\)""")
-private val BACKTICK_MD_LINK_REGEX = Regex("""^\[(.+?)\]\s*\((<?https?://[^\s>]+>?)\)$""")
+private val ESCAPED_MD_LINK_REGEX = Regex("""\\\[([^\]]+)\\\]\s*\\?\((https?://(?:[^\s()]+|\([^\s()]*\))+)\\?\)""")
+
+private data class ParsedMdLink(
+    val label: String,
+    val rawUrl: String,
+    val resolvedUrl: String,
+    val endIdx: Int
+)
+
+private fun extractLinkDestination(rawInsideParens: String): String? {
+    val trimmed = rawInsideParens.trim()
+    if (trimmed.isEmpty()) return null
+    val candidate = if (trimmed.startsWith("<")) {
+        val closeAngle = trimmed.indexOf('>')
+        if (closeAngle > 1) trimmed.substring(1, closeAngle).trim() else trimmed.removePrefix("<").removeSuffix(">").trim()
+    } else {
+        // Strip optional title after whitespace: (https://example.com "Title")
+        val wsIdx = trimmed.indexOfFirst { it.isWhitespace() }
+        if (wsIdx > 0) trimmed.substring(0, wsIdx).trim() else trimmed
+    }
+    if (candidate.startsWith("https://", ignoreCase = true) ||
+        candidate.startsWith("http://", ignoreCase = true) ||
+        candidate.startsWith("mailto:", ignoreCase = true) ||
+        candidate.startsWith("tel:", ignoreCase = true)
+    ) {
+        return candidate
+    }
+    return null
+}
+
+private fun tryParseMarkdownLink(text: String, startIdx: Int): ParsedMdLink? {
+    val n = text.length
+    if (startIdx >= n || text[startIdx] != '[') return null
+    val closeBracket = findBalancedBracketEnd(text, startIdx)
+    if (closeBracket == -1 || closeBracket + 1 >= n) return null
+    val label = text.substring(startIdx + 1, closeBracket)
+    var afterBracket = closeBracket + 1
+    while (afterBracket < n && (text[afterBracket] == ' ' || text[afterBracket] == '\t' || text[afterBracket] == '\n' || text[afterBracket] == '\r')) {
+        afterBracket++
+    }
+    var rawUrl: String? = null
+    var endIdx = -1
+    if (afterBracket < n && text[afterBracket] == '(') {
+        val closeParen = findBalancedParenEnd(text, afterBracket)
+        if (closeParen != -1) {
+            val dest = extractLinkDestination(text.substring(afterBracket + 1, closeParen))
+            if (dest != null) {
+                rawUrl = dest
+                endIdx = closeParen + 1
+            }
+        }
+    } else if (afterBracket < n && text[afterBracket] == '[') {
+        val closeBracket2 = text.indexOf(']', afterBracket + 1)
+        if (closeBracket2 != -1) {
+            val dest = extractLinkDestination(text.substring(afterBracket + 1, closeBracket2))
+            if (dest != null) {
+                rawUrl = dest
+                endIdx = closeBracket2 + 1
+            }
+        }
+    }
+    if (rawUrl == null || endIdx == -1) return null
+    return ParsedMdLink(
+        label = label,
+        rawUrl = rawUrl,
+        resolvedUrl = unwrapGoogleRedirectUrl(rawUrl),
+        endIdx = endIdx
+    )
+}
+
+private fun AnnotatedString.Builder.appendInlineCodeSpan(
+    codeContent: String,
+    codeBg: Color,
+    codeFg: Color,
+    linkColor: Color
+) {
+    val baseStyle = SpanStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = 13.5.sp,
+        background = codeBg,
+        color = codeFg
+    )
+    val linkStyle = SpanStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = 13.5.sp,
+        background = codeBg,
+        color = linkColor,
+        textDecoration = TextDecoration.Underline
+    )
+    withStyle(baseStyle) {
+        append(" ")
+        var i = 0
+        val len = codeContent.length
+        while (i < len) {
+            if (codeContent[i] == '[') {
+                val parsed = tryParseMarkdownLink(codeContent, i)
+                if (parsed != null) {
+                    val followedByNonWs = parsed.endIdx < len && !codeContent[parsed.endIdx].isWhitespace()
+                    withLink(
+                        LinkAnnotation.Url(
+                            url = parsed.resolvedUrl,
+                            styles = TextLinkStyles(style = linkStyle)
+                        )
+                    ) {
+                        append(
+                            cleanLinkDisplayLabel(
+                                label = parsed.label,
+                                resolvedUrl = parsed.resolvedUrl,
+                                preserveTrailingSlash = followedByNonWs
+                            )
+                        )
+                    }
+                    i = parsed.endIdx
+                    continue
+                }
+            }
+            append(codeContent[i])
+            i++
+        }
+        append(" ")
+    }
+}
 
 private fun findBalancedBracketEnd(text: String, openIdx: Int): Int {
     var depth = 0
@@ -563,49 +694,23 @@ private fun parseInlineMarkdown(
         val n = text.length
 
         while (idx < n) {
-            // Inline code: `code` (also unwrap Gemini auto-linked `[label](url)` inside backticks)
+            // Inline code: `code` / ``code`` (also unwraps Gemini auto-linked `[label](url)` inside backticks)
             if (text[idx] == '`') {
-                val end = text.indexOf('`', idx + 1)
+                var tickCount = 0
+                while (idx + tickCount < n && text[idx + tickCount] == '`') {
+                    tickCount++
+                }
+                val delimiter = "`".repeat(tickCount)
+                val end = text.indexOf(delimiter, idx + tickCount)
                 if (end != -1) {
-                    val codeContent = text.substring(idx + 1, end)
-                    val trimmedCode = codeContent.trim()
-                    val codeLinkMatch = BACKTICK_MD_LINK_REGEX.matchEntire(trimmedCode)
-                    if (codeLinkMatch != null) {
-                        val linkLabel = codeLinkMatch.groupValues[1]
-                        val resolvedUrl = unwrapGoogleRedirectUrl(codeLinkMatch.groupValues[2].trim().removePrefix("<").removeSuffix(">"))
-                        withLink(
-                            LinkAnnotation.Url(
-                                url = resolvedUrl,
-                                styles = TextLinkStyles(
-                                    style = SpanStyle(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 13.5.sp,
-                                        background = codeBg,
-                                        color = linkColor,
-                                        textDecoration = TextDecoration.Underline
-                                    )
-                                )
-                            )
-                        ) {
-                            append(" ")
-                            append(cleanLinkDisplayLabel(linkLabel, resolvedUrl))
-                            append(" ")
-                        }
-                    } else {
-                        withStyle(
-                            SpanStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.5.sp,
-                                background = codeBg,
-                                color = codeFg
-                            )
-                        ) {
-                            append(" ")
-                            append(codeContent)
-                            append(" ")
-                        }
-                    }
-                    idx = end + 1
+                    val codeContent = text.substring(idx + tickCount, end)
+                    appendInlineCodeSpan(
+                        codeContent = codeContent,
+                        codeBg = codeBg,
+                        codeFg = codeFg,
+                        linkColor = linkColor
+                    )
+                    idx = end + tickCount
                     continue
                 }
             }
@@ -667,114 +772,85 @@ private fun parseInlineMarkdown(
                 }
             }
 
-            // Markdown link: [label](url), [label] (url), or [label][url] (supports nested brackets & <url>)
+            // Markdown link: [label](url), [label] (url), or [label][url] (supports nested brackets, <url>, and balanced parens)
             if (text[idx] == '[') {
-                val closeBracket = findBalancedBracketEnd(text, idx)
-                if (closeBracket != -1 && closeBracket + 1 < n) {
-                    val label = text.substring(idx + 1, closeBracket)
-                    var afterBracket = closeBracket + 1
-                    while (afterBracket < n && (text[afterBracket] == ' ' || text[afterBracket] == '\t' || text[afterBracket] == '\n' || text[afterBracket] == '\r')) {
-                        afterBracket++
-                    }
-                    val hasSpaceBeforeUrl = afterBracket > closeBracket + 1
-                    var rawUrl: String? = null
-                    var endIdx = -1
-
-                    if (afterBracket < n && text[afterBracket] == '(') {
-                        val closeParen = findBalancedParenEnd(text, afterBracket)
-                        if (closeParen != -1) {
-                            val candidate = text.substring(afterBracket + 1, closeParen).trim()
-                                .removePrefix("<").removeSuffix(">")
-                            if (!hasSpaceBeforeUrl ||
-                                candidate.startsWith("http://", true) ||
-                                candidate.startsWith("https://", true)
-                            ) {
-                                rawUrl = candidate
-                                endIdx = closeParen + 1
-                            }
-                        }
-                    } else if (afterBracket < n && text[afterBracket] == '[') {
-                        val closeBracket2 = text.indexOf(']', afterBracket + 1)
-                        if (closeBracket2 != -1) {
-                            val candidate = text.substring(afterBracket + 1, closeBracket2).trim()
-                            if (candidate.startsWith("http://", true) ||
-                                candidate.startsWith("https://", true)
-                            ) {
-                                rawUrl = candidate
-                                endIdx = closeBracket2 + 1
-                            }
-                        }
-                    }
-
-                    if (rawUrl != null && endIdx != -1) {
-                        val resolvedUrl = unwrapGoogleRedirectUrl(rawUrl)
-                        if (resolvedUrl.startsWith("http://", true) || resolvedUrl.startsWith("https://", true)) {
-                            withLink(
-                                LinkAnnotation.Url(
-                                    url = resolvedUrl,
-                                    styles = TextLinkStyles(
-                                        style = SpanStyle(
-                                            color = linkColor,
-                                            textDecoration = TextDecoration.Underline
-                                        )
-                                    )
-                                )
-                            ) {
-                                append(cleanLinkDisplayLabel(label, resolvedUrl))
-                            }
-                        } else {
-                            withStyle(
-                                SpanStyle(
+                val parsed = tryParseMarkdownLink(text, idx)
+                if (parsed != null) {
+                    val followedByNonWs = parsed.endIdx < n && !text[parsed.endIdx].isWhitespace()
+                    withLink(
+                        LinkAnnotation.Url(
+                            url = parsed.resolvedUrl,
+                            styles = TextLinkStyles(
+                                style = SpanStyle(
                                     color = linkColor,
                                     textDecoration = TextDecoration.Underline
                                 )
-                            ) {
-                                append(label)
-                            }
-                        }
-
-                        var nextIdx = endIdx
-                        while (true) {
-                            var look = nextIdx
-                            while (look < n && (text[look] == ' ' || text[look] == '\t')) {
-                                look++
-                            }
-                            if (look < n && text[look] == '(') {
-                                val dupEnd = findBalancedParenEnd(text, look)
-                                if (dupEnd != -1) {
-                                    val dupUrl = text.substring(look + 1, dupEnd).trim()
-                                    if (dupUrl == rawUrl || unwrapGoogleRedirectUrl(dupUrl) == resolvedUrl) {
-                                        nextIdx = dupEnd + 1
-                                        continue
-                                    }
-                                }
-                            } else if (look < n && text[look] == '[') {
-                                val dupEnd = text.indexOf(']', look + 1)
-                                if (dupEnd != -1) {
-                                    val dupUrl = text.substring(look + 1, dupEnd).trim()
-                                    if (dupUrl == rawUrl || unwrapGoogleRedirectUrl(dupUrl) == resolvedUrl) {
-                                        nextIdx = dupEnd + 1
-                                        continue
-                                    }
-                                }
-                            }
-                            break
-                        }
-
-                        idx = nextIdx
-                        continue
+                            )
+                        )
+                    ) {
+                        append(
+                            cleanLinkDisplayLabel(
+                                label = parsed.label,
+                                resolvedUrl = parsed.resolvedUrl,
+                                preserveTrailingSlash = followedByNonWs
+                            )
+                        )
                     }
+
+                    var nextIdx = parsed.endIdx
+                    while (true) {
+                        var look = nextIdx
+                        while (look < n && (text[look] == ' ' || text[look] == '\t')) {
+                            look++
+                        }
+                        if (look < n && text[look] == '(') {
+                            val dupEnd = findBalancedParenEnd(text, look)
+                            if (dupEnd != -1) {
+                                val dupUrl = extractLinkDestination(text.substring(look + 1, dupEnd))
+                                if (dupUrl != null && (dupUrl == parsed.rawUrl || unwrapGoogleRedirectUrl(dupUrl) == parsed.resolvedUrl)) {
+                                    nextIdx = dupEnd + 1
+                                    continue
+                                }
+                            }
+                        } else if (look < n && text[look] == '[') {
+                            val dupEnd = text.indexOf(']', look + 1)
+                            if (dupEnd != -1) {
+                                val dupUrl = extractLinkDestination(text.substring(look + 1, dupEnd))
+                                if (dupUrl != null && (dupUrl == parsed.rawUrl || unwrapGoogleRedirectUrl(dupUrl) == parsed.resolvedUrl)) {
+                                    nextIdx = dupEnd + 1
+                                    continue
+                                }
+                            }
+                        }
+                        break
+                    }
+
+                    idx = nextIdx
+                    continue
                 }
             }
 
-            // Bare URL: https://... or http://...
-            if ((text.startsWith("https://", idx) || text.startsWith("http://", idx))) {
+            // Bare URL: https://... or http://... (preserves balanced parens/brackets inside URLs)
+            if (text.startsWith("https://", idx, ignoreCase = true) ||
+                text.startsWith("http://", idx, ignoreCase = true)
+            ) {
                 var end = idx
-                while (end < n && !text[end].isWhitespace() && text[end] !in charArrayOf('<', '>', '"', '\'')) {
+                while (end < n && !text[end].isWhitespace() &&
+                    text[end] !in charArrayOf('<', '>', '"', '\'', '`', '«', '»', '“', '”', '‘', '’')
+                ) {
                     end++
                 }
-                while (end > idx && text[end - 1] in charArrayOf('.', ',', ';', ':', '!', '?', ')', ']')) {
-                    end--
+                while (end > idx) {
+                    val last = text[end - 1]
+                    val slice = text.substring(idx, end)
+                    val shouldTrim = when (last) {
+                        '.', ',', ';', ':', '!', '?' -> true
+                        ')' -> slice.count { it == ')' } > slice.count { it == '(' }
+                        ']' -> slice.count { it == ']' } > slice.count { it == '[' }
+                        '}' -> slice.count { it == '}' } > slice.count { it == '{' }
+                        else -> false
+                    }
+                    if (shouldTrim) end-- else break
                 }
                 val rawUrl = text.substring(idx, end)
                 if (rawUrl.length > 10) {
@@ -805,12 +881,16 @@ private fun parseInlineMarkdown(
 
 private fun findBalancedParenEnd(text: String, openParenIdx: Int): Int {
     var depth = 1
+    var inAngle = false
     var p = openParenIdx + 1
     while (p < text.length) {
-        when (text[p]) {
+        when (val ch = text[p]) {
             '\n', '\r' -> return -1
-            '(' -> depth++
-            ')' -> {
+            '\\' -> p += 1
+            '<' -> if (!inAngle) inAngle = true
+            '>' -> if (inAngle) inAngle = false
+            '(' -> if (!inAngle) depth++
+            ')' -> if (!inAngle) {
                 depth--
                 if (depth == 0) return p
             }

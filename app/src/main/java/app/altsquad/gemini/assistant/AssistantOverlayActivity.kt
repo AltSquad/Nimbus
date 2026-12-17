@@ -282,7 +282,7 @@ class AssistantOverlayActivity : ComponentActivity() {
     }
 }
 
-internal fun launchMainFromAssistant(
+internal fun buildMainAssistantIntent(
     context: Context,
     prompt: String?,
     toolMode: Int?,
@@ -290,7 +290,7 @@ internal fun launchMainFromAssistant(
     attachScreenshot: Boolean,
     conversationCid: String? = null,
     conversationTitle: String? = null
-) {
+): Intent {
     if (!attachScreenshot) {
         AssistantOverlayHolder.pendingScreenshot = null
         AssistantOverlayHolder.pendingScreenshotPath = null
@@ -300,14 +300,34 @@ internal fun launchMainFromAssistant(
     AssistantOverlayHolder.pendingAction = action
     AssistantOverlayHolder.pendingConversationCid = conversationCid?.trim()?.takeIf { it.isNotEmpty() }
     AssistantOverlayHolder.pendingConversationTitle = conversationTitle?.trim()?.takeIf { it.isNotEmpty() }
-    val mainIntent = Intent(context, MainActivity::class.java).apply {
+    return Intent(context, MainActivity::class.java).apply {
         this.action = Intent.ACTION_ASSIST
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
             Intent.FLAG_ACTIVITY_SINGLE_TOP or
             Intent.FLAG_ACTIVITY_CLEAR_TOP
         putExtra(AssistantConstants.EXTRA_START_ASSISTANT, true)
     }
-    context.startActivity(mainIntent)
+}
+
+internal fun launchMainFromAssistant(
+    context: Context,
+    prompt: String?,
+    toolMode: Int?,
+    action: String?,
+    attachScreenshot: Boolean,
+    conversationCid: String? = null,
+    conversationTitle: String? = null
+) {
+    val mainIntent = buildMainAssistantIntent(
+        context = context,
+        prompt = prompt,
+        toolMode = toolMode,
+        action = action,
+        attachScreenshot = attachScreenshot,
+        conversationCid = conversationCid,
+        conversationTitle = conversationTitle
+    )
+    runCatching { context.startActivity(mainIntent) }
 }
 
 /**
