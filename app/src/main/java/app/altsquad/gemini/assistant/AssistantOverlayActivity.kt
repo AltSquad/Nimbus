@@ -126,6 +126,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import app.altsquad.gemini.MainActivity
@@ -500,6 +501,78 @@ private fun Modifier.geminiSoftContainer(
     )
 }
 
+
+private suspend fun uploadOverlayAttachments(
+    context: Context,
+    webClient: GeminiWebClient,
+    includeScreenshot: Boolean,
+    mediaUrisSnapshot: List<Uri>
+): Result<List<Pair<String, String>>> {
+    val uploadedAttachments = mutableListOf<Pair<String, String>>()
+
+    if (includeScreenshot) {
+        val shotBytes = withContext(Dispatchers.IO) {
+            val path = AssistantOverlayHolder.pendingScreenshotPath
+            val file = path?.let { File(it) }
+            if (file != null && file.exists()) {
+                file.readBytes()
+            } else {
+                AssistantOverlayHolder.pendingScreenshot?.let { bmp ->
+                    ByteArrayOutputStream().use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                        out.toByteArray()
+                    }
+                }
+            }
+        }
+        if (shotBytes != null && shotBytes.isNotEmpty()) {
+            val uploadRes = withContext(Dispatchers.IO) {
+                webClient.uploadFile(shotBytes, "screen.jpg", "image/jpeg")
+            }
+            val url = uploadRes.getOrElse { err ->
+                return Result.failure(
+                    IllegalStateException("Не удалось загрузить скриншот: ${err.message ?: "ошибка сети"}", err)
+                )
+            }
+            uploadedAttachments += (url to "screen.jpg")
+        }
+    }
+
+    for (uri in mediaUrisSnapshot) {
+        val payload = withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@runCatching null
+                val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                var name = "media_${System.currentTimeMillis()}.jpg"
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    }
+                }
+                Triple(bytes, name, mime)
+            }.getOrNull()
+        }
+        if (payload != null) {
+            val (bytes, name, mime) = payload
+            val res = withContext(Dispatchers.IO) { webClient.uploadFile(bytes, name, mime) }
+            res.onSuccess { url -> uploadedAttachments += (url to name) }
+        }
+    }
+
+    return Result.success(uploadedAttachments)
+}
+
+private fun hasAnyOverlayMediaPermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+    } else {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
 @Composable
 fun AssistantOverlayContent(
     showTrigger: Int,
@@ -548,17 +621,8 @@ fun AssistantOverlayContent(
     var isHoveringAllMedia by remember(showTrigger) { mutableStateOf(false) }
     var quickMediaItems by remember(showTrigger) { mutableStateOf<List<QuickMediaEntry>>(emptyList()) }
 
-    fun hasAnyMediaPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
     LaunchedEffect(showTrigger, mediaReloadToken, isHoldingQuickMedia) {
-        if (hasAnyMediaPermission()) {
+        if (hasAnyOverlayMediaPermission(context)) {
             val loaded = withContext(Dispatchers.IO) { loadRecentQuickMedia(context, limit = 5) }
             quickMediaItems = loaded
         }
@@ -569,13 +633,12 @@ fun AssistantOverlayContent(
     val chipProgress = remember { Animatable(0f) }
     val entranceSweepAlpha = remember { Animatable(0f) }
     val entranceBottomHalo = remember { Animatable(0f) }
-    val dragOffsetPx = remember { Animatable(0f) } // > 0 = drag down to dismiss, < 0 = drag up to morph/expand
+    val dragOffsetPx = remember { Animatable(0f) }
 
     val hasScreenshot = remember(showTrigger, screenshotVersion) {
         AssistantOverlayHolder.pendingScreenshotPath != null ||
             AssistantOverlayHolder.pendingScreenshot != null
     }
-
     val isAnyStreaming = turns.any { it.isStreaming }
 
     DisposableEffect(showTrigger) {
@@ -659,65 +722,18 @@ fun AssistantOverlayContent(
 
         activeStreamJob = scope.launch {
             try {
-                val uploadedAttachments = mutableListOf<Pair<String, String>>()
-
-                if (includeScreenshot) {
-                    val shotBytes = withContext(Dispatchers.IO) {
-                        val path = AssistantOverlayHolder.pendingScreenshotPath
-                        val file = path?.let { File(it) }
-                        if (file != null && file.exists()) {
-                            file.readBytes()
-                        } else {
-                            AssistantOverlayHolder.pendingScreenshot?.let { bmp ->
-                                ByteArrayOutputStream().use { out ->
-                                    bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
-                                    out.toByteArray()
-                                }
-                            }
-                        }
+                val uploadedAttachments = uploadOverlayAttachments(
+                    context = context,
+                    webClient = webClient,
+                    includeScreenshot = includeScreenshot,
+                    mediaUrisSnapshot = mediaUrisSnapshot
+                ).getOrElse { err ->
+                    turns = turns.map { t ->
+                        if (t.id == turnId) {
+                            t.copy(isStreaming = false, errorMessage = err.message ?: "Ошибка загрузки вложения")
+                        } else t
                     }
-                    if (shotBytes != null && shotBytes.isNotEmpty()) {
-                        val uploadRes = withContext(Dispatchers.IO) {
-                            webClient.uploadFile(shotBytes, "screen.jpg", "image/jpeg")
-                        }
-                        uploadRes.fold(
-                            onSuccess = { url -> uploadedAttachments += (url to "screen.jpg") },
-                            onFailure = { err ->
-                                turns = turns.map { t ->
-                                    if (t.id == turnId) {
-                                        t.copy(
-                                            isStreaming = false,
-                                            errorMessage = "Не удалось загрузить скриншот: ${err.message ?: "ошибка сети"}"
-                                        )
-                                    } else t
-                                }
-                                return@launch
-                            }
-                        )
-                    }
-                }
-
-                for (uri in mediaUrisSnapshot) {
-                    val payload = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                                ?: return@runCatching null
-                            val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
-                            var name = "media_${System.currentTimeMillis()}.jpg"
-                            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                                if (c.moveToFirst()) {
-                                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                                    if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
-                                }
-                            }
-                            Triple(bytes, name, mime)
-                        }.getOrNull()
-                    }
-                    if (payload != null) {
-                        val (bytes, name, mime) = payload
-                        val res = withContext(Dispatchers.IO) { webClient.uploadFile(bytes, name, mime) }
-                        res.onSuccess { url -> uploadedAttachments += (url to name) }
-                    }
+                    return@launch
                 }
 
                 var receivedText = false
@@ -818,7 +834,6 @@ fun AssistantOverlayContent(
         }
     }
 
-    // Voice-reactive localized bottom halo (idle = 0%, listening = gentle bloom behind pill)
     val voiceHaloTarget = if (isListening) (0.55f + (rmsLevel / 14f).coerceIn(0f, 0.30f)) else 0f
     val voiceHaloAlpha by animateFloatAsState(
         targetValue = voiceHaloTarget,
@@ -844,23 +859,15 @@ fun AssistantOverlayContent(
     val expandHandoffThresholdPx = with(density) { 210.dp.toPx() }
     val slideDistancePx = with(density) { 110.dp.toPx() }
 
-    // Drag-up morph factor (0f = normal pill, 1f = full-app handoff preview, matching 8625.mp4 12.3s-16.8s)
     val dragUpPx = (-dragOffsetPx.value).coerceAtLeast(0f)
     val dragUpProgress = (dragUpPx / expandHandoffThresholdPx).coerceIn(0f, 1.35f)
     val dragDownPx = dragOffsetPx.value.coerceAtLeast(0f)
 
-    // Pill geometry interpolation during upward drag
     val baseHorizontalMarginDp = if (turns.isNotEmpty()) 16f else 32f
     val morphHorizontalMarginDp = (baseHorizontalMarginDp * (1f - (dragUpProgress - 0.55f).coerceIn(0f, 0.8f) * 0.7f)).coerceAtLeast(12f)
     val morphExtraHeightDp = with(density) { (dragUpPx * 0.92f).toDp() }
     val morphCornerRadiusDp = (40f - 12f * dragUpProgress.coerceIn(0f, 1f)).coerceAtLeast(24f)
     val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
-
-    val latestQuickMediaItems by rememberUpdatedState(quickMediaItems)
-    val latestHasAttachments by rememberUpdatedState(attachedMediaUris.isNotEmpty())
-    val latestShowAttach by rememberUpdatedState(showAttachSheet)
-    val latestInputText by rememberUpdatedState(inputText)
-    val latestSelectedTool by rememberUpdatedState(selectedToolMode)
 
     Box(
         modifier = Modifier
@@ -877,7 +884,6 @@ fun AssistantOverlayContent(
                 }
             }
     ) {
-        // Entrance-only 4-edge sweep + localized bottom pill halo (0% on idle!)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             EntranceAuroraShader(
                 sweepAlpha = entranceSweepAlpha.value,
@@ -895,7 +901,6 @@ fun AssistantOverlayContent(
             )
         }
 
-        // Bottom-anchored floating assistant stack (response card + quick media row + contextual chip + pill)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -914,7 +919,6 @@ fun AssistantOverlayContent(
                 },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Inline streaming response card directly above the pill (zero border, soft inner sheen)
             AnimatedVisibility(
                 visible = turns.isNotEmpty() && dragUpProgress < 0.15f,
                 enter = expandVertically(
@@ -926,272 +930,54 @@ fun AssistantOverlayContent(
                     animationSpec = tween(durationMillis = 170, easing = EmphasizedAccelerateEasing)
                 ) + fadeOut(tween(140))
             ) {
-                val scrollState = rememberScrollState()
-                val lastTurn = turns.lastOrNull()
-
-                LaunchedEffect(lastTurn?.responseText?.length, lastTurn?.thoughts?.length, turns.size) {
-                    if (isAnyStreaming) {
-                        scrollState.animateScrollTo(scrollState.maxValue)
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 10.dp)
-                        .clip(RoundedCornerShape(28.dp))
-                        .geminiSoftContainer(
-                            coreColor = coreSurfaceColor,
-                            sheenColor = sheenColor,
-                            cornerRadiusDp = 28f
+                OverlayResponseCard(
+                    turns = turns,
+                    isAnyStreaming = isAnyStreaming,
+                    copiedTurnId = copiedTurnId,
+                    coreSurfaceColor = coreSurfaceColor,
+                    sheenColor = sheenColor,
+                    colorPrimary = colorPrimary,
+                    onStop = {
+                        NimbusHaptics.tap(context)
+                        activeStreamJob?.cancel()
+                        activeStreamJob = null
+                    },
+                    onCopy = { turn ->
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Nimbus", turn.responseText))
+                        NimbusHaptics.confirm(context)
+                        copiedTurnId = turn.id
+                        scope.launch {
+                            delay(1600)
+                            if (copiedTurnId == turn.id) copiedTurnId = null
+                        }
+                    },
+                    onReset = {
+                        NimbusHaptics.tap(context)
+                        activeStreamJob?.cancel()
+                        activeStreamJob = null
+                        turns = emptyList()
+                        sessionCid = null
+                        sessionRid = null
+                        sessionRcid = null
+                    },
+                    onOpenInChat = {
+                        NimbusHaptics.tap(context)
+                        onLaunchMain(
+                            null,
+                            selectedToolMode,
+                            null,
+                            false,
+                            sessionCid,
+                            turns.firstOrNull()?.userPrompt?.take(48)
                         )
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {}
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            GeminiOfficialSparkle(
-                                size = 20.dp,
-                                isAnimating = isAnyStreaming
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = when {
-                                    lastTurn?.isStreaming == true && lastTurn.responseText.isEmpty() -> "Думает..."
-                                    isAnyStreaming -> "Отвечает..."
-                                    else -> "Nimbus"
-                                },
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f)
-                            )
-
-                            if (isAnyStreaming) {
-                                IconButton(
-                                    onClick = {
-                                        NimbusHaptics.tap(context)
-                                        activeStreamJob?.cancel()
-                                        activeStreamJob = null
-                                    },
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Stop,
-                                        contentDescription = "Остановить",
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            } else if (lastTurn != null && lastTurn.responseText.isNotBlank()) {
-                                IconButton(
-                                    onClick = {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cm?.setPrimaryClip(ClipData.newPlainText("Nimbus", lastTurn.responseText))
-                                        NimbusHaptics.confirm(context)
-                                        copiedTurnId = lastTurn.id
-                                        scope.launch {
-                                            delay(1600)
-                                            if (copiedTurnId == lastTurn.id) copiedTurnId = null
-                                        }
-                                    },
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (copiedTurnId == lastTurn.id) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                        contentDescription = "Копировать",
-                                        tint = if (copiedTurnId == lastTurn.id) colorPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                }
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    NimbusHaptics.tap(context)
-                                    activeStreamJob?.cancel()
-                                    activeStreamJob = null
-                                    turns = emptyList()
-                                    sessionCid = null
-                                    sessionRid = null
-                                    sessionRcid = null
-                                },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = "Новый запрос",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-
-                            Surface(
-                                onClick = {
-                                    NimbusHaptics.tap(context)
-                                    onLaunchMain(
-                                        null,
-                                        selectedToolMode,
-                                        null,
-                                        false,
-                                        sessionCid,
-                                        turns.firstOrNull()?.userPrompt?.take(48)
-                                    )
-                                },
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Text(
-                                        text = "В чат",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 360.dp)
-                                .verticalScroll(scrollState),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            turns.forEach { turn ->
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.End
-                                    ) {
-                                        Surface(
-                                            shape = RoundedCornerShape(18.dp),
-                                            color = MaterialTheme.colorScheme.surfaceContainerHigh
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                                            ) {
-                                                if (turn.attachedScreen || turn.attachedMediaCount > 0) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Outlined.Screenshot,
-                                                            contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                            modifier = Modifier.size(13.dp)
-                                                        )
-                                                        Text(
-                                                            text = buildString {
-                                                                if (turn.attachedScreen) append("Скриншот экрана")
-                                                                if (turn.attachedScreen && turn.attachedMediaCount > 0) append(" + ")
-                                                                if (turn.attachedMediaCount > 0) append("Медиа: ${turn.attachedMediaCount}")
-                                                            },
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                    }
-                                                }
-                                                Text(
-                                                    text = turn.userPrompt,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = MaterialTheme.colorScheme.onSurface
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    if (turn.thoughts.isNotBlank() || turn.taskSteps.isNotEmpty()) {
-                                        ThinkingCard(
-                                            thoughts = turn.thoughts,
-                                            isStreaming = turn.isStreaming,
-                                            taskSteps = turn.taskSteps,
-                                            taskStatus = turn.taskStatus,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    }
-
-                                    if (turn.responseText.isNotBlank()) {
-                                        MarkdownRenderer(
-                                            content = turn.responseText,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    } else if (turn.isStreaming && turn.thoughts.isBlank()) {
-                                        Text(
-                                            text = if (turn.attachedScreen) "Анализирую экран..." else "Формирую ответ...",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-
-                                    if (turn.errorMessage != null) {
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = MaterialTheme.colorScheme.errorContainer
-                                        ) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text(
-                                                    text = turn.errorMessage,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Surface(
-                                                    onClick = { submitInlinePrompt(turn.userPrompt, turn.attachedScreen) },
-                                                    shape = CircleShape,
-                                                    color = MaterialTheme.colorScheme.error
-                                                ) {
-                                                    Text(
-                                                        text = "Повторить",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onError,
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    },
+                    onRetry = { turn ->
+                        submitInlinePrompt(turn.userPrompt, turn.attachedScreen)
                     }
-                }
+                )
             }
 
-            // Quick Media Hold Row rendered directly above the pill (zero sub-window Popup clipping issues)
             AnimatedVisibility(
                 visible = isHoldingQuickMedia && quickMediaItems.isNotEmpty(),
                 enter = fadeIn(tween(130)) + scaleIn(
@@ -1217,494 +1003,855 @@ fun AssistantOverlayContent(
                 }
             }
 
-            // Single flush-left contextual chip above the pill (matches 8625.mp4: 24dp radius, 0dp border, 0dp shadow)
             AnimatedVisibility(
                 visible = !showAttachSheet && !isHoldingQuickMedia && (hasScreenshot || attachScreenToNext) && dragUpProgress < 0.08f,
                 enter = fadeIn(tween(170, easing = EmphasizedDecelerateEasing)) + slideInVertically(initialOffsetY = { it / 2 }),
                 exit = fadeOut(tween(120, easing = EmphasizedAccelerateEasing))
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = baseHorizontalMarginDp.dp)
-                        .padding(bottom = 12.dp)
-                        .graphicsLayer {
-                            val p = chipProgress.value
-                            alpha = p.coerceIn(0f, 1f) * morphInteriorAlpha
-                            translationY = (1f - p) * 16f
-                        },
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(24.dp))
-                            .geminiSoftContainer(
-                                coreColor = if (attachScreenToNext) MaterialTheme.colorScheme.primaryContainer else coreSurfaceColor,
-                                sheenColor = sheenColor,
-                                cornerRadiusDp = 24f
-                            )
-                            .clickable {
-                                NimbusHaptics.tap(context)
-                                if (inputText.isNotBlank()) {
-                                    submitInlinePrompt(inputText, includeScreenshot = true)
-                                } else {
-                                    attachScreenToNext = !attachScreenToNext
-                                }
-                            }
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (attachScreenToNext) Icons.Rounded.Check else Icons.Outlined.Screenshot,
-                                contentDescription = null,
-                                tint = if (attachScreenToNext) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(19.dp)
-                            )
-                            Text(
-                                text = if (attachScreenToNext) "Экран прикреплён" else "Спросить об этом экране",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                                color = if (attachScreenToNext) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                            )
+                OverlayScreenContextChip(
+                    attachScreenToNext = attachScreenToNext,
+                    baseHorizontalMarginDp = baseHorizontalMarginDp,
+                    chipProgress = chipProgress.value,
+                    morphInteriorAlpha = morphInteriorAlpha,
+                    coreSurfaceColor = coreSurfaceColor,
+                    sheenColor = sheenColor,
+                    onClick = {
+                        NimbusHaptics.tap(context)
+                        if (inputText.isNotBlank()) {
+                            submitInlinePrompt(inputText, includeScreenshot = true)
+                        } else {
+                            attachScreenToNext = !attachScreenToNext
                         }
+                    }
+                )
+            }
+
+            OverlayComposerPill(
+                inputText = inputText,
+                onInputTextChange = { inputText = it },
+                hasTurns = turns.isNotEmpty(),
+                attachedMediaUris = attachedMediaUris,
+                onRemoveAttachedMedia = { uri -> attachedMediaUris = attachedMediaUris.filterNot { it == uri } },
+                onAddAttachedMedia = { uri ->
+                    if (uri !in attachedMediaUris) {
+                        attachedMediaUris = attachedMediaUris + uri
+                        NimbusHaptics.confirm(context)
+                    }
+                },
+                quickMediaItems = quickMediaItems,
+                onToggleAttachSheet = { showAttachSheet = !showAttachSheet },
+                onHoldingQuickMediaChange = { isHoldingQuickMedia = it },
+                onHoveredMediaIndexChange = { hoveredMediaIndex = it },
+                onHoveringAllMediaChange = { isHoveringAllMedia = it },
+                isListening = isListening,
+                partialTranscript = partialTranscript,
+                rmsLevel = rmsLevel,
+                attachScreenToNext = attachScreenToNext,
+                morphHorizontalMarginDp = morphHorizontalMarginDp,
+                morphExtraHeightDp = morphExtraHeightDp,
+                morphCornerRadiusDp = morphCornerRadiusDp,
+                morphInteriorAlpha = morphInteriorAlpha,
+                coreSurfaceColor = coreSurfaceColor,
+                sheenColor = sheenColor,
+                colorPrimary = colorPrimary,
+                dragOffsetPx = dragOffsetPx,
+                dismissThresholdPx = dismissThresholdPx,
+                expandHandoffThresholdPx = expandHandoffThresholdPx,
+                onSmoothDismiss = ::smoothDismiss,
+                onExpandToChat = {
+                    NimbusHaptics.confirm(context)
+                    onLaunchMain(
+                        inputText.takeIf { it.isNotBlank() },
+                        selectedToolMode,
+                        null,
+                        attachScreenToNext,
+                        sessionCid,
+                        turns.firstOrNull()?.userPrompt?.take(48)
+                    )
+                },
+                onPickPhotosFallback = {
+                    onLaunchMain(inputText, selectedToolMode, "pick_photos", false, sessionCid, null)
+                },
+                onRequestMediaPermission = onRequestMediaPermission,
+                onSubmit = { submitInlinePrompt(inputText, attachScreenToNext) },
+                onMicClick = {
+                    NimbusHaptics.tap(context)
+                    if (isListening) {
+                        voiceController.stopListening()
+                    } else {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            startOverlayVoice()
+                        } else if (onRequestMicPermission != null) {
+                            onRequestMicPermission()
+                        } else {
+                            Toast.makeText(
+                                context,
+                                "Разреши доступ к микрофону в настройках Nimbus",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            )
+        }
+
+        OverlayAttachSheet(
+            visible = showAttachSheet,
+            selectedToolMode = selectedToolMode,
+            personalAiEnabled = personalAiEnabled,
+            mapsEnabled = mapsEnabled,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            onTogglePersonalIntelligence = { enabled ->
+                personalAiEnabled = enabled
+                NimbusHaptics.toggle(context, enabled)
+            },
+            onLaunchAction = { action ->
+                showAttachSheet = false
+                onLaunchMain(inputText, selectedToolMode, action, false, sessionCid, null)
+            },
+            onSelectTool = { mode ->
+                selectedToolMode = if (selectedToolMode == mode) null else mode
+                NimbusHaptics.tap(context)
+                showAttachSheet = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun OverlayResponseCard(
+    turns: List<OverlayTurn>,
+    isAnyStreaming: Boolean,
+    copiedTurnId: Long?,
+    coreSurfaceColor: Color,
+    sheenColor: Color,
+    colorPrimary: Color,
+    onStop: () -> Unit,
+    onCopy: (OverlayTurn) -> Unit,
+    onReset: () -> Unit,
+    onOpenInChat: () -> Unit,
+    onRetry: (OverlayTurn) -> Unit
+) {
+    val scrollState = rememberScrollState()
+    val lastTurn = turns.lastOrNull()
+
+    LaunchedEffect(lastTurn?.responseText?.length, lastTurn?.thoughts?.length, turns.size) {
+        if (isAnyStreaming) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 10.dp)
+            .clip(RoundedCornerShape(28.dp))
+            .geminiSoftContainer(
+                coreColor = coreSurfaceColor,
+                sheenColor = sheenColor,
+                cornerRadiusDp = 28f
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {}
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GeminiOfficialSparkle(
+                    size = 20.dp,
+                    isAnimating = isAnyStreaming
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = when {
+                        lastTurn?.isStreaming == true && lastTurn.responseText.isEmpty() -> "Думает..."
+                        isAnyStreaming -> "Отвечает..."
+                        else -> "Nimbus"
+                    },
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+
+                if (isAnyStreaming) {
+                    IconButton(onClick = onStop, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = "Остановить",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else if (lastTurn != null && lastTurn.responseText.isNotBlank()) {
+                    IconButton(onClick = { onCopy(lastTurn) }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = if (copiedTurnId == lastTurn.id) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = "Копировать",
+                            tint = if (copiedTurnId == lastTurn.id) colorPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                IconButton(onClick = onReset, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Новый запрос",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Surface(
+                    onClick = onOpenInChat,
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "В чат",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp)
+                        )
                     }
                 }
             }
 
-            // Reference Gemini floating pill (0dp border, dark core + soft inward sheen, drag-up morph & drag-down dismiss)
-            Box(
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = morphHorizontalMarginDp.dp)
-                    .heightIn(min = 76.dp + morphExtraHeightDp)
-                    .clip(RoundedCornerShape(morphCornerRadiusDp.dp))
-                    .geminiSoftContainer(
-                        coreColor = coreSurfaceColor,
-                        sheenColor = sheenColor,
-                        cornerRadiusDp = morphCornerRadiusDp
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                turns.forEach { turn ->
+                    OverlayTurnItem(turn = turn, onRetry = { onRetry(turn) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayTurnItem(
+    turn: OverlayTurn,
+    onRetry: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    if (turn.attachedScreen || turn.attachedMediaCount > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Screenshot,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = buildString {
+                                    if (turn.attachedScreen) append("Скриншот экрана")
+                                    if (turn.attachedScreen && turn.attachedMediaCount > 0) append(" + ")
+                                    if (turn.attachedMediaCount > 0) append("Медиа: ${turn.attachedMediaCount}")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Text(
+                        text = turn.userPrompt,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragEnd = {
-                                val current = dragOffsetPx.value
-                                when {
-                                    current > dismissThresholdPx -> smoothDismiss()
-                                    current < -expandHandoffThresholdPx -> {
-                                        NimbusHaptics.confirm(context)
-                                        onLaunchMain(
-                                            latestInputText.takeIf { it.isNotBlank() },
-                                            latestSelectedTool,
-                                            null,
-                                            attachScreenToNext,
-                                            sessionCid,
-                                            turns.firstOrNull()?.userPrompt?.take(48)
-                                        )
-                                    }
-                                    else -> {
-                                        scope.launch {
-                                            dragOffsetPx.animateTo(
-                                                targetValue = 0f,
-                                                animationSpec = spring(
-                                                    dampingRatio = 0.76f,
-                                                    stiffness = 440f
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                            },
-                            onDragCancel = {
+                }
+            }
+        }
+
+        if (turn.thoughts.isNotBlank() || turn.taskSteps.isNotEmpty()) {
+            ThinkingCard(
+                thoughts = turn.thoughts,
+                isStreaming = turn.isStreaming,
+                taskSteps = turn.taskSteps,
+                taskStatus = turn.taskStatus,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (turn.responseText.isNotBlank()) {
+            MarkdownRenderer(
+                content = turn.responseText,
+                modifier = Modifier.fillMaxWidth()
+            )
+        } else if (turn.isStreaming && turn.thoughts.isBlank()) {
+            Text(
+                text = if (turn.attachedScreen) "Анализирую экран..." else "Формирую ответ...",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (turn.errorMessage != null) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.errorContainer
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = turn.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        onClick = onRetry,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.error
+                    ) {
+                        Text(
+                            text = "Повторить",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onError,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayScreenContextChip(
+    attachScreenToNext: Boolean,
+    baseHorizontalMarginDp: Float,
+    chipProgress: Float,
+    morphInteriorAlpha: Float,
+    coreSurfaceColor: Color,
+    sheenColor: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = baseHorizontalMarginDp.dp)
+            .padding(bottom = 12.dp)
+            .graphicsLayer {
+                alpha = chipProgress.coerceIn(0f, 1f) * morphInteriorAlpha
+                translationY = (1f - chipProgress) * 16f
+            },
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(24.dp))
+                .geminiSoftContainer(
+                    coreColor = if (attachScreenToNext) MaterialTheme.colorScheme.primaryContainer else coreSurfaceColor,
+                    sheenColor = sheenColor,
+                    cornerRadiusDp = 24f
+                )
+                .clickable(onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (attachScreenToNext) Icons.Rounded.Check else Icons.Outlined.Screenshot,
+                    contentDescription = null,
+                    tint = if (attachScreenToNext) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(19.dp)
+                )
+                Text(
+                    text = if (attachScreenToNext) "Экран прикреплён" else "Спросить об этом экране",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                    color = if (attachScreenToNext) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayComposerPill(
+    inputText: String,
+    onInputTextChange: (String) -> Unit,
+    hasTurns: Boolean,
+    attachedMediaUris: List<Uri>,
+    onRemoveAttachedMedia: (Uri) -> Unit,
+    onAddAttachedMedia: (Uri) -> Unit,
+    quickMediaItems: List<QuickMediaEntry>,
+    onToggleAttachSheet: () -> Unit,
+    onHoldingQuickMediaChange: (Boolean) -> Unit,
+    onHoveredMediaIndexChange: (Int?) -> Unit,
+    onHoveringAllMediaChange: (Boolean) -> Unit,
+    isListening: Boolean,
+    partialTranscript: String,
+    rmsLevel: Float,
+    attachScreenToNext: Boolean,
+    morphHorizontalMarginDp: Float,
+    morphExtraHeightDp: Dp,
+    morphCornerRadiusDp: Float,
+    morphInteriorAlpha: Float,
+    coreSurfaceColor: Color,
+    sheenColor: Color,
+    colorPrimary: Color,
+    dragOffsetPx: Animatable<Float, *>,
+    dismissThresholdPx: Float,
+    expandHandoffThresholdPx: Float,
+    onSmoothDismiss: () -> Unit,
+    onExpandToChat: () -> Unit,
+    onPickPhotosFallback: () -> Unit,
+    onRequestMediaPermission: (() -> Unit)?,
+    onSubmit: () -> Unit,
+    onMicClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latestQuickMediaItems by rememberUpdatedState(quickMediaItems)
+    val latestHasAttachments by rememberUpdatedState(attachedMediaUris.isNotEmpty())
+    val latestOnToggleAttach by rememberUpdatedState(onToggleAttachSheet)
+    val latestOnExpandToChat by rememberUpdatedState(onExpandToChat)
+    val latestOnPickPhotosFallback by rememberUpdatedState(onPickPhotosFallback)
+    val latestOnAddAttachedMedia by rememberUpdatedState(onAddAttachedMedia)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = morphHorizontalMarginDp.dp)
+            .heightIn(min = 76.dp + morphExtraHeightDp)
+            .clip(RoundedCornerShape(morphCornerRadiusDp.dp))
+            .geminiSoftContainer(
+                coreColor = coreSurfaceColor,
+                sheenColor = sheenColor,
+                cornerRadiusDp = morphCornerRadiusDp
+            )
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragEnd = {
+                        val current = dragOffsetPx.value
+                        when {
+                            current > dismissThresholdPx -> onSmoothDismiss()
+                            current < -expandHandoffThresholdPx -> latestOnExpandToChat()
+                            else -> {
                                 scope.launch {
                                     dragOffsetPx.animateTo(
                                         targetValue = 0f,
-                                        animationSpec = spring(
-                                            dampingRatio = 0.76f,
-                                            stiffness = 440f
-                                        )
+                                        animationSpec = spring(dampingRatio = 0.76f, stiffness = 440f)
                                     )
-                                }
-                            },
-                            onVerticalDrag = { _, dragAmount ->
-                                val next = (dragOffsetPx.value + dragAmount).coerceIn(
-                                    -expandHandoffThresholdPx * 1.45f,
-                                    dismissThresholdPx * 2.2f
-                                )
-                                scope.launch { dragOffsetPx.snapTo(next) }
-                            }
-                        )
-                    }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {}
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp, bottom = 12.dp, start = 14.dp, end = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    // Top drag handle (32dp x 2.5dp, matches 8625.mp4)
-                    Box(
-                        modifier = Modifier
-                            .width(32.dp)
-                            .height(2.5.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f))
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Attached quick-media thumbnails strip (if any selected via '+' hold gesture)
-                    AnimatedVisibility(
-                        visible = attachedMediaUris.isNotEmpty() && morphInteriorAlpha > 0.2f
-                    ) {
-                        LazyRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            items(attachedMediaUris, key = { it.toString() }) { uri ->
-                                Box(modifier = Modifier.size(54.dp)) {
-                                    AsyncImage(
-                                        model = uri,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .clip(RoundedCornerShape(14.dp))
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(2.dp)
-                                            .size(18.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.Black.copy(alpha = 0.65f))
-                                            .clickable {
-                                                attachedMediaUris = attachedMediaUris.filterNot { it == uri }
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "Удалить",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                    }
                                 }
                             }
                         }
-                    }
-
-                    // Main pill interior row (fades smoothly during drag-up morph)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .graphicsLayer { alpha = morphInteriorAlpha },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // '+' button with tap -> full-width attach sheet, hold (220ms) -> quick media strip
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        val quickUp = withTimeoutOrNull(220L) {
-                                            waitForUpOrCancellation()
-                                        }
-                                        if (quickUp != null) {
-                                            NimbusHaptics.tap(context)
-                                            showAttachSheet = !latestShowAttach
-                                            return@awaitEachGesture
-                                        }
-
-                                        if (!hasAnyMediaPermission()) {
-                                            if (onRequestMediaPermission != null) {
-                                                onRequestMediaPermission()
-                                            } else {
-                                                onLaunchMain(latestInputText, latestSelectedTool, "pick_photos", false, sessionCid, null)
-                                            }
-                                            return@awaitEachGesture
-                                        }
-
-                                        isHoldingQuickMedia = true
-                                        hoveredMediaIndex = null
-                                        isHoveringAllMedia = false
-                                        NimbusHaptics.confirm(context)
-
-                                        var lastHovered: Int? = null
-                                        var lastAll = false
-
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull() ?: break
-                                            change.consume()
-
-                                            val dxDp = change.position.x.toDp().value
-                                            val dyDp = change.position.y.toDp().value + (if (latestHasAttachments) 64f else 0f)
-                                            val curItems = latestQuickMediaItems
-
-                                            val nowAll = dyDp < -104f
-                                            val nowIdx = if (!nowAll && dyDp in -104f..-8f && dxDp >= -14f && curItems.isNotEmpty()) {
-                                                ((dxDp + 8f) / 72f).toInt().coerceIn(0, curItems.lastIndex)
-                                            } else {
-                                                null
-                                            }
-
-                                            if (nowIdx != lastHovered || nowAll != lastAll) {
-                                                if (nowIdx != null || nowAll) NimbusHaptics.tick(context)
-                                                lastHovered = nowIdx
-                                                lastAll = nowAll
-                                                hoveredMediaIndex = nowIdx
-                                                isHoveringAllMedia = nowAll
-                                            }
-
-                                            if (!change.pressed) {
-                                                isHoldingQuickMedia = false
-                                                hoveredMediaIndex = null
-                                                isHoveringAllMedia = false
-                                                if (lastAll) {
-                                                    onLaunchMain(latestInputText, latestSelectedTool, "pick_photos", false, sessionCid, null)
-                                                } else if (lastHovered != null && lastHovered in curItems.indices) {
-                                                    val chosen = curItems[lastHovered].uri
-                                                    if (chosen !in attachedMediaUris) {
-                                                        attachedMediaUris = attachedMediaUris + chosen
-                                                        NimbusHaptics.confirm(context)
-                                                    }
-                                                }
-                                                break
-                                            }
-                                        }
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "Вложения и инструменты",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(22.dp)
+                    },
+                    onDragCancel = {
+                        scope.launch {
+                            dragOffsetPx.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(dampingRatio = 0.76f, stiffness = 440f)
                             )
                         }
+                    },
+                    onVerticalDrag = { _, dragAmount ->
+                        val next = (dragOffsetPx.value + dragAmount).coerceIn(
+                            -expandHandoffThresholdPx * 1.45f,
+                            dismissThresholdPx * 2.2f
+                        )
+                        scope.launch { dragOffsetPx.snapTo(next) }
+                    }
+                )
+            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {}
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp, bottom = 12.dp, start = 14.dp, end = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(32.dp)
+                    .height(2.5.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f))
+            )
 
-                        Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-                        Box(
-                            modifier = Modifier.weight(1f),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            if (isListening) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    OverlayVoiceWaveBars(color = colorPrimary)
-                                    Text(
-                                        text = partialTranscript.ifBlank { "Слушаю..." },
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            } else {
-                                BasicTextField(
-                                    value = inputText,
-                                    onValueChange = { inputText = it },
-                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    ),
-                                    cursorBrush = SolidColor(colorPrimary),
-                                    maxLines = 4,
-                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                    keyboardActions = KeyboardActions(
-                                        onSend = {
-                                            if (inputText.isNotBlank() || attachedMediaUris.isNotEmpty() || attachScreenToNext) {
-                                                submitInlinePrompt(inputText, attachScreenToNext)
-                                            }
-                                        }
-                                    ),
-                                    decorationBox = { innerTextField ->
-                                        if (inputText.isEmpty()) {
-                                            Text(
-                                                text = if (turns.isEmpty()) "Спросить Nimbus" else "Уточнить...",
-                                                style = MaterialTheme.typography.bodyLarge,
-                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
-                                            )
-                                        }
-                                        innerTextField()
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
+            AnimatedVisibility(visible = attachedMediaUris.isNotEmpty() && morphInteriorAlpha > 0.2f) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(attachedMediaUris, key = { it.toString() }) { uri ->
+                        Box(modifier = Modifier.size(54.dp)) {
+                            AsyncImage(
+                                model = uri,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(14.dp))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(2.dp)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.65f))
+                                    .clickable { onRemoveAttachedMedia(uri) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Удалить",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp)
                                 )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.width(6.dp))
-
-                        // Right action slot: Send (when text/attachments present) or Reference Mic (filled green circle when listening, clean icon when idle)
-                        val canSend = inputText.isNotBlank() || attachedMediaUris.isNotEmpty()
-                        AnimatedContent(
-                            targetState = canSend,
-                            transitionSpec = {
-                                (scaleIn(spring(dampingRatio = 0.78f, stiffness = 500f)) + fadeIn(tween(120))) togetherWith
-                                    (scaleOut(tween(90)) + fadeOut(tween(90)))
-                            },
-                            label = "overlay_trailing_btn"
-                        ) { sendMode ->
-                            if (sendMode) {
-                                Surface(
-                                    onClick = { submitInlinePrompt(inputText, attachScreenToNext) },
-                                    shape = CircleShape,
-                                    color = colorPrimary,
-                                    modifier = Modifier.size(44.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.ArrowUpward,
-                                            contentDescription = "Отправить",
-                                            tint = MaterialTheme.colorScheme.onPrimary,
-                                            modifier = Modifier.size(21.dp)
-                                        )
-                                    }
-                                }
-                            } else {
-                                val micScale by animateFloatAsState(
-                                    targetValue = if (isListening) (1.0f + (rmsLevel / 120f).coerceIn(0f, 0.08f)) else 1.0f,
-                                    animationSpec = tween(durationMillis = 90),
-                                    label = "mic_pulse"
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .graphicsLayer {
-                                            scaleX = micScale
-                                            scaleY = micScale
-                                        }
-                                        .clip(CircleShape)
-                                        .background(if (isListening) colorPrimary else Color.Transparent)
-                                        .clickable {
-                                            NimbusHaptics.tap(context)
-                                            if (isListening) {
-                                                voiceController.stopListening()
-                                            } else {
-                                                val granted = ContextCompat.checkSelfPermission(
-                                                    context,
-                                                    Manifest.permission.RECORD_AUDIO
-                                                ) == PackageManager.PERMISSION_GRANTED
-                                                if (granted) {
-                                                    startOverlayVoice()
-                                                } else if (onRequestMicPermission != null) {
-                                                    onRequestMicPermission()
-                                                } else {
-                                                    Toast.makeText(
-                                                        context,
-                                                        "Разреши доступ к микрофону в настройках Nimbus",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                }
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Mic,
-                                        contentDescription = if (isListening) "Остановить запись" else "Голосовой ввод",
-                                        tint = if (isListening) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Full-width bottom attach/tools sheet (matches 8625.mp4 00:08-00:11: 100% width, 42dp top radius, surfaceContainerLow)
-        val attachRowState = rememberLazyListState()
-        LaunchedEffect(showAttachSheet) {
-            if (showAttachSheet) {
-                attachRowState.scrollToItem(0)
-            }
-        }
-
-        AnimatedVisibility(
-            visible = showAttachSheet,
-            enter = slideInVertically(
-                initialOffsetY = { it },
-                animationSpec = tween(durationMillis = 280, easing = EmphasizedDecelerateEasing)
-            ) + fadeIn(tween(180)),
-            exit = slideOutVertically(
-                targetOffsetY = { it },
-                animationSpec = tween(durationMillis = 180, easing = EmphasizedAccelerateEasing)
-            ) + fadeOut(tween(150)),
-            modifier = Modifier.align(Alignment.BottomCenter)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(topStart = 42.dp, topEnd = 42.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                tonalElevation = 0.dp,
-                shadowElevation = 0.dp,
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {}
+                    .graphicsLayer { alpha = morphInteriorAlpha },
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                val quickUp = withTimeoutOrNull(220L) {
+                                    waitForUpOrCancellation()
+                                }
+                                if (quickUp != null) {
+                                    NimbusHaptics.tap(context)
+                                    latestOnToggleAttach()
+                                    return@awaitEachGesture
+                                }
+
+                                if (!hasAnyOverlayMediaPermission(context)) {
+                                    if (onRequestMediaPermission != null) {
+                                        onRequestMediaPermission()
+                                    } else {
+                                        latestOnPickPhotosFallback()
+                                    }
+                                    return@awaitEachGesture
+                                }
+
+                                onHoldingQuickMediaChange(true)
+                                onHoveredMediaIndexChange(null)
+                                onHoveringAllMediaChange(false)
+                                NimbusHaptics.confirm(context)
+
+                                var lastHovered: Int? = null
+                                var lastAll = false
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull() ?: break
+                                    change.consume()
+
+                                    val dxDp = change.position.x.toDp().value
+                                    val dyDp = change.position.y.toDp().value + (if (latestHasAttachments) 64f else 0f)
+                                    val curItems = latestQuickMediaItems
+
+                                    val nowAll = dyDp < -104f
+                                    val nowIdx = if (!nowAll && dyDp in -104f..-8f && dxDp >= -14f && curItems.isNotEmpty()) {
+                                        ((dxDp + 8f) / 72f).toInt().coerceIn(0, curItems.lastIndex)
+                                    } else {
+                                        null
+                                    }
+
+                                    if (nowIdx != lastHovered || nowAll != lastAll) {
+                                        if (nowIdx != null || nowAll) NimbusHaptics.tick(context)
+                                        lastHovered = nowIdx
+                                        lastAll = nowAll
+                                        onHoveredMediaIndexChange(nowIdx)
+                                        onHoveringAllMediaChange(nowAll)
+                                    }
+
+                                    if (!change.pressed) {
+                                        onHoldingQuickMediaChange(false)
+                                        onHoveredMediaIndexChange(null)
+                                        onHoveringAllMediaChange(false)
+                                        if (lastAll) {
+                                            latestOnPickPhotosFallback()
+                                        } else if (lastHovered != null && lastHovered in curItems.indices) {
+                                            latestOnAddAttachedMedia(curItems[lastHovered].uri)
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
-                    // Reference drag handle (54dp x 4.5dp)
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 10.dp, bottom = 10.dp)
-                            .width(54.dp)
-                            .height(4.5.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f))
-                    )
-                    NimbusAttachSheetContent(
-                        selectedToolMode = selectedToolMode,
-                        personalIntelligenceEnabled = personalAiEnabled,
-                        onTogglePersonalIntelligence = { enabled ->
-                            personalAiEnabled = enabled
-                            NimbusHaptics.toggle(context, enabled)
-                        },
-                        onPickPhotos = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "pick_photos", false, sessionCid, null)
-                        },
-                        onTakePhoto = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "take_photo", false, sessionCid, null)
-                        },
-                        onPickFiles = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "pick_files", false, sessionCid, null)
-                        },
-                        onPickDrive = {
-                            showAttachSheet = false
-                            onLaunchMain(inputText, selectedToolMode, "pick_drive", false, sessionCid, null)
-                        },
-                        mapsEnabled = mapsEnabled,
-                        applyNavigationBarsPadding = true,
-                        tileRowState = attachRowState,
-                        onSelectTool = { mode ->
-                            selectedToolMode = if (selectedToolMode == mode) null else mode
-                            NimbusHaptics.tap(context)
-                            showAttachSheet = false
-                        }
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Вложения и инструменты",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    if (isListening) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OverlayVoiceWaveBars(color = colorPrimary)
+                            Text(
+                                text = partialTranscript.ifBlank { "Слушаю..." },
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        BasicTextField(
+                            value = inputText,
+                            onValueChange = onInputTextChange,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(colorPrimary),
+                            maxLines = 4,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (inputText.isNotBlank() || attachedMediaUris.isNotEmpty() || attachScreenToNext) {
+                                        onSubmit()
+                                    }
+                                }
+                            ),
+                            decorationBox = { innerTextField ->
+                                if (inputText.isEmpty()) {
+                                    Text(
+                                        text = if (!hasTurns) "Спросить Nimbus" else "Уточнить...",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+                                    )
+                                }
+                                innerTextField()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                OverlayTrailingActionButton(
+                    canSend = inputText.isNotBlank() || attachedMediaUris.isNotEmpty(),
+                    isListening = isListening,
+                    rmsLevel = rmsLevel,
+                    colorPrimary = colorPrimary,
+                    onSubmit = onSubmit,
+                    onMicClick = onMicClick
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayTrailingActionButton(
+    canSend: Boolean,
+    isListening: Boolean,
+    rmsLevel: Float,
+    colorPrimary: Color,
+    onSubmit: () -> Unit,
+    onMicClick: () -> Unit
+) {
+    AnimatedContent(
+        targetState = canSend,
+        transitionSpec = {
+            (scaleIn(spring(dampingRatio = 0.78f, stiffness = 500f)) + fadeIn(tween(120))) togetherWith
+                (scaleOut(tween(90)) + fadeOut(tween(90)))
+        },
+        label = "overlay_trailing_btn"
+    ) { sendMode ->
+        if (sendMode) {
+            Surface(
+                onClick = onSubmit,
+                shape = CircleShape,
+                color = colorPrimary,
+                modifier = Modifier.size(44.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowUpward,
+                        contentDescription = "Отправить",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            }
+        } else {
+            val micScale by animateFloatAsState(
+                targetValue = if (isListening) (1.0f + (rmsLevel / 120f).coerceIn(0f, 0.08f)) else 1.0f,
+                animationSpec = tween(durationMillis = 90),
+                label = "mic_pulse"
+            )
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .graphicsLayer {
+                        scaleX = micScale
+                        scaleY = micScale
+                    }
+                    .clip(CircleShape)
+                    .background(if (isListening) colorPrimary else Color.Transparent)
+                    .clickable(onClick = onMicClick),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Mic,
+                    contentDescription = if (isListening) "Остановить запись" else "Голосовой ввод",
+                    tint = if (isListening) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayAttachSheet(
+    visible: Boolean,
+    selectedToolMode: Int?,
+    personalAiEnabled: Boolean,
+    mapsEnabled: Boolean,
+    modifier: Modifier = Modifier,
+    onTogglePersonalIntelligence: (Boolean) -> Unit,
+    onLaunchAction: (String) -> Unit,
+    onSelectTool: (Int) -> Unit
+) {
+    val attachRowState = rememberLazyListState()
+    LaunchedEffect(visible) {
+        if (visible) {
+            attachRowState.scrollToItem(0)
+        }
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(
+            initialOffsetY = { it },
+            animationSpec = tween(durationMillis = 280, easing = EmphasizedDecelerateEasing)
+        ) + fadeIn(tween(180)),
+        exit = slideOutVertically(
+            targetOffsetY = { it },
+            animationSpec = tween(durationMillis = 180, easing = EmphasizedAccelerateEasing)
+        ) + fadeOut(tween(150)),
+        modifier = modifier
+    ) {
+        Surface(
+            shape = RoundedCornerShape(topStart = 42.dp, topEnd = 42.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {}
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 10.dp, bottom = 10.dp)
+                        .width(54.dp)
+                        .height(4.5.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f))
+                )
+                NimbusAttachSheetContent(
+                    selectedToolMode = selectedToolMode,
+                    personalIntelligenceEnabled = personalAiEnabled,
+                    onTogglePersonalIntelligence = onTogglePersonalIntelligence,
+                    onPickPhotos = { onLaunchAction("pick_photos") },
+                    onTakePhoto = { onLaunchAction("take_photo") },
+                    onPickFiles = { onLaunchAction("pick_files") },
+                    onPickDrive = { onLaunchAction("pick_drive") },
+                    mapsEnabled = mapsEnabled,
+                    applyNavigationBarsPadding = true,
+                    tileRowState = attachRowState,
+                    onSelectTool = onSelectTool
+                )
             }
         }
     }
