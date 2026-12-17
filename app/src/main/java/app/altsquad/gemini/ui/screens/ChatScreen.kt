@@ -254,6 +254,8 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.draw.drawWithContent
 import app.altsquad.gemini.ui.components.ChatHeaderContainer
+import androidx.compose.foundation.layout.wrapContentWidth
+import app.altsquad.gemini.ui.components.ChatBottomBackdropContainer
 import app.altsquad.gemini.ui.components.ChatHeaderStyle
 import app.altsquad.gemini.ui.components.ThinkingCard
 import app.altsquad.gemini.ui.components.resolveReasoningActionIcon
@@ -885,159 +887,26 @@ fun ChatScreen(
             }
 
             Scaffold(
-                containerColor = Color.Transparent,
-                snackbarHost = {
-                    val currentSnackbar = snackbarHostState.currentSnackbarData
-                    AnimatedContent(
-                        targetState = currentSnackbar,
-                        transitionSpec = {
-                            (fadeIn(expressiveEffectsSpring()) +
-                                slideInVertically(expressiveFastSpatialSpring()) { it / 2 } +
-                                scaleIn(expressiveFastSpatialSpring(), initialScale = 0.94f)) togetherWith
-                                (fadeOut(expressiveEffectsSpring()) +
-                                    slideOutVertically(expressiveFastSpatialSpring()) { it / 2 } +
-                                    scaleOut(expressiveFastSpatialSpring(), targetScale = 0.94f))
-                        },
-                        label = "nimbus_snackbar_anim"
-                    ) { data ->
-                        if (data != null) {
-                            val dismissState = rememberSwipeToDismissBoxState(
-                                confirmValueChange = { value ->
-                                    if (value != SwipeToDismissBoxValue.Settled) {
-                                        data.dismiss()
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                            )
-                            SwipeToDismissBox(
-                                state = dismissState,
-                                backgroundContent = {},
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(20.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    shadowElevation = 6.dp
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        Text(
-                                            text = data.visuals.message,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                fontWeight = FontWeight.Medium
-                                            ),
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        if (data.visuals.actionLabel != null) {
-                                            TextButton(onClick = { data.performAction() }) {
-                                                Text(
-                                                    text = data.visuals.actionLabel.orEmpty(),
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                bottomBar = {
-                    GeminiComposer(
-                        text = inputText,
-                        onTextChange = setInputText,
-                        attachments = uiState.pendingAttachments,
-                        onRemoveAttachment = onRemoveAttachment,
-                        onPreviewAttachment = { att ->
-                            if (att.mimeType.startsWith("image/", ignoreCase = true)) {
-                                previewImage = GeneratedImage(url = att.localUri, title = att.fileName)
-                            }
-                        },
-                        onAddQuickMediaUri = { uri -> onAddAttachments(listOf(uri)) },
-                        managedSkills = uiState.managedSkills,
-                        recommendedSkills = uiState.recommendedSkills,
-                        connectors = uiState.connectors,
-                        onEnsureMentionsLoaded = onEnsureMentionsLoaded,
-                        onPickPhotos = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                            )
-                        },
-                        onPickFiles = {
-                            filePickerLauncher.launch(arrayOf("*/*"))
-                        },
-                        onPickDrive = {
-                            val driveIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                                type = "*/*"
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                                setPackage("com.google.android.apps.docs")
-                            }
-                            runCatching {
-                                drivePickerLauncher.launch(driveIntent)
-                            }.onFailure {
-                                runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
-                            }
-                        },
-                        onTakePhoto = {
-                            runCatching { cameraLauncher.launch(null) }
-                        },
-                        onAttachCode = {
-                            showAttachCodeDialog = true
-                        },
-                        mapsEnabled = uiState.settings.mapsEnabled,
-                        onOpenMaps = {
-                            showMapPickerDialog = true
-                        },
-                        personalIntelligenceEnabled = uiState.settings.personalIntelligenceEnabled,
-                        onTogglePersonalIntelligence = onTogglePersonalIntelligence,
-                        hasProSubscription = uiState.hasProSubscription,
-                        isTaskMode = effectiveTaskMode,
-                        onSetTaskMode = onSetTaskMode,
-                        isTemporaryChat = uiState.isTemporaryChat,
-                        selectedToolMode = uiState.selectedToolMode,
-                        onSelectToolMode = onSetToolMode,
-                        isStreaming = uiState.isStreaming,
-                        onSend = {
-                            val toSend = inputText
-                            setInputText("")
-                            onSendMessage(toSend)
-                        },
-                        onStop = onStopGeneration,
-                        voiceLanguage = uiState.settings.voiceLanguage,
-                        voiceAutoSend = uiState.settings.voiceAutoSend,
-                        showModeSwitcher = activeMessages.isEmpty(),
-                        isGuestMode = uiState.isGuestMode,
-                        replyingToSnippet = uiState.replyingToQuote ?: uiState.replyingToMessage?.text,
-                        onCancelReply = onCancelReply,
-                        editingOriginalText = uiState.editingMessage?.text,
-                        onCancelEdit = {
-                            onCancelEditUserMessage()
-                            setInputText("")
-                        }
-                    )
-                }
-            ) { innerPadding ->
+                containerColor = Color.Transparent
+            ) { _ ->
                 var headerHeightPx by remember { mutableIntStateOf(0) }
+                var bottomBarHeightPx by remember { mutableIntStateOf(0) }
+                var backdropHeightPx by remember { mutableIntStateOf(0) }
                 val chatBackdropLayer = rememberGraphicsLayer()
                 val density = LocalDensity.current
                 val headerClearanceDp = remember(headerHeightPx, density) {
                     val measured = with(density) { headerHeightPx.toDp() }
                     if (headerHeightPx > 0) (measured - 24.dp).coerceAtLeast(80.dp) else 96.dp
                 }
+                val bottomBarClearanceDp = remember(bottomBarHeightPx, density) {
+                    val measured = with(density) { bottomBarHeightPx.toDp() }
+                    if (bottomBarHeightPx > 0) measured else 104.dp
+                }
 
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(bottom = innerPadding.calculateBottomPadding())
+                        .onSizeChanged { backdropHeightPx = it.height }
                 ) {
                     Box(
                         modifier = Modifier
@@ -1055,7 +924,7 @@ fun ChatScreen(
                             isTemporaryChat = uiState.isTemporaryChat,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(top = headerClearanceDp)
+                                .padding(top = headerClearanceDp, bottom = bottomBarClearanceDp)
                         )
                     } else {
                         var visibleMessageCount by remember(uiState.activeSessionId, uiState.isTemporaryChat) {
@@ -1096,7 +965,7 @@ fun ChatScreen(
                                 start = 16.dp,
                                 end = 16.dp,
                                 top = headerClearanceDp + 10.dp,
-                                bottom = 12.dp
+                                bottom = bottomBarClearanceDp + 12.dp
                             ),
                             verticalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
@@ -1658,6 +1527,167 @@ fun ChatScreen(
                                 .padding(top = headerClearanceDp)
                                 .zIndex(11f)
                         )
+                    }
+
+                    // Centered, clean, non-overlapping swipeable toast right above the composer
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .zIndex(12f)
+                            .fillMaxWidth()
+                            .padding(bottom = bottomBarClearanceDp + 8.dp, start = 20.dp, end = 20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val currentSnackbar = snackbarHostState.currentSnackbarData
+                        AnimatedContent(
+                            targetState = currentSnackbar,
+                            contentAlignment = Alignment.Center,
+                            transitionSpec = {
+                                (fadeIn(tween(140)) +
+                                    slideInVertically(tween(180)) { it / 3 } +
+                                    scaleIn(tween(160), initialScale = 0.95f)) togetherWith
+                                    fadeOut(tween(75))
+                            },
+                            label = "nimbus_snackbar_anim"
+                        ) { data ->
+                            if (data != null) {
+                                val dismissState = rememberSwipeToDismissBoxState(
+                                    confirmValueChange = { value ->
+                                        if (value != SwipeToDismissBoxValue.Settled) {
+                                            data.dismiss()
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                )
+                                SwipeToDismissBox(
+                                    state = dismissState,
+                                    backgroundContent = {},
+                                    modifier = Modifier.wrapContentWidth()
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                        shadowElevation = 6.dp
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Text(
+                                                text = data.visuals.message,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = FontWeight.Medium
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (data.visuals.actionLabel != null) {
+                                                TextButton(
+                                                    onClick = { data.performAction() },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text(
+                                                        text = data.visuals.actionLabel.orEmpty(),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Full-bleed bottom backdrop behind composer (mirrors header: BLUR / GRADIENT / transparent for HUG)
+                    ChatBottomBackdropContainer(
+                        style = resolvedHeaderStyle,
+                        backdropLayer = chatBackdropLayer,
+                        backdropHeightPx = backdropHeightPx,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .zIndex(10f)
+                            .onSizeChanged { bottomBarHeightPx = it.height }
+                    ) {
+                        GeminiComposer(
+                        text = inputText,
+                        onTextChange = setInputText,
+                        attachments = uiState.pendingAttachments,
+                        onRemoveAttachment = onRemoveAttachment,
+                        onPreviewAttachment = { att ->
+                            if (att.mimeType.startsWith("image/", ignoreCase = true)) {
+                                previewImage = GeneratedImage(url = att.localUri, title = att.fileName)
+                            }
+                        },
+                        onAddQuickMediaUri = { uri -> onAddAttachments(listOf(uri)) },
+                        managedSkills = uiState.managedSkills,
+                        recommendedSkills = uiState.recommendedSkills,
+                        connectors = uiState.connectors,
+                        onEnsureMentionsLoaded = onEnsureMentionsLoaded,
+                        onPickPhotos = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        },
+                        onPickFiles = {
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onPickDrive = {
+                            val driveIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                type = "*/*"
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                setPackage("com.google.android.apps.docs")
+                            }
+                            runCatching {
+                                drivePickerLauncher.launch(driveIntent)
+                            }.onFailure {
+                                runCatching { filePickerLauncher.launch(arrayOf("*/*")) }
+                            }
+                        },
+                        onTakePhoto = {
+                            runCatching { cameraLauncher.launch(null) }
+                        },
+                        onAttachCode = {
+                            showAttachCodeDialog = true
+                        },
+                        mapsEnabled = uiState.settings.mapsEnabled,
+                        onOpenMaps = {
+                            showMapPickerDialog = true
+                        },
+                        personalIntelligenceEnabled = uiState.settings.personalIntelligenceEnabled,
+                        onTogglePersonalIntelligence = onTogglePersonalIntelligence,
+                        hasProSubscription = uiState.hasProSubscription,
+                        isTaskMode = effectiveTaskMode,
+                        onSetTaskMode = onSetTaskMode,
+                        isTemporaryChat = uiState.isTemporaryChat,
+                        selectedToolMode = uiState.selectedToolMode,
+                        onSelectToolMode = onSetToolMode,
+                        isStreaming = uiState.isStreaming,
+                        onSend = {
+                            val toSend = inputText
+                            setInputText("")
+                            onSendMessage(toSend)
+                        },
+                        onStop = onStopGeneration,
+                        voiceLanguage = uiState.settings.voiceLanguage,
+                        voiceAutoSend = uiState.settings.voiceAutoSend,
+                        showModeSwitcher = activeMessages.isEmpty(),
+                        isGuestMode = uiState.isGuestMode,
+                        replyingToSnippet = uiState.replyingToQuote ?: uiState.replyingToMessage?.text,
+                        onCancelReply = onCancelReply,
+                        editingOriginalText = uiState.editingMessage?.text,
+                        onCancelEdit = {
+                            onCancelEditUserMessage()
+                            setInputText("")
+                        }
+                    )
                     }
                 }
             }

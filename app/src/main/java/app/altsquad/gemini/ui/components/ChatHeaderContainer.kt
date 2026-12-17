@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.unit.dp
 
@@ -189,6 +190,125 @@ fun ChatHeaderContainer(
                     .fillMaxWidth()
                     .background(gradientBrush)
                     .padding(bottom = 28.dp)
+            ) {
+                content()
+            }
+        }
+    }
+}
+
+
+/**
+ * Full-bleed bottom overlay container behind the chat composer.
+ * Mirrors [ChatHeaderStyle]:
+ * - PROGRESSIVE_BLUR: Inverted multi-band GPU progressive Gaussian blur (strongest at bottom, feathering to 0 upward).
+ * - GRADIENT: Inverted smooth surface-color scrim gradient fading upward.
+ * - HUG: Completely transparent (no background at all).
+ */
+@Composable
+fun ChatBottomBackdropContainer(
+    style: ChatHeaderStyle,
+    modifier: Modifier = Modifier,
+    backdropLayer: GraphicsLayer? = null,
+    backdropHeightPx: Int = 0,
+    content: @Composable () -> Unit
+) {
+    val surfaceColor = MaterialTheme.colorScheme.surface
+
+    when (style) {
+        ChatHeaderStyle.HUG -> {
+            // No background at all when HUG header is selected
+            Box(modifier = modifier.fillMaxWidth()) {
+                content()
+            }
+        }
+
+        ChatHeaderStyle.PROGRESSIVE_BLUR -> {
+            Box(modifier = modifier.fillMaxWidth().clipToBounds()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null && backdropHeightPx > 0) {
+                    // Inverted progressive Gaussian blur bands: 0 at top, strongest at bottom
+                    val blurBands = listOf(
+                        Triple(28.dp, 0.44f, 1.0f),
+                        Triple(16.dp, 0.22f, 0.66f),
+                        Triple(8.dp, 0.06f, 0.44f),
+                        Triple(3.dp, 0.0f, 0.26f)
+                    )
+                    blurBands.forEach { (radiusDp, fadeStart, fadeEnd) ->
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer {
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                    val rPx = radiusDp.toPx()
+                                    renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
+                                }
+                                .drawWithContent {
+                                    val shiftY = -(backdropHeightPx.toFloat() - size.height)
+                                    withTransform({ translate(top = shiftY) }) {
+                                        drawLayer(backdropLayer)
+                                    }
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            0.0f to Color.Transparent,
+                                            fadeStart to Color.Transparent,
+                                            fadeEnd to Color.White,
+                                            1.0f to Color.White
+                                        ),
+                                        blendMode = BlendMode.DstIn
+                                    )
+                                }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0.0f to Color.Transparent,
+                                    0.18f to surfaceColor.copy(alpha = 0.08f),
+                                    0.50f to surfaceColor.copy(alpha = 0.30f),
+                                    1.0f to surfaceColor.copy(alpha = 0.62f)
+                                )
+                            )
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0.0f to Color.Transparent,
+                                    0.35f to surfaceColor.copy(alpha = 0.62f),
+                                    1.0f to surfaceColor.copy(alpha = 0.92f)
+                                )
+                            )
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 24.dp)
+                ) {
+                    content()
+                }
+            }
+        }
+
+        ChatHeaderStyle.GRADIENT -> {
+            val gradientBrush = Brush.verticalGradient(
+                0.0f to Color.Transparent,
+                0.14f to surfaceColor.copy(alpha = 0.16f),
+                0.30f to surfaceColor.copy(alpha = 0.48f),
+                0.48f to surfaceColor.copy(alpha = 0.80f),
+                0.70f to surfaceColor.copy(alpha = 0.96f),
+                1.0f to surfaceColor
+            )
+            Box(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .background(gradientBrush)
+                    .padding(top = 24.dp)
             ) {
                 content()
             }

@@ -13,8 +13,8 @@ android {
         applicationId = "app.altsquad.gemini"
         minSdk = 26
         targetSdk = 35
-        versionCode = 32
-        versionName = "1.6.11"
+        versionCode = 33
+        versionName = "1.6.12"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

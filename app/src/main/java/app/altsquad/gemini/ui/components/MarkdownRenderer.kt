@@ -529,6 +529,24 @@ private fun cleanLinkDisplayLabel(label: String, resolvedUrl: String): String {
 }
 
 private val ESCAPED_MD_LINK_REGEX = Regex("""\\\[([^\]]+)\\\]\s*\\?\((https?://[^\s)]+)\\?\)""")
+private val BACKTICK_MD_LINK_REGEX = Regex("""^\[(.+?)\]\s*\((<?https?://[^\s>]+>?)\)$""")
+
+private fun findBalancedBracketEnd(text: String, openIdx: Int): Int {
+    var depth = 0
+    var i = openIdx
+    while (i < text.length) {
+        when (text[i]) {
+            '\\' -> i += 1
+            '[' -> depth++
+            ']' -> {
+                depth--
+                if (depth == 0) return i
+            }
+        }
+        i++
+    }
+    return -1
+}
 
 private fun parseInlineMarkdown(
     rawText: String,
@@ -545,21 +563,47 @@ private fun parseInlineMarkdown(
         val n = text.length
 
         while (idx < n) {
-            // Inline code: `code`
+            // Inline code: `code` (also unwrap Gemini auto-linked `[label](url)` inside backticks)
             if (text[idx] == '`') {
                 val end = text.indexOf('`', idx + 1)
                 if (end != -1) {
-                    withStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            background = codeBg,
-                            color = codeFg
-                        )
-                    ) {
-                        append(" ")
-                        append(text.substring(idx + 1, end))
-                        append(" ")
+                    val codeContent = text.substring(idx + 1, end)
+                    val trimmedCode = codeContent.trim()
+                    val codeLinkMatch = BACKTICK_MD_LINK_REGEX.matchEntire(trimmedCode)
+                    if (codeLinkMatch != null) {
+                        val linkLabel = codeLinkMatch.groupValues[1]
+                        val resolvedUrl = unwrapGoogleRedirectUrl(codeLinkMatch.groupValues[2].trim().removePrefix("<").removeSuffix(">"))
+                        withLink(
+                            LinkAnnotation.Url(
+                                url = resolvedUrl,
+                                styles = TextLinkStyles(
+                                    style = SpanStyle(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.5.sp,
+                                        background = codeBg,
+                                        color = linkColor,
+                                        textDecoration = TextDecoration.Underline
+                                    )
+                                )
+                            )
+                        ) {
+                            append(" ")
+                            append(cleanLinkDisplayLabel(linkLabel, resolvedUrl))
+                            append(" ")
+                        }
+                    } else {
+                        withStyle(
+                            SpanStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.5.sp,
+                                background = codeBg,
+                                color = codeFg
+                            )
+                        ) {
+                            append(" ")
+                            append(codeContent)
+                            append(" ")
+                        }
                     }
                     idx = end + 1
                     continue
@@ -623,9 +667,9 @@ private fun parseInlineMarkdown(
                 }
             }
 
-            // Markdown link: [label](url), [label] (url), or [label][url]
+            // Markdown link: [label](url), [label] (url), or [label][url] (supports nested brackets & <url>)
             if (text[idx] == '[') {
-                val closeBracket = text.indexOf(']', idx + 1)
+                val closeBracket = findBalancedBracketEnd(text, idx)
                 if (closeBracket != -1 && closeBracket + 1 < n) {
                     val label = text.substring(idx + 1, closeBracket)
                     var afterBracket = closeBracket + 1
@@ -640,6 +684,7 @@ private fun parseInlineMarkdown(
                         val closeParen = findBalancedParenEnd(text, afterBracket)
                         if (closeParen != -1) {
                             val candidate = text.substring(afterBracket + 1, closeParen).trim()
+                                .removePrefix("<").removeSuffix(">")
                             if (!hasSpaceBeforeUrl ||
                                 candidate.startsWith("http://", true) ||
                                 candidate.startsWith("https://", true)
