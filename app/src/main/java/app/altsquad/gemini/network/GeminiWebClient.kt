@@ -2992,32 +2992,43 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     private fun buildMyActivityClient(): OkHttpClient {
         val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+        val ephemeral = java.util.concurrent.ConcurrentHashMap<String, Cookie>()
         val activityJar = object : CookieJar {
             override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
                 cookieJar.saveFromResponse(url, cookies)
+                cookies.forEach { c ->
+                    ephemeral["${c.domain}|${c.name}"] = c
+                }
             }
             override fun loadForRequest(url: HttpUrl): List<Cookie> {
                 val merged = LinkedHashMap<String, Cookie>()
                 cookieJar.loadForRequest(url).forEach { merged[it.name] = it }
-                val raw = runCatching { cm?.getCookie(url.toString()) }.getOrNull().orEmpty()
-                if (raw.isNotBlank()) {
-                    for (part in raw.split(";")) {
-                        val eq = part.indexOf('=')
-                        if (eq > 0) {
-                            val n = part.substring(0, eq).trim()
-                            val v = part.substring(eq + 1).trim()
-                            if (n.isNotEmpty() && v.isNotEmpty() && !merged.containsKey(n)) {
-                                runCatching {
-                                    Cookie.Builder().name(n).value(v).domain(url.host).path("/").secure().build()
-                                }.getOrNull()?.let { merged[n] = it }
+                for (hostUrl in listOf(url.toString(), "https://myactivity.google.com/", "https://google.com/")) {
+                    val raw = runCatching { cm?.getCookie(hostUrl) }.getOrNull().orEmpty()
+                    if (raw.isNotBlank()) {
+                        for (part in raw.split(";")) {
+                            val eq = part.indexOf('=')
+                            if (eq > 0) {
+                                val n = part.substring(0, eq).trim()
+                                val v = part.substring(eq + 1).trim()
+                                if (n.isNotEmpty() && v.isNotEmpty() && !merged.containsKey(n)) {
+                                    runCatching {
+                                        Cookie.Builder().name(n).value(v).domain(url.host).path("/").secure().build()
+                                    }.getOrNull()?.let { merged[n] = it }
+                                }
                             }
                         }
                     }
                 }
+                ephemeral.values.filter { it.matches(url) }.forEach { merged[it.name] = it }
                 return merged.values.toList()
             }
         }
-        return httpClient.newBuilder().cookieJar(activityJar).build()
+        return httpClient.newBuilder()
+            .cookieJar(activityJar)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
     }
 
     suspend fun fetchGeminiActivity(): Result<GeminiActivitySummary> = withContext(Dispatchers.IO) {

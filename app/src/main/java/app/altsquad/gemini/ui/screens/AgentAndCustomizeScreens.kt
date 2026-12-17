@@ -317,7 +317,6 @@ fun AgentScreen(
                         .fillMaxSize()
                         .drawWithContent {
                             agentBackdropLayer.record {
-                                drawRect(Color.Transparent, blendMode = BlendMode.Clear)
                                 this@drawWithContent.drawContent()
                             }
                             drawLayer(agentBackdropLayer)

@@ -46,6 +46,16 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
@@ -877,52 +887,63 @@ fun ChatScreen(
             Scaffold(
                 containerColor = Color.Transparent,
                 snackbarHost = {
-                    SnackbarHost(hostState = snackbarHostState) { data ->
-                        Surface(
-                            shape = RoundedCornerShape(24.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            contentColor = MaterialTheme.colorScheme.onSurface,
-                            shadowElevation = 8.dp,
-                            border = BorderStroke(
-                                width = 0.75.dp,
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
-                            ),
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    modifier = Modifier.size(26.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.size(15.dp)
-                                        )
+                    val currentSnackbar = snackbarHostState.currentSnackbarData
+                    AnimatedContent(
+                        targetState = currentSnackbar,
+                        transitionSpec = {
+                            (fadeIn(expressiveEffectsSpring()) +
+                                slideInVertically(expressiveFastSpatialSpring()) { it / 2 } +
+                                scaleIn(expressiveFastSpatialSpring(), initialScale = 0.94f)) togetherWith
+                                (fadeOut(expressiveEffectsSpring()) +
+                                    slideOutVertically(expressiveFastSpatialSpring()) { it / 2 } +
+                                    scaleOut(expressiveFastSpatialSpring(), targetScale = 0.94f))
+                        },
+                        label = "nimbus_snackbar_anim"
+                    ) { data ->
+                        if (data != null) {
+                            val dismissState = rememberSwipeToDismissBoxState(
+                                confirmValueChange = { value ->
+                                    if (value != SwipeToDismissBoxValue.Settled) {
+                                        data.dismiss()
+                                        true
+                                    } else {
+                                        false
                                     }
                                 }
-                                Text(
-                                    text = data.visuals.message,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                if (data.visuals.actionLabel != null) {
-                                    TextButton(onClick = { data.performAction() }) {
+                            )
+                            SwipeToDismissBox(
+                                state = dismissState,
+                                backgroundContent = {},
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    shadowElevation = 6.dp
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
                                         Text(
-                                            text = data.visuals.actionLabel.orEmpty(),
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.SemiBold
+                                            text = data.visuals.message,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.weight(1f, fill = false)
                                         )
+                                        if (data.visuals.actionLabel != null) {
+                                            TextButton(onClick = { data.performAction() }) {
+                                                Text(
+                                                    text = data.visuals.actionLabel.orEmpty(),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1023,7 +1044,6 @@ fun ChatScreen(
                             .fillMaxSize()
                             .drawWithContent {
                                 chatBackdropLayer.record {
-                                    drawRect(Color.Transparent, blendMode = BlendMode.Clear)
                                     this@drawWithContent.drawContent()
                                 }
                                 drawLayer(chatBackdropLayer)
@@ -1278,7 +1298,9 @@ fun ChatScreen(
                                             }
                                         }
 
-                                        if (showModelMenu) {
+                                        val modelMenuTransition = remember { MutableTransitionState(false) }
+                                        modelMenuTransition.targetState = showModelMenu
+                                        if (modelMenuTransition.currentState || modelMenuTransition.targetState) {
                                             val popupY = with(density) { 46.dp.roundToPx() }
                                             Popup(
                                                 alignment = Alignment.TopStart,
@@ -1294,18 +1316,34 @@ fun ChatScreen(
                                                     dismissOnClickOutside = !isHoldingModelMenu
                                                 )
                                             ) {
-                                                ModelSelectorPopover(
-                                                    models = uiState.availableModels,
-                                                    selectedModel = uiState.selectedModel,
-                                                    hoveredIndex = hoveredModelIndex,
-                                                    onSelectModel = { model ->
-                                                        NimbusHaptics.confirm(context)
-                                                        onSelectModel(model)
-                                                        showModelMenu = false
-                                                        isHoldingModelMenu = false
-                                                        hoveredModelIndex = null
-                                                    }
-                                                )
+                                                AnimatedVisibility(
+                                                    visibleState = modelMenuTransition,
+                                                    enter = fadeIn(expressiveEffectsSpring()) +
+                                                        scaleIn(
+                                                            animationSpec = expressiveFastSpatialSpring(),
+                                                            initialScale = 0.86f,
+                                                            transformOrigin = TransformOrigin(0.15f, 0f)
+                                                        ),
+                                                    exit = fadeOut(expressiveEffectsSpring()) +
+                                                        scaleOut(
+                                                            animationSpec = expressiveFastSpatialSpring(),
+                                                            targetScale = 0.88f,
+                                                            transformOrigin = TransformOrigin(0.15f, 0f)
+                                                        )
+                                                ) {
+                                                    ModelSelectorPopover(
+                                                        models = uiState.availableModels,
+                                                        selectedModel = uiState.selectedModel,
+                                                        hoveredIndex = hoveredModelIndex,
+                                                        onSelectModel = { model ->
+                                                            NimbusHaptics.confirm(context)
+                                                            onSelectModel(model)
+                                                            showModelMenu = false
+                                                            isHoldingModelMenu = false
+                                                            hoveredModelIndex = null
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1527,7 +1565,9 @@ fun ChatScreen(
                                             }
                                         }
 
-                                        if (showAccountSheet) {
+                                        val accMenuTransition = remember { MutableTransitionState(false) }
+                                        accMenuTransition.targetState = showAccountSheet
+                                        if (accMenuTransition.currentState || accMenuTransition.targetState) {
                                             val popupY = with(density) { 46.dp.roundToPx() }
                                             Popup(
                                                 alignment = Alignment.TopEnd,
@@ -1543,44 +1583,60 @@ fun ChatScreen(
                                                     dismissOnClickOutside = !isHoldingAccountMenu
                                                 )
                                             ) {
-                                                QuickAccountSwitcherPopover(
-                                                    isGuestMode = uiState.isGuestMode,
-                                                    savedAccounts = uiState.savedAccounts,
-                                                    activeAccountId = uiState.activeAccountId,
-                                                    hoveredItemIndex = hoveredAccountItemIndex,
-                                                    onSwitchAccount = { accountId ->
-                                                        NimbusHaptics.confirm(context)
-                                                        showAccountSheet = false
-                                                        isHoldingAccountMenu = false
-                                                        hoveredAccountItemIndex = null
-                                                        onSwitchAccount(accountId)
-                                                    },
-                                                    onRemoveAccount = { accountId ->
-                                                        NimbusHaptics.tick(context)
-                                                        onRemoveAccount(accountId)
-                                                    },
-                                                    onAddAccount = {
-                                                        NimbusHaptics.confirm(context)
-                                                        showAccountSheet = false
-                                                        isHoldingAccountMenu = false
-                                                        hoveredAccountItemIndex = null
-                                                        onAddAccount()
-                                                    },
-                                                    onEnterGuestMode = {
-                                                        NimbusHaptics.confirm(context)
-                                                        showAccountSheet = false
-                                                        isHoldingAccountMenu = false
-                                                        hoveredAccountItemIndex = null
-                                                        onEnterGuestMode()
-                                                    },
-                                                    onOpenSettings = {
-                                                        NimbusHaptics.confirm(context)
-                                                        showAccountSheet = false
-                                                        isHoldingAccountMenu = false
-                                                        hoveredAccountItemIndex = null
-                                                        onOpenSettings()
-                                                    }
-                                                )
+                                                AnimatedVisibility(
+                                                    visibleState = accMenuTransition,
+                                                    enter = fadeIn(expressiveEffectsSpring()) +
+                                                        scaleIn(
+                                                            animationSpec = expressiveFastSpatialSpring(),
+                                                            initialScale = 0.86f,
+                                                            transformOrigin = TransformOrigin(0.88f, 0f)
+                                                        ),
+                                                    exit = fadeOut(expressiveEffectsSpring()) +
+                                                        scaleOut(
+                                                            animationSpec = expressiveFastSpatialSpring(),
+                                                            targetScale = 0.88f,
+                                                            transformOrigin = TransformOrigin(0.88f, 0f)
+                                                        )
+                                                ) {
+                                                    QuickAccountSwitcherPopover(
+                                                        isGuestMode = uiState.isGuestMode,
+                                                        savedAccounts = uiState.savedAccounts,
+                                                        activeAccountId = uiState.activeAccountId,
+                                                        hoveredItemIndex = hoveredAccountItemIndex,
+                                                        onSwitchAccount = { accountId ->
+                                                            NimbusHaptics.confirm(context)
+                                                            showAccountSheet = false
+                                                            isHoldingAccountMenu = false
+                                                            hoveredAccountItemIndex = null
+                                                            onSwitchAccount(accountId)
+                                                        },
+                                                        onRemoveAccount = { accountId ->
+                                                            NimbusHaptics.tick(context)
+                                                            onRemoveAccount(accountId)
+                                                        },
+                                                        onAddAccount = {
+                                                            NimbusHaptics.confirm(context)
+                                                            showAccountSheet = false
+                                                            isHoldingAccountMenu = false
+                                                            hoveredAccountItemIndex = null
+                                                            onAddAccount()
+                                                        },
+                                                        onEnterGuestMode = {
+                                                            NimbusHaptics.confirm(context)
+                                                            showAccountSheet = false
+                                                            isHoldingAccountMenu = false
+                                                            hoveredAccountItemIndex = null
+                                                            onEnterGuestMode()
+                                                        },
+                                                        onOpenSettings = {
+                                                            NimbusHaptics.confirm(context)
+                                                            showAccountSheet = false
+                                                            isHoldingAccountMenu = false
+                                                            hoveredAccountItemIndex = null
+                                                            onOpenSettings()
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1970,17 +2026,27 @@ private fun ModelSelectorPopover(
                     val isHovered = hoveredIndex == idx
                     val cleanName = stripGeminiPrefix(model.displayName.ifBlank { model.shortName })
                         .ifEmpty { model.id }
-                    val rowColor = when {
-                        isHovered -> MaterialTheme.colorScheme.secondaryContainer
-                        isSelected -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                        else -> Color.Transparent
-                    }
+                    val rowColor by animateColorAsState(
+                        targetValue = when {
+                            isHovered -> MaterialTheme.colorScheme.secondaryContainer
+                            isSelected -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                            else -> Color.Transparent
+                        },
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "model_row_bg_$idx"
+                    )
+                    val rowScale by animateFloatAsState(
+                        targetValue = if (isHovered) 1.025f else 1f,
+                        animationSpec = expressiveFastSpatialSpring(),
+                        label = "model_row_scale_$idx"
+                    )
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = rowColor,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(46.dp)
+                            .scale(rowScale)
                             .clip(RoundedCornerShape(16.dp))
                             .clickable { onSelectModel(model) }
                     ) {
@@ -2052,17 +2118,27 @@ private fun QuickAccountSwitcherPopover(
                 savedAccounts.forEachIndexed { idx, acc ->
                     val isActive = !isGuestMode && acc.id == activeAccountId
                     val isHovered = hoveredItemIndex == idx
-                    val rowBg = when {
-                        isHovered -> MaterialTheme.colorScheme.secondaryContainer
-                        isActive -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
-                        else -> Color.Transparent
-                    }
+                    val rowBg by animateColorAsState(
+                        targetValue = when {
+                            isHovered -> MaterialTheme.colorScheme.secondaryContainer
+                            isActive -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                            else -> Color.Transparent
+                        },
+                        animationSpec = expressiveEffectsSpring(),
+                        label = "acc_row_bg_$idx"
+                    )
+                    val rowScale by animateFloatAsState(
+                        targetValue = if (isHovered) 1.025f else 1f,
+                        animationSpec = expressiveFastSpatialSpring(),
+                        label = "acc_row_scale_$idx"
+                    )
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = rowBg,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
+                            .scale(rowScale)
                             .clip(RoundedCornerShape(16.dp))
                             .clickable {
                                 if (!isActive) onSwitchAccount(acc.id)
@@ -2185,12 +2261,23 @@ private fun PopoverActionRow(
     isHovered: Boolean,
     onClick: () -> Unit
 ) {
+    val rowBg by animateColorAsState(
+        targetValue = if (isHovered) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+        animationSpec = expressiveEffectsSpring(),
+        label = "popover_action_bg"
+    )
+    val rowScale by animateFloatAsState(
+        targetValue = if (isHovered) 1.025f else 1f,
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "popover_action_scale"
+    )
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = if (isHovered) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+        color = rowBg,
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
+            .scale(rowScale)
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
     ) {
