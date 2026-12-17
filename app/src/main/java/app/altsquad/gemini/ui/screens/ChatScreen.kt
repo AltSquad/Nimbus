@@ -739,11 +739,13 @@ fun ChatScreen(
                 showMapPickerDialog = false
                 val coords = String.format(java.util.Locale.US, "%.4f, %.4f", place.latitude, place.longitude)
                 val placeSnippet = "${place.label} ($coords)"
-                inputText = if (inputText.isBlank()) {
-                    "Расскажи об этой области: $placeSnippet"
-                } else {
-                    "$inputText — $placeSnippet"
-                }
+                setInputText(
+                    if (inputText.isBlank()) {
+                        "Расскажи об этой области: $placeSnippet"
+                    } else {
+                        "$inputText — $placeSnippet"
+                    }
+                )
             }
         )
     }

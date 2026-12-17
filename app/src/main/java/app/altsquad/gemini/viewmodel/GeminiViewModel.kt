@@ -12,6 +12,7 @@ import app.altsquad.gemini.assistant.AssistantOverlayHolder
 import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.ChatAttachment
+import app.altsquad.gemini.data.ChatDraft
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeminiNotebook
