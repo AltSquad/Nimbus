@@ -101,11 +101,53 @@ data class GeneratedVideo(
 }
 
 @Serializable
+data class NotebookSource(
+    val id: String,
+    val title: String,
+    val url: String = "",
+    val mimeType: String = "",
+    val updatedAtSeconds: Long? = null
+)
+
+@Serializable
 data class GeminiNotebook(
     val id: String,
     val title: String,
     val sourceCount: Int = 0,
-    val url: String = ""
+    val url: String = "",
+    val accentHex: String? = null,
+    val sources: List<NotebookSource> = emptyList(),
+    val updatedAtSeconds: Long? = null
+)
+
+@Serializable
+data class ScheduledAction(
+    val id: String,
+    val title: String,
+    val prompt: String,
+    val isActive: Boolean = true,
+    val scheduleLabel: String = "",
+    val hour: Int = 9,
+    val minute: Int = 0,
+    val timezone: String = "",
+    val conversationId: String? = null,
+    val lastRunEpochSeconds: Long? = null
+)
+
+@Serializable
+data class RecommendedSchedule(
+    val title: String,
+    val description: String,
+    val prompt: String
+)
+
+@Serializable
+data class ManagedSkill(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val instructionsPreview: String = "",
+    val enabled: Boolean = true
 )
 
 @Serializable

@@ -2,6 +2,11 @@ package app.altsquad.gemini.network
 
 import app.altsquad.gemini.data.ChatMessage
 import app.altsquad.gemini.data.GeminiNotebook
+import app.altsquad.gemini.data.ManagedSkill
+import app.altsquad.gemini.data.NotebookSource
+import app.altsquad.gemini.data.RecommendedSchedule
+import app.altsquad.gemini.data.ScheduledAction
+import java.util.TimeZone
 import app.altsquad.gemini.data.LibraryDocument
 import app.altsquad.gemini.data.LibraryMediaItem
 import app.altsquad.gemini.data.ServerLibraryData
@@ -1312,84 +1317,557 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun listNotebooks(): Result<List<GeminiNotebook>> = withContext(Dispatchers.IO) {
         runCatching {
-            val (nlmSnlm, nlmBl, nlmSid) = fetchNotebookSessionTokens()
-            val payloads = listOf("[null,1,null,[2]]", "[null,1]")
-            var lastErr: Throwable? = null
-            for (payloadStr in payloads) {
-                val attempt = runCatching {
-                    val raw = executeNotebookBatchRpc(
-                        rpcId = RPC_NLM_LIST_NOTEBOOKS,
-                        payloadJson = payloadStr,
-                        snlm0e = nlmSnlm,
-                        bl = nlmBl,
-                        fSid = nlmSid
+            val payload = "[2,[\"en\"],0,null,[2]]"
+            val raw = executeBatchRpc(
+                rpcId = RPC_LIST_BOTS,
+                payloadJson = payload,
+                sourcePath = "/notebooks/view"
+            )
+            val root = raw as? JsonArray ?: return@runCatching emptyList()
+            val items = root.arrAt(2) ?: return@runCatching emptyList()
+            val parsed = mutableListOf<GeminiNotebook>()
+            for (el in items) {
+                val entry = el as? JsonArray ?: continue
+                val id = entry.strAt(0)?.trim().orEmpty()
+                if (id.isBlank()) continue
+                val meta = entry.arrAt(1)
+                val title = meta?.strAt(0)?.trim().orEmpty().ifEmpty { "Блокнот без названия" }
+                val footer = meta?.arrAt(14)
+                val updatedSec = footer?.arrAt(1)?.longAt(0)
+                val sourceCount = footer?.intAt(2) ?: 0
+                val cleanUuid = id.removePrefix("notebooks/")
+                parsed.add(
+                    GeminiNotebook(
+                        id = id,
+                        title = title,
+                        sourceCount = sourceCount,
+                        url = "https://gemini.google.com/notebook/$cleanUuid",
+                        updatedAtSeconds = updatedSec
                     )
-                    val parsed = mutableListOf<GeminiNotebook>()
-                    val root = raw as? JsonArray
-                    val listArr = root?.arrAt(0) ?: root
-                    if (listArr != null) {
-                        for (entryEl in listArr) {
-                            val entry = entryEl as? JsonArray ?: continue
-                            val title = entry.strAt(0)?.trim().orEmpty()
-                            val sourcesArr = entry.arrAt(1)
-                            val id = entry.strAt(2)?.trim().orEmpty()
-                            if (id.isNotEmpty()) {
-                                parsed.add(
-                                    GeminiNotebook(
-                                        id = id,
-                                        title = title.ifEmpty { "Блокнот без названия" },
-                                        sourceCount = sourcesArr?.size ?: 0,
-                                        url = "https://notebooklm.google.com/notebook/$id"
-                                    )
+                )
+            }
+            parsed
+        }
+    }
+
+    suspend fun getNotebookDetails(notebookId: String): Result<GeminiNotebook> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalizedId = if (notebookId.startsWith("notebooks/")) notebookId else "notebooks/$notebookId"
+            val payload = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(normalizedId))
+                    add(buildJsonArray { add(JsonPrimitive("en")) })
+                    add(JsonPrimitive(0))
+                }
+            )
+            val raw = executeBatchRpc(
+                rpcId = RPC_GET_BOT,
+                payloadJson = payload,
+                sourcePath = "/$normalizedId"
+            )
+            val root = raw as? JsonArray ?: throw GeminiApiException("Пустой ответ блокнота")
+            val entry = root.arrAt(0) ?: throw GeminiApiException("Блокнот не найден")
+            val id = entry.strAt(0)?.trim().orEmpty().ifEmpty { normalizedId }
+            val meta = entry.arrAt(1)
+            val title = meta?.strAt(0)?.trim().orEmpty().ifEmpty { "Блокнот без названия" }
+            val palette = meta?.arrAt(6)
+            val accentHex = palette?.arrAt(3)?.strAt(0) ?: palette?.arrAt(4)?.strAt(0)
+            val footer = meta?.arrAt(14)
+            val updatedSec = footer?.arrAt(1)?.longAt(0)
+            val sourcesContainer = meta?.arrAt(10)
+            val sources = mutableListOf<NotebookSource>()
+            val seenIds = mutableSetOf<String>()
+
+            // Detailed source list at sourcesContainer[1] or fallback at sourcesContainer[0]
+            val detailedList = sourcesContainer?.arrAt(1)
+            if (detailedList != null) {
+                for (itemEl in detailedList) {
+                    val item = itemEl as? JsonArray ?: continue
+                    val srcId = item.strAt(0)?.trim().orEmpty()
+                    val info = item.arrAt(1)
+                    val srcTitle = info?.strAt(1)?.trim().orEmpty()
+                    val srcTs = info?.arrAt(2)?.longAt(0)
+                    val srcUrl = info?.arrAt(3)?.strAt(0)?.trim().orEmpty()
+                        .ifEmpty { info?.strAt(11)?.trim().orEmpty() }
+                    val mime = info?.strAt(8)?.trim().orEmpty()
+                    if (srcId.isNotBlank() && seenIds.add(srcId)) {
+                        sources.add(
+                            NotebookSource(
+                                id = srcId,
+                                title = srcTitle.ifEmpty { srcUrl.ifEmpty { "Источник" } },
+                                url = srcUrl,
+                                mimeType = mime,
+                                updatedAtSeconds = srcTs
+                            )
+                        )
+                    }
+                }
+            }
+            if (sources.isEmpty()) {
+                val fallbackList = sourcesContainer?.arrAt(0)
+                if (fallbackList != null) {
+                    for (itemEl in fallbackList) {
+                        val item = itemEl as? JsonArray ?: continue
+                        val srcTitle = item.strAt(2)?.trim().orEmpty()
+                        val srcId = item.strAt(5)?.trim().orEmpty()
+                        val srcTs = item.arrAt(9)?.longAt(0)
+                        val mime = item.strAt(11)?.trim().orEmpty()
+                        val srcUrl = item.arrAt(0)?.arrAt(13)?.strAt(0)?.trim().orEmpty()
+                        if (srcId.isNotBlank() && seenIds.add(srcId)) {
+                            sources.add(
+                                NotebookSource(
+                                    id = srcId,
+                                    title = srcTitle.ifEmpty { srcUrl.ifEmpty { "Источник" } },
+                                    url = srcUrl,
+                                    mimeType = mime,
+                                    updatedAtSeconds = srcTs
                                 )
-                            }
+                            )
                         }
                     }
-                    parsed
                 }
-                if (attempt.isSuccess) {
-                    return@runCatching attempt.getOrDefault(emptyList())
-                }
-                lastErr = attempt.exceptionOrNull()
             }
-            throw (lastErr ?: GeminiApiException("Не удалось загрузить Блокноты"))
+
+            val cleanUuid = id.removePrefix("notebooks/")
+            GeminiNotebook(
+                id = id,
+                title = title,
+                sourceCount = maxOf(sources.size, footer?.intAt(2) ?: 0),
+                url = "https://gemini.google.com/notebook/$cleanUuid",
+                accentHex = accentHex,
+                sources = sources,
+                updatedAtSeconds = updatedSec
+            )
         }
     }
 
     suspend fun createNotebook(title: String): Result<GeminiNotebook> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanTitle = title.trim().ifEmpty { "Новый блокнот" }
-            val (nlmSnlm, nlmBl, nlmSid) = fetchNotebookSessionTokens()
-            val payloadJson = json.encodeToString(
+            val createBotPayload = json.encodeToString(
                 buildJsonArray {
-                    add(JsonPrimitive(cleanTitle))
-                    add(JsonNull)
-                    add(JsonNull)
-                    add(buildJsonArray { add(JsonPrimitive(2)) })
-                    add(buildJsonArray { add(JsonPrimitive(1)) })
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(cleanTitle))
+                            repeat(11) { add(JsonNull) }
+                            add(
+                                buildJsonArray {
+                                    add(JsonPrimitive(2))
+                                    add(JsonNull)
+                                    add(JsonNull)
+                                    add(JsonNull)
+                                    add(JsonPrimitive(1))
+                                }
+                            )
+                        }
+                    )
                 }
             )
-            val raw = executeNotebookBatchRpc(
-                rpcId = RPC_NLM_CREATE_NOTEBOOK,
-                payloadJson = payloadJson,
-                snlm0e = nlmSnlm,
-                bl = nlmBl,
-                fSid = nlmSid
-            )
-            val arr = raw as? JsonArray
-            val createdId = arr?.strAt(2)?.takeIf { it.isNotBlank() }
-                ?: arr?.arrAt(0)?.strAt(2)?.takeIf { it.isNotBlank() }
-                ?: ""
-            if (createdId.isEmpty()) {
-                throw GeminiApiException("Не удалось получить идентификатор нового блокнота")
+            val botAttempt = runCatching {
+                executeBatchRpc(
+                    rpcId = RPC_CREATE_BOT,
+                    payloadJson = createBotPayload,
+                    sourcePath = "/notebooks/create"
+                )
             }
+            val raw = botAttempt.getOrElse {
+                val projPayload = json.encodeToString(
+                    buildJsonArray {
+                        add(JsonPrimitive(cleanTitle))
+                    }
+                )
+                executeBatchRpc(
+                    rpcId = RPC_CREATE_PROJECT,
+                    payloadJson = projPayload,
+                    sourcePath = "/notebooks/create"
+                )
+            }
+            val createdId = findFirstStringMatching(raw) { it.startsWith("notebooks/") }
+                ?: (raw as? JsonArray)?.strAt(0)
+                ?: (raw as? JsonArray)?.arrAt(0)?.strAt(0)
+                ?: throw GeminiApiException("Не удалось создать блокнот")
+            val normalizedId = if (createdId.startsWith("notebooks/")) createdId else "notebooks/$createdId"
+            val cleanUuid = normalizedId.removePrefix("notebooks/")
             GeminiNotebook(
-                id = createdId,
+                id = normalizedId,
                 title = cleanTitle,
                 sourceCount = 0,
-                url = "https://notebooklm.google.com/notebook/$createdId"
+                url = "https://gemini.google.com/notebook/$cleanUuid"
             )
         }
+    }
+
+    suspend fun deleteNotebook(notebookId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalizedId = if (notebookId.startsWith("notebooks/")) notebookId else "notebooks/$notebookId"
+            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(normalizedId)) })
+            executeBatchRpc(
+                rpcId = RPC_DELETE_BOT,
+                payloadJson = payload,
+                sourcePath = "/notebooks/view"
+            )
+            Unit
+        }
+    }
+
+    suspend fun deleteNotebookSource(sourceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(sourceId)) })
+            executeBatchRpc(
+                rpcId = RPC_DELETE_NOTEBOOK_SOURCE,
+                payloadJson = payload,
+                sourcePath = "/notebooks/view"
+            )
+            Unit
+        }
+    }
+
+    suspend fun listScheduledActions(): Result<List<ScheduledAction>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeBatchRpc(
+                rpcId = RPC_LIST_SCHEDULES,
+                payloadJson = "[]",
+                sourcePath = "/scheduled"
+            )
+            val root = raw as? JsonArray ?: return@runCatching emptyList()
+            val listArr = root.arrAt(0) ?: return@runCatching emptyList()
+            listArr.mapNotNull { parseScheduledAction(it as? JsonArray) }
+        }
+    }
+
+    suspend fun listRecommendedSchedules(): Result<List<RecommendedSchedule>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeBatchRpc(
+                rpcId = RPC_LIST_RECOMMENDED_SCHEDULES,
+                payloadJson = "[]",
+                sourcePath = "/scheduled"
+            )
+            val parsed = mutableListOf<RecommendedSchedule>()
+            val seen = mutableSetOf<String>()
+            fun walk(el: JsonElement, depth: Int) {
+                if (depth > 6) return
+                val arr = el as? JsonArray ?: return
+                val s0 = arr.strAt(0)?.trim()
+                val s1 = arr.strAt(1)?.trim()
+                val s2 = arr.strAt(2)?.trim()
+                if (!s0.isNullOrBlank() && !s1.isNullOrBlank() && s0.length in 3..120 && s1.length in 10..600 && !s0.startsWith("http")) {
+                    val promptCandidate = if (!s2.isNullOrBlank() && s2.length >= 10 && !s2.startsWith("http")) s2 else s1
+                    if (seen.add(s0)) {
+                        parsed.add(
+                            RecommendedSchedule(
+                                title = s0,
+                                description = s1,
+                                prompt = promptCandidate
+                            )
+                        )
+                        return
+                    }
+                }
+                for (child in arr) {
+                    if (child is JsonArray) walk(child, depth + 1)
+                }
+            }
+            walk(raw, 0)
+            parsed
+        }
+    }
+
+    suspend fun createScheduledAction(
+        title: String,
+        prompt: String,
+        hour: Int = 9,
+        minute: Int = 0,
+        timezone: String = TimeZone.getDefault().id
+    ): Result<ScheduledAction> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanPrompt = prompt.trim()
+            val cleanTitle = title.trim().ifEmpty { cleanPrompt.take(48) }
+            val scheduleProto = buildRemyScheduleProto(
+                id = null,
+                title = cleanTitle,
+                prompt = cleanPrompt,
+                isActive = true,
+                hour = hour,
+                minute = minute,
+                timezone = timezone.ifBlank { "UTC" },
+                conversationId = null
+            )
+            val payload = json.encodeToString(buildJsonArray { add(scheduleProto) })
+            val raw = executeBatchRpc(
+                rpcId = RPC_CREATE_SCHEDULE,
+                payloadJson = payload,
+                sourcePath = "/scheduled"
+            )
+            val createdArr = (raw as? JsonArray)?.arrAt(0)
+            parseScheduledAction(createdArr) ?: ScheduledAction(
+                id = UUID.randomUUID().toString(),
+                title = cleanTitle,
+                prompt = cleanPrompt,
+                isActive = true,
+                scheduleLabel = String.format(Locale.getDefault(), "Ежедневно около %02d:%02d", hour, minute),
+                hour = hour,
+                minute = minute,
+                timezone = timezone
+            )
+        }
+    }
+
+    suspend fun updateScheduledAction(
+        action: ScheduledAction,
+        isActive: Boolean = action.isActive,
+        title: String = action.title,
+        prompt: String = action.prompt,
+        hour: Int = action.hour,
+        minute: Int = action.minute
+    ): Result<ScheduledAction> = withContext(Dispatchers.IO) {
+        runCatching {
+            val scheduleProto = buildRemyScheduleProto(
+                id = action.id,
+                title = title.trim().ifEmpty { action.title },
+                prompt = prompt.trim().ifEmpty { action.prompt },
+                isActive = isActive,
+                hour = hour,
+                minute = minute,
+                timezone = action.timezone.ifBlank { TimeZone.getDefault().id },
+                conversationId = action.conversationId
+            )
+            val payload = json.encodeToString(buildJsonArray { add(scheduleProto) })
+            val raw = executeBatchRpc(
+                rpcId = RPC_UPDATE_SCHEDULE,
+                payloadJson = payload,
+                sourcePath = "/scheduled"
+            )
+            val updatedArr = (raw as? JsonArray)?.arrAt(0)
+            parseScheduledAction(updatedArr) ?: action.copy(
+                title = title,
+                prompt = prompt,
+                isActive = isActive,
+                hour = hour,
+                minute = minute
+            )
+        }
+    }
+
+    suspend fun deleteScheduledAction(scheduleId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(scheduleId)) })
+            executeBatchRpc(
+                rpcId = RPC_DELETE_SCHEDULE,
+                payloadJson = payload,
+                sourcePath = "/scheduled"
+            )
+            Unit
+        }
+    }
+
+    suspend fun getAgentMonothreadId(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeBatchRpc(
+                rpcId = RPC_GET_MONOTHREAD,
+                payloadJson = "[]",
+                sourcePath = "/agent"
+            )
+            val cid = (raw as? JsonArray)?.strAt(0)?.takeIf { it.isNotBlank() }
+                ?: findFirstStringMatching(raw) { it.startsWith("c_") && it.length > 6 }
+            if (!cid.isNullOrBlank()) return@runCatching cid
+
+            val metaRaw = executeBatchRpc(
+                rpcId = RPC_GET_MONOTHREAD_META,
+                payloadJson = "[]",
+                sourcePath = "/agent"
+            )
+            findFirstStringMatching(metaRaw) { it.startsWith("c_") && it.length > 6 }
+                ?: throw GeminiApiException("Монотред Agent недоступен на этом аккаунте")
+        }
+    }
+
+    suspend fun clearAgentHistory(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            executeBatchRpc(
+                rpcId = RPC_CLEAR_MONOTHREAD,
+                payloadJson = "[]",
+                sourcePath = "/agent"
+            )
+            Unit
+        }
+    }
+
+    suspend fun getProactivitySettings(): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeBatchRpc(
+                rpcId = RPC_GET_PROACTIVITY,
+                payloadJson = "[]",
+                sourcePath = "/agent"
+            )
+            val status = (raw as? JsonArray)?.intAt(3)
+            status == 1
+        }
+    }
+
+    suspend fun setProactivityEnabled(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(
+                buildJsonArray {
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(JsonPrimitive(if (enabled) 1 else 2))
+                }
+            )
+            executeBatchRpc(
+                rpcId = RPC_UPDATE_PROACTIVITY,
+                payloadJson = payload,
+                sourcePath = "/agent"
+            )
+            Unit
+        }
+    }
+
+    suspend fun listManagedSkills(): Result<List<ManagedSkill>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeBatchRpc(
+                rpcId = RPC_LIST_SKILLS,
+                payloadJson = "[]",
+                sourcePath = "/agent/skills"
+            )
+            val root = raw as? JsonArray ?: return@runCatching emptyList()
+            val listArr = root.arrAt(0) ?: return@runCatching emptyList()
+            val skills = mutableListOf<ManagedSkill>()
+            for (el in listArr) {
+                val item = el as? JsonArray ?: continue
+                val id = item.strAt(0)?.trim().orEmpty()
+                val name = item.strAt(1)?.trim().orEmpty()
+                if (id.isBlank() || name.isBlank()) continue
+                val desc = item.strAt(2)?.trim().orEmpty()
+                val instr = item.strAt(3)?.trim().orEmpty().take(300)
+                var enabled = true
+                for (i in 4 until item.size) {
+                    val b = (item[i] as? JsonPrimitive)?.booleanOrNull
+                    if (b != null) {
+                        enabled = b
+                        break
+                    }
+                }
+                skills.add(
+                    ManagedSkill(
+                        id = id,
+                        name = name,
+                        description = desc,
+                        instructionsPreview = instr,
+                        enabled = enabled
+                    )
+                )
+            }
+            skills
+        }
+    }
+
+    suspend fun setManagedSkillEnabled(skillId: String, enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(skillId))
+                    add(JsonPrimitive(enabled))
+                }
+            )
+            executeBatchRpc(
+                rpcId = RPC_SET_SKILL_ENABLED,
+                payloadJson = payload,
+                sourcePath = "/agent/skills"
+            )
+            Unit
+        }
+    }
+
+    private fun parseScheduledAction(entry: JsonArray?): ScheduledAction? {
+        if (entry == null) return null
+        val id = entry.strAt(0)?.trim().orEmpty()
+        if (id.isBlank()) return null
+        val title = entry.strAt(1)?.trim().orEmpty().ifEmpty { "Запланированная задача" }
+        val activeFlag = (entry.getOrNull(2) as? JsonPrimitive)?.booleanOrNull
+        val statusCode = entry.intAt(9)
+        val isActive = when {
+            statusCode == 2 -> false
+            statusCode == 1 -> true
+            activeFlag != null -> activeFlag
+            else -> true
+        }
+        val dailyTime = entry.arrAt(3)?.arrAt(0)
+        val hour = dailyTime?.intAt(0) ?: 9
+        val minute = dailyTime?.intAt(1) ?: 0
+        val timezone = entry.strAt(6)?.trim().orEmpty()
+        val prompt = entry.strAt(7)?.trim().orEmpty()
+        val conversationId = entry.strAt(11)?.trim()?.takeIf { it.isNotBlank() }
+        val lastRunEpoch = entry.arrAt(21)?.longAt(0)
+        val label = entry.strAt(23)?.trim().orEmpty()
+            .ifEmpty { String.format(Locale.getDefault(), "Ежедневно около %02d:%02d", hour, minute) }
+        return ScheduledAction(
+            id = id,
+            title = title,
+            prompt = prompt,
+            isActive = isActive,
+            scheduleLabel = label,
+            hour = hour,
+            minute = minute,
+            timezone = timezone,
+            conversationId = conversationId,
+            lastRunEpochSeconds = lastRunEpoch
+        )
+    }
+
+    private fun buildRemyScheduleProto(
+        id: String?,
+        title: String,
+        prompt: String,
+        isActive: Boolean,
+        hour: Int,
+        minute: Int,
+        timezone: String,
+        conversationId: String?
+    ): JsonArray = buildJsonArray {
+        if (id.isNullOrBlank()) add(JsonNull) else add(JsonPrimitive(id)) // [0] field 1: id
+        add(JsonPrimitive(title))                                           // [1] field 2: title
+        add(JsonPrimitive(isActive))                                        // [2] field 3: isActive
+        add(
+            buildJsonArray {
+                add(
+                    buildJsonArray {
+                        add(JsonPrimitive(hour))
+                        if (minute > 0) add(JsonPrimitive(minute))
+                    }
+                )
+            }
+        )                                                                   // [3] field 4: daily trigger
+        add(JsonNull)                                                       // [4] field 5: weekly
+        add(JsonNull)                                                       // [5] field 6
+        add(JsonPrimitive(timezone))                                        // [6] field 7: timezone
+        add(JsonPrimitive(prompt))                                          // [7] field 8: prompt
+        add(JsonPrimitive(""))                                              // [8] field 9: description
+        add(JsonPrimitive(if (isActive) 1 else 2))                          // [9] field 10: status (1=active, 2=paused)
+        add(JsonNull)                                                       // [10] field 11
+        if (conversationId.isNullOrBlank()) add(JsonNull) else add(JsonPrimitive(conversationId)) // [11] field 12: conversationId
+    }
+
+    private fun findFirstStringMatching(element: JsonElement, predicate: (String) -> Boolean): String? {
+        when (element) {
+            is JsonPrimitive -> {
+                val s = element.contentOrNull
+                if (s != null && predicate(s)) return s
+            }
+            is JsonArray -> {
+                for (child in element) {
+                    val found = findFirstStringMatching(child, predicate)
+                    if (found != null) return found
+                }
+            }
+            is JsonObject -> {
+                for (child in element.values) {
+                    val found = findFirstStringMatching(child, predicate)
+                    if (found != null) return found
+                }
+            }
+        }
+        return null
     }
 
     private fun fetchNotebookSessionTokens(): Triple<String, String?, String?> {
@@ -2911,6 +3389,24 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_RENAME_CHAT_FALLBACK = "RcZs5d"
         private const val RPC_NLM_LIST_NOTEBOOKS = "wXbhsf"
         private const val RPC_NLM_CREATE_NOTEBOOK = "CCqFvf"
+        private const val RPC_LIST_BOTS = "CNgdBe"
+        private const val RPC_GET_BOT = "HcT8bb"
+        private const val RPC_CREATE_BOT = "oMH3Zd"
+        private const val RPC_DELETE_BOT = "UXcSJb"
+        private const val RPC_CREATE_PROJECT = "z4QlEf"
+        private const val RPC_DELETE_NOTEBOOK_SOURCE = "AptDmf"
+        private const val RPC_LIST_SCHEDULES = "Ey90Ac"
+        private const val RPC_LIST_RECOMMENDED_SCHEDULES = "q2vb0"
+        private const val RPC_CREATE_SCHEDULE = "mDJkAd"
+        private const val RPC_UPDATE_SCHEDULE = "xrJXie"
+        private const val RPC_DELETE_SCHEDULE = "CK9lTc"
+        private const val RPC_GET_MONOTHREAD = "mkevAc"
+        private const val RPC_GET_MONOTHREAD_META = "dYFAyb"
+        private const val RPC_CLEAR_MONOTHREAD = "in97A"
+        private const val RPC_GET_PROACTIVITY = "cHyGB"
+        private const val RPC_UPDATE_PROACTIVITY = "ErnRvf"
+        private const val RPC_LIST_SKILLS = "cCSu7"
+        private const val RPC_SET_SKILL_ENABLED = "pdelZc"
 
         private const val MIN_VALID_USAGE_EPOCH_SEC = 1_700_000_000L
         private const val MAX_VALID_USAGE_EPOCH_SEC = 2_500_000_000L

@@ -87,6 +87,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -308,6 +311,10 @@ fun ChatScreen(
     onRegenerateLast: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenDebugLog: () -> Unit,
+    onOpenScheduled: () -> Unit = {},
+    onOpenNotebooks: () -> Unit = {},
+    onOpenSkills: () -> Unit = {},
+    onOpenAgent: () -> Unit = {},
     onSnackbarShown: () -> Unit,
     onTogglePinChat: (String) -> Unit = {},
     onRenameChat: (String, String) -> Unit = { _, _ -> },
@@ -779,6 +786,22 @@ fun ChatScreen(
                     scope.launch { drawerState.close() }
                     showVideosSheet = true
                             onRefreshLibrary()
+                },
+                onOpenAgent = {
+                    scope.launch { drawerState.close() }
+                    onOpenAgent()
+                },
+                onOpenScheduled = {
+                    scope.launch { drawerState.close() }
+                    onOpenScheduled()
+                },
+                onOpenNotebooks = {
+                    scope.launch { drawerState.close() }
+                    onOpenNotebooks()
+                },
+                onOpenSkills = {
+                    scope.launch { drawerState.close() }
+                    onOpenSkills()
                 },
                 onOpenSettings = {
                     scope.launch { drawerState.close() }
@@ -3237,6 +3260,10 @@ private fun ChatNavigationDrawerContent(
     onAddAccount: () -> Unit,
     onOpenLibrary: () -> Unit,
     onOpenVideos: () -> Unit,
+    onOpenAgent: () -> Unit = {},
+    onOpenScheduled: () -> Unit = {},
+    onOpenNotebooks: () -> Unit = {},
+    onOpenSkills: () -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     var searchVisible by rememberSaveable { mutableStateOf(false) }
@@ -3363,6 +3390,26 @@ private fun ChatNavigationDrawerContent(
                     icon = Icons.Rounded.Movie,
                     label = "Видео",
                     onClick = onOpenVideos
+                )
+                DrawerMenuItem(
+                    icon = Icons.Rounded.SmartToy,
+                    label = "Agent",
+                    onClick = onOpenAgent
+                )
+                DrawerMenuItem(
+                    icon = Icons.Rounded.Schedule,
+                    label = "Запланировано",
+                    onClick = onOpenScheduled
+                )
+                DrawerMenuItem(
+                    icon = Icons.Rounded.Book,
+                    label = "Блокноты",
+                    onClick = onOpenNotebooks
+                )
+                DrawerMenuItem(
+                    icon = Icons.Rounded.AutoAwesome,
+                    label = "Навыки",
+                    onClick = onOpenSkills
                 )
                 DrawerMenuItem(
                     icon = Icons.Rounded.Settings,

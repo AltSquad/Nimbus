@@ -28,7 +28,10 @@ import app.altsquad.gemini.data.NetworkDebugLog
 import app.altsquad.gemini.ui.screens.AuthWebViewScreen
 import app.altsquad.gemini.ui.screens.ChatScreen
 import app.altsquad.gemini.ui.screens.DebugLogScreen
+import app.altsquad.gemini.ui.screens.NotebooksScreen
+import app.altsquad.gemini.ui.screens.ScheduledActionsScreen
 import app.altsquad.gemini.ui.screens.SettingsScreen
+import app.altsquad.gemini.ui.screens.SkillsScreen
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
@@ -51,7 +54,7 @@ class MainActivity : ComponentActivity() {
             val authenticatedImageClient = remember { viewModel.getAuthenticatedImageClient() }
 
             val canHandleBack = when (uiState.screen) {
-                AppScreen.SETTINGS, AppScreen.DEBUG -> true
+                AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS -> true
                 AppScreen.AUTH -> uiState.canNavigateBackFromAuth
                 AppScreen.CHAT -> false
             }
@@ -159,6 +162,10 @@ class MainActivity : ComponentActivity() {
                                     onRegenerateLast = viewModel::regenerateLast,
                                     onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                                     onOpenDebugLog = { viewModel.navigateTo(AppScreen.DEBUG) },
+                                    onOpenScheduled = { viewModel.navigateTo(AppScreen.SCHEDULED) },
+                                    onOpenNotebooks = { viewModel.navigateTo(AppScreen.NOTEBOOKS) },
+                                    onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) },
+                                    onOpenAgent = viewModel::openAgentChat,
                                     onSnackbarShown = viewModel::clearSnackbar,
                                     onTogglePinChat = viewModel::togglePinChat,
                                     onRenameChat = viewModel::renameChat,
@@ -179,6 +186,52 @@ class MainActivity : ComponentActivity() {
                                     onAttachDriveFile = viewModel::attachGoogleDriveFile,
                                     onWebViewLibraryCaptured = viewModel::onWebViewLibraryCaptured,
                                     onTogglePersonalIntelligence = viewModel::setPersonalIntelligenceEnabled
+                                )
+                            }
+
+                            AppScreen.SCHEDULED -> {
+                                ScheduledActionsScreen(
+                                    actions = uiState.scheduledActions,
+                                    recommended = uiState.recommendedSchedules,
+                                    isLoading = uiState.isLoadingSchedules,
+                                    isGuestMode = uiState.isGuestMode,
+                                    onNavigateBack = viewModel::navigateBack,
+                                    onRefresh = viewModel::refreshSchedules,
+                                    onCreate = viewModel::createScheduledAction,
+                                    onToggle = viewModel::toggleScheduledAction,
+                                    onDelete = viewModel::deleteScheduledAction,
+                                    onOpenConversation = viewModel::openRemoteConversationByCid,
+                                    onSignIn = viewModel::openAuthForAccountSwitch
+                                )
+                            }
+
+                            AppScreen.NOTEBOOKS -> {
+                                NotebooksScreen(
+                                    notebooks = uiState.notebooks,
+                                    selectedNotebook = uiState.selectedNotebook,
+                                    isLoading = uiState.isLoadingNotebooks,
+                                    isLoadingDetail = uiState.isLoadingNotebookDetail,
+                                    isGuestMode = uiState.isGuestMode,
+                                    onNavigateBack = viewModel::navigateBack,
+                                    onRefresh = viewModel::refreshNotebooks,
+                                    onCreateNotebook = viewModel::createNotebook,
+                                    onOpenNotebook = viewModel::openNotebook,
+                                    onCloseNotebookDetail = viewModel::closeNotebookDetail,
+                                    onDeleteNotebook = viewModel::deleteNotebook,
+                                    onDeleteSource = viewModel::deleteNotebookSource,
+                                    onSignIn = viewModel::openAuthForAccountSwitch
+                                )
+                            }
+
+                            AppScreen.SKILLS -> {
+                                SkillsScreen(
+                                    skills = uiState.managedSkills,
+                                    isLoading = uiState.isLoadingSkills,
+                                    isGuestMode = uiState.isGuestMode,
+                                    onNavigateBack = viewModel::navigateBack,
+                                    onRefresh = viewModel::refreshSkills,
+                                    onToggleSkill = viewModel::toggleManagedSkill,
+                                    onSignIn = viewModel::openAuthForAccountSwitch
                                 )
                             }
 
@@ -239,7 +292,7 @@ class MainActivity : ComponentActivity() {
     private fun screenDepth(screen: AppScreen): Int = when (screen) {
         AppScreen.AUTH -> 0
         AppScreen.CHAT -> 1
-        AppScreen.SETTINGS -> 2
+        AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS, AppScreen.SETTINGS -> 2
         AppScreen.DEBUG -> 3
     }
 }
