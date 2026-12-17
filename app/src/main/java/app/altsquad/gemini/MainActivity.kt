@@ -226,11 +226,14 @@ class MainActivity : ComponentActivity() {
                             AppScreen.SKILLS -> {
                                 SkillsScreen(
                                     skills = uiState.managedSkills,
+                                    recommendedSkills = uiState.recommendedSkills,
                                     isLoading = uiState.isLoadingSkills,
                                     isGuestMode = uiState.isGuestMode,
                                     onNavigateBack = viewModel::navigateBack,
                                     onRefresh = viewModel::refreshSkills,
                                     onToggleSkill = viewModel::toggleManagedSkill,
+                                    onAddRecommendedSkill = viewModel::addRecommendedSkill,
+                                    onDeleteSkill = viewModel::deleteManagedSkill,
                                     onSignIn = viewModel::openAuthForAccountSwitch
                                 )
                             }

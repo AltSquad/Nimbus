@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -80,6 +82,7 @@ import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.NotebookSource
 import app.altsquad.gemini.data.RecommendedSchedule
+import app.altsquad.gemini.data.RecommendedSkill
 import app.altsquad.gemini.data.ScheduledAction
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 
@@ -114,7 +117,7 @@ fun ScheduledActionsScreen(
     if (showCreateDialog) {
         AlertDialog(
             onDismissRequest = { showCreateDialog = false },
-            title = { Text("Новая запланированная задача") },
+            title = { Text("Новая задача") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedTextField(
@@ -122,6 +125,7 @@ fun ScheduledActionsScreen(
                         onValueChange = { draftTitle = it },
                         label = { Text("Название") },
                         singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
@@ -130,6 +134,7 @@ fun ScheduledActionsScreen(
                         label = { Text("Инструкция для Gemini") },
                         minLines = 3,
                         maxLines = 6,
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
@@ -139,13 +144,21 @@ fun ScheduledActionsScreen(
                     )
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
                     ) {
-                        listOf(9, 12, 18, 21).forEach { h ->
+                        listOf(8, 9, 12, 15, 18, 21).forEach { h ->
                             FilterChip(
                                 selected = draftHour == h,
                                 onClick = { draftHour = h },
-                                label = { Text(String.format("%02d:00", h)) }
+                                label = {
+                                    Text(
+                                        text = String.format("%02d:00", h),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             )
                         }
                     }
@@ -526,6 +539,7 @@ fun NotebooksScreen(
                     onValueChange = { newTitle = it },
                     label = { Text("Название блокнота") },
                     singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
@@ -882,15 +896,23 @@ private fun NotebookDetailContent(
 @Composable
 fun SkillsScreen(
     skills: List<ManagedSkill>,
+    recommendedSkills: List<RecommendedSkill>,
     isLoading: Boolean,
     isGuestMode: Boolean,
     onNavigateBack: () -> Unit,
     onRefresh: () -> Unit,
     onToggleSkill: (skillId: String, enabled: Boolean) -> Unit,
+    onAddRecommendedSkill: (skillId: String) -> Unit,
+    onDeleteSkill: (skillId: String) -> Unit,
     onSignIn: () -> Unit
 ) {
     LaunchedEffect(Unit) {
         if (!isGuestMode) onRefresh()
+    }
+
+    val existingNames = remember(skills) { skills.map { it.name.lowercase() }.toSet() }
+    val filteredRecommended = remember(recommendedSkills, existingNames) {
+        recommendedSkills.filterNot { it.name.lowercase() in existingNames }
     }
 
     Scaffold(
@@ -940,20 +962,24 @@ fun SkillsScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            item {
+                SectionLabel("Мои навыки (${skills.size})")
+            }
+
             if (skills.isEmpty() && !isLoading) {
                 item {
                     Surface(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(22.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Пользовательских навыков пока нет.",
+                            text = "Подключённых навыков пока нет. Выберите любой из каталога ниже.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(20.dp)
+                            modifier = Modifier.padding(18.dp)
                         )
                     }
                 }
@@ -975,65 +1001,148 @@ fun SkillsScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = skill.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                if (skill.description.isNotBlank()) {
-                                    Text(
-                                        text = skill.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = if (expanded) 12 else 2,
-                                        overflow = TextOverflow.Ellipsis
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
+                            Text(
+                                text = skill.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                             Switch(
                                 checked = skill.enabled,
                                 onCheckedChange = { onToggleSkill(skill.id, it) }
                             )
                         }
-                        if (skill.instructionsPreview.isNotBlank()) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = if (expanded) "Скрыть инструкции" else "Показать инструкции",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            AnimatedVisibility(visible = expanded) {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    modifier = Modifier.fillMaxWidth()
+                        if (skill.description.isNotBlank()) {
+                            Text(
+                                text = skill.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = if (expanded) 16 else 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (skill.instructionsPreview.isNotBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
+                                    Icon(
+                                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                     Text(
-                                        text = skill.instructionsPreview,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(12.dp)
+                                        text = if (expanded) "Скрыть инструкции" else "Показать инструкции",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                            AnimatedVisibility(visible = expanded) {
+                                TextButton(onClick = { onDeleteSkill(skill.id) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                        AnimatedVisibility(visible = expanded && skill.instructionsPreview.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = skill.instructionsPreview,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (filteredRecommended.isNotEmpty()) {
+                item {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SectionLabel("Доступные навыки (${filteredRecommended.size})")
+                }
+                items(filteredRecommended, key = { it.id }) { rec ->
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = rec.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilledTonalButton(
+                                    onClick = { onAddRecommendedSkill(rec.id) },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Добавить")
+                                }
+                            }
+                            if (rec.description.isNotBlank()) {
+                                Text(
+                                    text = rec.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }

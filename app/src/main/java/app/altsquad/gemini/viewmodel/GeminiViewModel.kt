@@ -17,6 +17,7 @@ import app.altsquad.gemini.data.ChatSession
 import app.altsquad.gemini.data.GeminiNotebook
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.RecommendedSchedule
+import app.altsquad.gemini.data.RecommendedSkill
 import app.altsquad.gemini.data.ScheduledAction
 import app.altsquad.gemini.data.LibraryDocument
 import app.altsquad.gemini.data.LibraryMediaItem
@@ -108,6 +109,7 @@ data class GeminiUiState(
     val agentConversationId: String? = null,
     val proactivityEnabled: Boolean? = null,
     val managedSkills: List<ManagedSkill> = emptyList(),
+    val recommendedSkills: List<RecommendedSkill> = emptyList(),
     val isLoadingSkills: Boolean = false,
     val libraryDocuments: List<LibraryDocument> = emptyList(),
     val libraryMedia: List<LibraryMediaItem> = emptyList(),
@@ -1287,11 +1289,43 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingSkills = true) }
-            webClient.listManagedSkills().onSuccess { skills ->
-                _uiState.update { it.copy(managedSkills = skills, isLoadingSkills = false) }
+            val managedRes = webClient.listManagedSkills()
+            val recRes = webClient.listRecommendedSkills()
+            _uiState.update { state ->
+                state.copy(
+                    managedSkills = managedRes.getOrDefault(state.managedSkills),
+                    recommendedSkills = recRes.getOrDefault(state.recommendedSkills),
+                    isLoadingSkills = false
+                )
+            }
+            managedRes.onFailure { err ->
+                showSnackbar(err.message ?: "Не удалось загрузить навыки")
+            }
+        }
+    }
+
+    fun addRecommendedSkill(skillId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSkills = true) }
+            webClient.addRecommendedSkill(skillId).onSuccess {
+                showSnackbar("Навык добавлен")
+                refreshSkills()
             }.onFailure { err ->
                 _uiState.update { it.copy(isLoadingSkills = false) }
-                showSnackbar(err.message ?: "Не удалось загрузить навыки")
+                showSnackbar(err.message ?: "Не удалось добавить навык")
+            }
+        }
+    }
+
+    fun deleteManagedSkill(skillId: String) {
+        viewModelScope.launch {
+            webClient.deleteManagedSkill(skillId).onSuccess {
+                _uiState.update { state ->
+                    state.copy(managedSkills = state.managedSkills.filterNot { it.id == skillId })
+                }
+                showSnackbar("Навык удалён")
+            }.onFailure { err ->
+                showSnackbar(err.message ?: "Не удалось удалить навык")
             }
         }
     }
@@ -2133,7 +2167,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.screen
         when (current) {
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
-            AppScreen.SETTINGS, AppScreen.SCHEDULED, AppScreen.SKILLS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.SCHEDULED, AppScreen.SKILLS -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
+            AppScreen.SETTINGS -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
             AppScreen.NOTEBOOKS -> {
                 if (_uiState.value.selectedNotebook != null) {
                     closeNotebookDetail()

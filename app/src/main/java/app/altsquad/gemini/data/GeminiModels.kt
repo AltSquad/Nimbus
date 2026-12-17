@@ -151,6 +151,14 @@ data class ManagedSkill(
 )
 
 @Serializable
+data class RecommendedSkill(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val instructions: String = ""
+)
+
+@Serializable
 data class ElicitationOption(
     val label: String,
     val query: String
