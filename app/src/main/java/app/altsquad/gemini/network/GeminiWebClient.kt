@@ -3647,6 +3647,92 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         )
     }
 
+
+    data class GeminiTtsVoice(
+        val name: String,
+        val language: String,
+        val displayName: String,
+        val description: String = ""
+    )
+
+    /**
+     * Fetches real Gemini server TTS voices via /BardFrontendService.GetAvailableVoices (rpcid: ehqUIc).
+     * Returns Pair(voices, defaultVoiceName).
+     */
+    suspend fun fetchAvailableTtsVoices(language: String = "ru-RU"): Pair<List<GeminiTtsVoice>, String?> =
+        withContext(Dispatchers.IO) {
+            val normalizedLang = if (language.isBlank() || language.equals("auto", ignoreCase = true)) {
+                "ru-RU"
+            } else {
+                language
+            }
+            val payload = json.encodeToString(
+                buildJsonArray {
+                    add(JsonPrimitive(normalizedLang))
+                    add(JsonNull)
+                    add(
+                        buildJsonArray {
+                            add(JsonNull)
+                            add(JsonNull)
+                            add(JsonPrimitive(true))
+                        }
+                    )
+                }
+            )
+            val root = executeBatchRpc(rpcId = "ehqUIc", payloadJson = payload)
+            val rootArr = root as? JsonArray ?: return@withContext emptyList<GeminiTtsVoice>() to null
+            val voicesArr = rootArr.getOrNull(0) as? JsonArray
+            val parsedVoices = buildList {
+                voicesArr?.forEach { elem ->
+                    val arr = elem as? JsonArray ?: return@forEach
+                    val name = (arr.getOrNull(0) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    if (name.isBlank()) return@forEach
+                    val lang = (arr.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    val display = (arr.getOrNull(2) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        .ifBlank { name.replaceFirstChar { it.uppercase(Locale.ROOT) } }
+                    val desc = (arr.getOrNull(3) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    add(GeminiTtsVoice(name = name, language = lang, displayName = display, description = desc))
+                }
+            }
+            val defaultVoice = (rootArr.getOrNull(1) as? JsonArray)
+                ?.getOrNull(0)
+                ?.let { (it as? JsonPrimitive)?.contentOrNull }
+            parsedVoices to defaultVoice
+        }
+
+    /**
+     * Synthesizes real Gemini server TTS audio (MP3, encoding=1) via /BardFrontendService.GetTts (rpcid: XqA3Ic).
+     */
+    suspend fun synthesizeTtsAudio(
+        text: String,
+        voiceName: String? = null,
+        locale: String = "ru-RU"
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val cleanText = text.trim().take(2000)
+        if (cleanText.isBlank()) return@withContext ByteArray(0)
+        val normalizedLocale = if (locale.isBlank() || locale.equals("auto", ignoreCase = true)) {
+            "ru-RU"
+        } else {
+            locale
+        }
+        val payload = json.encodeToString(
+            buildJsonArray {
+                if (!voiceName.isNullOrBlank()) add(JsonPrimitive(voiceName)) else add(JsonNull)
+                add(JsonPrimitive(cleanText))
+                add(JsonPrimitive(normalizedLocale))
+                add(JsonNull)
+                add(JsonPrimitive(1)) // 1 = audio/mpeg (MP3)
+            }
+        )
+        val root = executeBatchRpc(rpcId = "XqA3Ic", payloadJson = payload)
+        val rootArr = root as? JsonArray
+            ?: throw GeminiApiException("Пустой ответ TTS от сервера Gemini.")
+        val b64 = (rootArr.getOrNull(0) as? JsonPrimitive)?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+            ?: throw GeminiApiException("Аудиоданные TTS отсутствуют в ответе Gemini.")
+        android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+    }
+
     private fun cleanModelTitle(raw: String): String {
         val stripped = raw.trim()
             .replace(Regex("^Gemini\\s+", RegexOption.IGNORE_CASE), "")

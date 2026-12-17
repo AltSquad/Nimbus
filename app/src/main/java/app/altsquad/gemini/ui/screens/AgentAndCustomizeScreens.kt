@@ -312,14 +312,19 @@ fun AgentScreen(
                     .fillMaxSize()
                     .padding(bottom = innerPadding.calculateBottomPadding())
             ) {
+                val isAgentBlur = ChatHeaderStyle.fromString(chatHeaderStyle) == ChatHeaderStyle.PROGRESSIVE_BLUR
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .drawWithContent {
-                            agentBackdropLayer.record {
-                                this@drawWithContent.drawContent()
+                            if (isAgentBlur && !agentBackdropLayer.isReleased) {
+                                agentBackdropLayer.record {
+                                    this@drawWithContent.drawContent()
+                                }
+                                drawLayer(agentBackdropLayer)
+                            } else {
+                                drawContent()
                             }
-                            drawLayer(agentBackdropLayer)
                         }
                 ) {
                 if (isLoading && turns.isEmpty()) {

@@ -180,9 +180,22 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             win.statusBarColor = Color.TRANSPARENT
             @Suppress("DEPRECATION")
             win.navigationBarColor = Color.TRANSPARENT
-            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            enforceNoSoftInputPan(win)
             WindowCompat.setDecorFitsSystemWindows(win, false)
             attachViewTreeOwners()
+        }
+    }
+
+    private fun enforceNoSoftInputPan(win: android.view.Window) {
+        val mode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+        runCatching { win.setSoftInputMode(mode) }
+        runCatching {
+            val attrs = win.attributes
+            if (attrs != null && attrs.softInputMode != mode) {
+                attrs.softInputMode = mode
+                win.attributes = attrs
+            }
         }
     }
 
@@ -222,7 +235,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         ttsVoiceName = settings.ttsVoiceName,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
                         mapsEnabled = settings.mapsEnabled,
-                        applyImePadding = false,
+                        applyImePadding = true,
                         onMinimizedTouchBoundsChanged = { rect ->
                             minimizedTouchRect = rect
                             window?.window?.decorView?.requestApplyInsets()
@@ -285,7 +298,15 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
         super.onShow(args, showFlags)
         refreshSettingsAsync()
         composeOwner.onResume()
-        window?.window?.decorView?.let { ViewCompat.requestApplyInsets(it) }
+        window?.window?.let { win ->
+            enforceNoSoftInputPan(win)
+            WindowCompat.setDecorFitsSystemWindows(win, false)
+            win.decorView.post {
+                enforceNoSoftInputPan(win)
+                ViewCompat.requestApplyInsets(win.decorView)
+            }
+            ViewCompat.requestApplyInsets(win.decorView)
+        }
         showTrigger += 1
     }
 

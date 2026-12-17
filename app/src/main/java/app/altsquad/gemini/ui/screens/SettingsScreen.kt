@@ -463,6 +463,7 @@ fun SettingsScreen(
 
                 SettingsPage.VOICE_ASSISTANT -> VoiceAssistantSubPage(
                     settings = uiState.settings,
+                    webClient = viewModel.webClientInstance,
                     onVoiceLanguageChange = { lang ->
                         viewModel.updateSettings { it.copy(voiceLanguage = lang) }
                     },
@@ -1978,6 +1979,7 @@ private fun GeminiActivitySubPage(
 @Composable
 private fun VoiceAssistantSubPage(
     settings: AppSettings,
+    webClient: app.altsquad.gemini.network.GeminiWebClient,
     onVoiceLanguageChange: (String) -> Unit,
     onVoiceAutoSendChange: (Boolean) -> Unit,
     onTtsVoiceNameChange: (String) -> Unit
@@ -1985,8 +1987,22 @@ private fun VoiceAssistantSubPage(
     val context = LocalContext.current
     val ttsController = remember(context) { LocalTtsController(context) }
     val localVoices by ttsController.availableVoices.collectAsState()
-    LaunchedEffect(settings.voiceLanguage) {
+    var geminiVoices by remember { mutableStateOf<List<app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice>>(emptyList()) }
+    LaunchedEffect(settings.voiceLanguage, webClient) {
         ttsController.refreshVoices(settings.voiceLanguage)
+        val fetched = runCatching {
+            webClient.fetchAvailableTtsVoices(settings.voiceLanguage).first
+        }.getOrDefault(emptyList())
+        geminiVoices = fetched.ifEmpty {
+            listOf(
+                app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice("orbit", "ru-RU", "Orbit", "Энергичный и глубокий"),
+                app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice("lyra", "ru-RU", "Lyra", "Яркий и чистый"),
+                app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice("vega", "ru-RU", "Vega", "Спокойный и ровный"),
+                app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice("orion", "ru-RU", "Orion", "Уверенный и тёплый"),
+                app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice("capella", "ru-RU", "Capella", "Мягкий и естественный"),
+                app.altsquad.gemini.network.GeminiWebClient.GeminiTtsVoice("pegasus", "ru-RU", "Pegasus", "Выразительный и живой")
+            )
+        }
     }
     DisposableEffect(ttsController) {
         onDispose { ttsController.destroy() }
@@ -2040,13 +2056,24 @@ private fun VoiceAssistantSubPage(
             )
         }
 
-        SettingsGroup(title = "Голос ответа (локальный TTS)") {
-            val allOptions = listOf("" to "Авто (лучший локальный)") + localVoices.map { it.name to it.displayName }
-            allOptions.forEachIndexed { idx, (voiceId, label) ->
+        SettingsGroup(title = "Голос ответа (Gemini TTS)") {
+            val geminiOptions = listOf(Triple("", "Авто (голос Gemini по умолчанию)", "Использует серверную озвучку Gemini с офлайн-резервом")) +
+                geminiVoices.map { v ->
+                    Triple(
+                        v.name,
+                        "${v.displayName} (Gemini)",
+                        v.description.ifBlank { "Серверный нейросетевой голос Gemini" }
+                    )
+                } +
+                localVoices.map { lv ->
+                    Triple(lv.name, lv.displayName, "Офлайн-голос устройства")
+                }
+
+            geminiOptions.forEachIndexed { idx, (voiceId, label, desc) ->
                 val pos = when {
-                    allOptions.size == 1 -> SegmentedPosition.SINGLE
+                    geminiOptions.size == 1 -> SegmentedPosition.SINGLE
                     idx == 0 -> SegmentedPosition.FIRST
-                    idx == allOptions.lastIndex -> SegmentedPosition.LAST
+                    idx == geminiOptions.lastIndex -> SegmentedPosition.LAST
                     else -> SegmentedPosition.MIDDLE
                 }
                 val selected = settings.ttsVoiceName == voiceId
@@ -2054,13 +2081,18 @@ private fun VoiceAssistantSubPage(
                     position = pos,
                     icon = Icons.Rounded.RecordVoiceOver,
                     title = label,
-                    subtitle = if (voiceId.isEmpty()) "Выбирает офлайн-голос устройства с максимальным качеством" else if (selected) "Выбран для озвучки ответов" else "Нажмите, чтобы выбрать",
+                    subtitle = if (selected) "Выбран для озвучки ответов" else desc,
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             TextButton(
                                 onClick = {
                                     onTtsVoiceNameChange(voiceId)
-                                    ttsController.speak("Привет! Я Nimbus, говорю локально.", voiceId, settings.voiceLanguage)
+                                    ttsController.speakWithGeminiOrLocal(
+                                        text = "Привет! Это проверка голоса озвучки в Nimbus.",
+                                        preferredVoiceName = voiceId,
+                                        languageTag = settings.voiceLanguage,
+                                        webClient = webClient
+                                    )
                                 }
                             ) {
                                 Text("Тест")

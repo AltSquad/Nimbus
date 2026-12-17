@@ -1,12 +1,23 @@
 package app.altsquad.gemini.voice
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import app.altsquad.gemini.network.GeminiWebClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 
@@ -19,12 +30,16 @@ data class LocalTtsVoiceOption(
 )
 
 /**
- * Lightweight on-device TTS controller that prefers local offline neural voices
- * (zero cloud latency, zero API keys, works completely offline).
+ * Hybrid TTS controller:
+ * 1) Primary: Official Gemini Web Server TTS (BardFrontendService.GetTts / XqA3Ic -> MP3 via MediaPlayer).
+ * 2) Automatic fallback (or explicit "local:<voice>" selection): on-device offline Android TextToSpeech.
  */
 class LocalTtsController(context: Context) {
     private val appContext = context.applicationContext
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var tts: TextToSpeech? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var activeSpeakJob: Job? = null
     private var isReady = false
     private var pendingSpeak: Pair<String, String>? = null
     private var pendingVoiceName: String = ""
@@ -61,7 +76,7 @@ class LocalTtsController(context: Context) {
                     refreshVoices()
                     pendingSpeak?.let { (text, voiceName) ->
                         pendingSpeak = null
-                        speak(text = text, preferredVoiceName = voiceName.ifBlank { pendingVoiceName })
+                        speakLocal(text = text, preferredVoiceName = voiceName.ifBlank { pendingVoiceName })
                     }
                 }
             }
@@ -84,17 +99,117 @@ class LocalTtsController(context: Context) {
                     .thenByDescending { it.quality }
                     .thenBy { it.name }
             )
-            .take(18)
+            .take(12)
             .map { v -> formatVoiceOption(v) }
 
         _availableVoices.value = mapped
     }
 
+    /**
+     * Speaks using real Gemini server TTS (XqA3Ic) when [webClient] is provided and [preferredVoiceName]
+     * does not start with "local:". Automatically falls back to on-device TTS if offline or on error.
+     */
+    fun speakWithGeminiOrLocal(
+        text: String,
+        preferredVoiceName: String = "",
+        languageTag: String = "ru-RU",
+        webClient: GeminiWebClient? = null
+    ) {
+        val cleaned = cleanMarkdownForSpeech(text)
+        if (cleaned.isBlank()) return
+        stop()
+
+        val forceLocal = preferredVoiceName.startsWith(LOCAL_VOICE_PREFIX)
+        val localVoiceId = preferredVoiceName.removePrefix(LOCAL_VOICE_PREFIX)
+        if (forceLocal || webClient == null) {
+            speakLocal(cleaned, preferredVoiceName = if (forceLocal) localVoiceId else "", languageTag = languageTag)
+            return
+        }
+
+        val serverVoice = preferredVoiceName.trim().takeIf { it.isNotBlank() }
+        val resolvedLocale = if (languageTag.isBlank() || languageTag.equals("auto", ignoreCase = true)) {
+            "ru-RU"
+        } else {
+            languageTag
+        }
+
+        _isSpeaking.value = true
+        activeSpeakJob = controllerScope.launch {
+            val mp3Bytes = runCatching {
+                webClient.synthesizeTtsAudio(
+                    text = cleaned,
+                    voiceName = serverVoice,
+                    locale = resolvedLocale
+                )
+            }.getOrNull()
+
+            if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
+                val played = playMp3Bytes(mp3Bytes)
+                if (!played) {
+                    speakLocal(cleaned, preferredVoiceName = "", languageTag = languageTag)
+                }
+            } else {
+                speakLocal(cleaned, preferredVoiceName = "", languageTag = languageTag)
+            }
+        }
+    }
+
     fun speak(text: String, preferredVoiceName: String = "", languageTag: String = "ru-RU") {
         val cleaned = cleanMarkdownForSpeech(text)
         if (cleaned.isBlank()) return
-        pendingVoiceName = preferredVoiceName
+        stop()
+        val localVoice = preferredVoiceName.removePrefix(LOCAL_VOICE_PREFIX)
+        speakLocal(cleaned, preferredVoiceName = localVoice, languageTag = languageTag)
+    }
 
+    private suspend fun playMp3Bytes(bytes: ByteArray): Boolean {
+        val tempFile = withContext(Dispatchers.IO) {
+            runCatching {
+                val dir = File(appContext.cacheDir, "tts_audio").apply { mkdirs() }
+                val file = File(dir, "gemini_tts_${System.currentTimeMillis()}.mp3")
+                file.writeBytes(bytes)
+                // Clean up older cached clips
+                dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
+                    runCatching { it.delete() }
+                }
+                file
+            }.getOrNull()
+        } ?: return false
+
+        return runCatching {
+            releaseMediaPlayer()
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(tempFile.absolutePath)
+                setOnCompletionListener {
+                    _isSpeaking.value = false
+                    releaseMediaPlayer()
+                }
+                setOnErrorListener { _, _, _ ->
+                    _isSpeaking.value = false
+                    releaseMediaPlayer()
+                    true
+                }
+                prepare()
+                start()
+            }
+            mediaPlayer = mp
+            _isSpeaking.value = true
+            true
+        }.getOrElse {
+            _isSpeaking.value = false
+            releaseMediaPlayer()
+            false
+        }
+    }
+
+    private fun speakLocal(cleaned: String, preferredVoiceName: String = "", languageTag: String = "ru-RU") {
+        pendingVoiceName = preferredVoiceName
         val engine = tts
         if (engine == null || !isReady) {
             pendingSpeak = cleaned to preferredVoiceName
@@ -115,16 +230,29 @@ class LocalTtsController(context: Context) {
         }
     }
 
+    private fun releaseMediaPlayer() {
+        runCatching {
+            mediaPlayer?.stop()
+        }
+        runCatching {
+            mediaPlayer?.release()
+        }
+        mediaPlayer = null
+    }
+
     fun stop() {
+        activeSpeakJob?.cancel()
+        activeSpeakJob = null
         _isSpeaking.value = false
+        releaseMediaPlayer()
         runCatching { tts?.stop() }
     }
 
     fun destroy() {
-        _isSpeaking.value = false
+        stop()
         pendingSpeak = null
+        controllerScope.cancel()
         runCatching {
-            tts?.stop()
             tts?.shutdown()
         }
         tts = null
@@ -175,7 +303,7 @@ class LocalTtsController(context: Context) {
             .replaceFirstChar { it.uppercase(Locale.ROOT) }
         val modeLabel = if (!voice.isNetworkConnectionRequired) "Локальный" else "Сеть"
         return LocalTtsVoiceOption(
-            name = voice.name,
+            name = "$LOCAL_VOICE_PREFIX${voice.name}",
             displayName = "$shortCode ($langLabel, $qualityLabel, $modeLabel)",
             localeTag = loc?.toLanguageTag().orEmpty(),
             isOffline = !voice.isNetworkConnectionRequired,
@@ -201,5 +329,9 @@ class LocalTtsController(context: Context) {
             .replace(Regex("\\s+"), " ")
             .trim()
             .take(1800)
+    }
+
+    companion object {
+        const val LOCAL_VOICE_PREFIX = "local:"
     }
 }
