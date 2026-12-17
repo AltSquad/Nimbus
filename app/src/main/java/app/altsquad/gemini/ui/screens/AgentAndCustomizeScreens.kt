@@ -95,11 +95,15 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import androidx.compose.foundation.layout.offset
 import app.altsquad.gemini.data.AgentTurn
 import app.altsquad.gemini.data.GeminiConnector
 import app.altsquad.gemini.data.ManagedSkill
 import app.altsquad.gemini.data.RecommendedSchedule
 import app.altsquad.gemini.data.RecommendedSkill
+import app.altsquad.gemini.ui.components.ChatHeaderContainer
+import app.altsquad.gemini.ui.components.ChatHeaderStyle
 import app.altsquad.gemini.ui.components.Hero3DBadge
 import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.components.MarkdownRenderer
@@ -116,6 +120,7 @@ import java.util.Locale
 
 @Composable
 fun AgentScreen(
+    chatHeaderStyle: String = "GRADIENT",
     turns: List<AgentTurn>,
     recommendedTasks: List<RecommendedSchedule>,
     isLoading: Boolean,
@@ -182,62 +187,36 @@ fun AgentScreen(
         Scaffold(
             containerColor = MaterialTheme.colorScheme.surface,
             topBar = {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                ChatHeaderContainer(
+                    style = ChatHeaderStyle.fromString(chatHeaderStyle)
                 ) {
-                    FilledTonalIconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
-                    }
-
-                    Column(
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .padding(vertical = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Hero3DBadge(
-                            modifier = Modifier.size(56.dp),
-                            modelAssetPath = "models/gemini_star.binobj",
-                            isActiveSpin = isStreaming || isLoading,
-                            onTap = { showOverlay = true }
-                        )
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { showOverlay = true }
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = when {
-                                    isStreaming && !streamingStatus.isNullOrBlank() -> streamingStatus
-                                    isStreaming -> "Обработка..."
-                                    isLoading -> "Синхронизация..."
-                                    else -> "Gemini Agent"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
+                        FilledTonalIconButton(onClick = {
+                            NimbusHaptics.tap(context)
+                            onBack()
+                        }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
                         }
-                    }
 
-                    Box {
-                        FilledTonalIconButton(onClick = { showOverflowMenu = true }) {
-                            Icon(Icons.Rounded.MoreHoriz, contentDescription = "Меню")
-                        }
+                        Spacer(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(64.dp)
+                        )
+
+                        Box {
+                            FilledTonalIconButton(onClick = {
+                                NimbusHaptics.tap(context)
+                                showOverflowMenu = true
+                            }) {
+                                Icon(Icons.Rounded.MoreHoriz, contentDescription = "Меню")
+                            }
                         DropdownMenu(
                             expanded = showOverflowMenu,
                             onDismissRequest = { showOverflowMenu = false }
@@ -259,6 +238,7 @@ fun AgentScreen(
                                 }
                             )
                         }
+                    }
                     }
                 }
             },
@@ -409,6 +389,26 @@ fun AgentScreen(
             }
         }
 
+        // Floating interactive 3D Gemini Star above top bar & chat content (zero clipping)
+        if (!showOverlay) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .offset(y = (-34).dp)
+                    .zIndex(20f),
+                contentAlignment = Alignment.Center
+            ) {
+                Hero3DBadge(
+                    modifier = Modifier.size(168.dp),
+                    modelAssetPath = "models/gemini_star.binobj",
+                    isActiveSpin = isStreaming || isLoading,
+                    canvasScale = 1.95f,
+                    onTap = { showOverlay = true }
+                )
+            }
+        }
+
         // Full-screen Status & Recommended Tasks Overlay (tapping top star/status)
         AnimatedVisibility(
             visible = showOverlay,
@@ -419,35 +419,52 @@ fun AgentScreen(
                 modifier = Modifier.fillMaxSize(),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Floating 3D Gemini Star rendered ABOVE all overlay content (zero clipping on pull/hop)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .offset(y = (-12).dp)
+                            .zIndex(25f),
+                        contentAlignment = Alignment.Center
                     ) {
-                        FilledTonalIconButton(onClick = { showOverlay = false }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Закрыть")
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
+                        Hero3DBadge(
+                            modifier = Modifier.size(272.dp),
+                            modelAssetPath = "models/gemini_star.binobj",
+                            isActiveSpin = isStreaming || isLoading,
+                            canvasScale = 2.05f
+                        )
                     }
 
                     Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
                     ) {
-                        Hero3DBadge(
-                            modifier = Modifier.size(124.dp),
-                            modelAssetPath = "models/gemini_star.binobj",
-                            isActiveSpin = isStreaming || isLoading
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalIconButton(onClick = {
+                                NimbusHaptics.tap(context)
+                                showOverlay = false
+                            }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Закрыть")
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Spacer(modifier = Modifier.height(132.dp))
                         Text(
                             text = "Gemini",
                             style = MaterialTheme.typography.titleLarge,
@@ -528,6 +545,7 @@ fun AgentScreen(
                             }
                         }
                     }
+                }
                 }
             }
         }

@@ -111,6 +111,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import app.altsquad.gemini.ui.components.ChatHeaderStyle
 import app.altsquad.gemini.ui.components.NimbusHaptics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -364,6 +365,9 @@ fun SettingsScreen(
                     onUseNdotHeadingsChange = { enabled ->
                         viewModel.updateSettings { it.copy(useNdotHeadings = enabled) }
                     },
+                    onChatHeaderStyleChange = { style ->
+                        viewModel.updateSettings { it.copy(chatHeaderStyle = style.name) }
+                    },
                     onMapsEnabledChange = { enabled ->
                         viewModel.updateSettings { it.copy(mapsEnabled = enabled) }
                     }
@@ -376,6 +380,12 @@ fun SettingsScreen(
                     },
                     onDefaultThinkingLevelChange = { level ->
                         viewModel.updateSettings { it.copy(defaultThinkingLevel = level) }
+                    },
+                    onAutoApproveCommandsChange = { enabled ->
+                        viewModel.updateSettings { it.copy(autoApproveCommands = enabled) }
+                    },
+                    onAutoSelectOptimalOptionChange = { enabled ->
+                        viewModel.updateSettings { it.copy(autoSelectOptimalOption = enabled) }
                     }
                 )
 
@@ -1227,6 +1237,7 @@ private fun AppearanceSubPage(
     onEnhancedAnimationsChange: (Boolean) -> Unit,
     onHapticsEnabledChange: (Boolean) -> Unit,
     onUseNdotHeadingsChange: (Boolean) -> Unit,
+    onChatHeaderStyleChange: (ChatHeaderStyle) -> Unit,
     onMapsEnabledChange: (Boolean) -> Unit
 ) {
     val currentTheme = ThemeMode.fromString(settings.themeMode)
@@ -1309,12 +1320,50 @@ private fun AppearanceSubPage(
             )
 
             SettingsToggleCard(
-                position = SegmentedPosition.LAST,
+                position = SegmentedPosition.MIDDLE,
                 title = "Шрифт NDot для заголовков",
                 subtitle = "Точечный шрифт Nothing для заголовков экранов и разделов",
                 checked = settings.useNdotHeadings,
                 onCheckedChange = onUseNdotHeadingsChange
             )
+
+            SegmentedCard(position = SegmentedPosition.LAST) {
+                val styleCtx = LocalContext.current
+                val currentHeaderStyle = ChatHeaderStyle.fromString(settings.chatHeaderStyle)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Стиль шапки чата",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        ChatHeaderStyle.entries.forEachIndexed { index, styleOption ->
+                            SegmentedButton(
+                                selected = currentHeaderStyle == styleOption,
+                                onClick = {
+                                    NimbusHaptics.tick(styleCtx)
+                                    onChatHeaderStyleChange(styleOption)
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = ChatHeaderStyle.entries.size
+                                )
+                            ) {
+                                Text(
+                                    text = styleOption.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         SettingsGroup(title = "Инструменты чата") {
@@ -1333,7 +1382,9 @@ private fun AppearanceSubPage(
 private fun ModelsReasoningSubPage(
     settings: AppSettings,
     onShowThoughtsChange: (Boolean) -> Unit,
-    onDefaultThinkingLevelChange: (Int?) -> Unit
+    onDefaultThinkingLevelChange: (Int?) -> Unit,
+    onAutoApproveCommandsChange: (Boolean) -> Unit,
+    onAutoSelectOptimalOptionChange: (Boolean) -> Unit
 ) {
     val thinkingOptions = listOf<Pair<Int?, String>>(
         null to "Авто",
@@ -1364,11 +1415,15 @@ private fun ModelsReasoningSubPage(
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    val thinkCtx = LocalContext.current
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         thinkingOptions.forEachIndexed { index, (levelCode, label) ->
                             SegmentedButton(
                                 selected = settings.defaultThinkingLevel == levelCode,
-                                onClick = { onDefaultThinkingLevelChange(levelCode) },
+                                onClick = {
+                                    NimbusHaptics.tick(thinkCtx)
+                                    onDefaultThinkingLevelChange(levelCode)
+                                },
                                 shape = SegmentedButtonDefaults.itemShape(
                                     index = index,
                                     count = thinkingOptions.size
@@ -1384,6 +1439,24 @@ private fun ModelsReasoningSubPage(
                     }
                 }
             }
+        }
+
+        SettingsGroup(title = "Автоматизация агента и задач") {
+            SettingsToggleCard(
+                position = SegmentedPosition.FIRST,
+                title = "Автоподтверждение команд",
+                subtitle = "Автоматически разрешать выполнение команд агента без ручного клика",
+                checked = settings.autoApproveCommands,
+                onCheckedChange = onAutoApproveCommandsChange
+            )
+
+            SettingsToggleCard(
+                position = SegmentedPosition.LAST,
+                title = "Автовыбор оптимального варианта",
+                subtitle = "Автоматически выбирать рекомендуемый вариант (A/B/C) в опросах агента",
+                checked = settings.autoSelectOptimalOption,
+                onCheckedChange = onAutoSelectOptimalOptionChange
+            )
         }
     }
 }
@@ -2242,7 +2315,11 @@ private fun SettingsActionCard(
     trailing: @Composable (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
-    SegmentedCard(position = position, onClick = onClick) {
+    val actionCtx = LocalContext.current
+    SegmentedCard(position = position, onClick = {
+        NimbusHaptics.tap(actionCtx)
+        onClick()
+    }) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()

@@ -219,7 +219,10 @@ import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.Hero3DBadge
 import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.components.MarkdownRenderer
+import app.altsquad.gemini.ui.components.ChatHeaderContainer
+import app.altsquad.gemini.ui.components.ChatHeaderStyle
 import app.altsquad.gemini.ui.components.ThinkingCard
+import app.altsquad.gemini.ui.components.resolveReasoningActionIcon
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
 import app.altsquad.gemini.viewmodel.GeminiUiState
@@ -353,6 +356,40 @@ fun ChatScreen(
             NimbusHaptics.responseComplete(context)
         }
         wasStreaming = uiState.isStreaming
+    }
+
+    val autoHandledMessageIds = remember { mutableSetOf<String>() }
+    val latestAssistantMsg = uiState.activeSession?.messages?.lastOrNull()
+    LaunchedEffect(
+        uiState.isStreaming,
+        latestAssistantMsg?.id,
+        latestAssistantMsg?.isStreaming,
+        latestAssistantMsg?.approvalCommand,
+        latestAssistantMsg?.elicitationGroup,
+        uiState.settings.autoApproveCommands,
+        uiState.settings.autoSelectOptimalOption
+    ) {
+        val msg = latestAssistantMsg ?: return@LaunchedEffect
+        if (uiState.isStreaming || msg.isUser || msg.isStreaming || msg.isError) return@LaunchedEffect
+        if (uiState.settings.autoApproveCommands && !msg.approvalCommand.isNullOrBlank()) {
+            if (autoHandledMessageIds.add("approve:${msg.id}")) {
+                NimbusHaptics.confirm(context)
+                onSendMessage("Разрешить")
+            }
+        } else if (uiState.settings.autoSelectOptimalOption &&
+            msg.elicitationGroup != null &&
+            msg.elicitationGroup.options.isNotEmpty()
+        ) {
+            if (autoHandledMessageIds.add("elicit:${msg.id}")) {
+                val optimal = msg.elicitationGroup.options.firstOrNull { opt ->
+                    val lbl = opt.label.lowercase()
+                    lbl.contains("рекоменд") || lbl.contains("оптим") ||
+                        lbl.contains("recommended") || lbl.contains("optimal") || lbl.contains("best")
+                } ?: msg.elicitationGroup.options.first()
+                NimbusHaptics.confirm(context)
+                onSendMessage(optimal.query)
+            }
+        }
     }
     val authenticatedImageLoader = remember(context, authenticatedImageClient) {
         GeminiWebMediaBridge.init(context.applicationContext)
@@ -847,10 +884,16 @@ fun ChatScreen(
                         uiState.selectedModel?.displayName?.ifBlank { uiState.selectedModel?.shortName }
                     ).ifEmpty { "Модель" }
 
+                    ChatHeaderContainer(
+                        style = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle)
+                    ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         TopAppBar(
                             navigationIcon = {
-                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                IconButton(onClick = {
+                                    NimbusHaptics.tap(context)
+                                    scope.launch { drawerState.open() }
+                                }) {
                                     TwoLineMenuIcon(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -862,7 +905,10 @@ fun ChatScreen(
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(999.dp))
-                                        .clickable { showModelMenu = true }
+                                        .clickable {
+                                            NimbusHaptics.tick(context)
+                                            showModelMenu = true
+                                        }
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -995,6 +1041,7 @@ fun ChatScreen(
                                 }
                             }
                         }
+                    }
                     }
                 },
                 snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -1159,9 +1206,11 @@ fun ChatScreen(
                                             onOpenCanvas = { activeCanvasArtifact = it },
                                             onOpenBrowser = { url -> activeBrowserUrl = url },
                                             onApprovalDecision = { allow ->
+                                                if (allow) NimbusHaptics.confirm(context) else NimbusHaptics.warning(context)
                                                 onSendMessage(if (allow) "Разрешить" else "Не разрешать")
                                             },
                                             onSelectElicitation = { query ->
+                                                NimbusHaptics.confirm(context)
                                                 onSendMessage(query)
                                             },
                                             onQuoteText = onQuoteText,
@@ -2222,7 +2271,9 @@ private fun AssistantMessageBlock(
             ThinkingCard(
                 thoughts = message.thoughts,
                 isStreaming = message.isStreaming && message.text.isBlank(),
-                defaultExpanded = showThoughtsByDefault
+                defaultExpanded = showThoughtsByDefault,
+                taskSteps = message.taskSteps,
+                taskStatus = message.taskStatus
             )
         }
 
@@ -2644,23 +2695,33 @@ private fun TaskProgressCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
-                                imageVector = if (!step.url.isNullOrBlank()) {
-                                    Icons.Rounded.Language
-                                } else {
-                                    Icons.Rounded.Check
-                                },
+                                imageVector = resolveReasoningActionIcon(
+                                    text = "${step.status} ${step.title}",
+                                    url = step.url
+                                ),
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(15.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
+                                if (step.status.isNotBlank() && !step.status.equals(step.title, ignoreCase = true)) {
+                                    Text(
+                                        text = step.status,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 Text(
-                                    text = step.title,
+                                    text = step.title.ifBlank { step.status.ifBlank { step.url ?: "Действие" } },
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         fontWeight = FontWeight.Medium
                                     ),
                                     color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 2,
+                                    maxLines = 3,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 if (!step.url.isNullOrBlank()) {

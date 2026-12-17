@@ -61,6 +61,7 @@ fun Hero3DBadge(
     modelAssetPath: String = "models/nimbus_logo.binobj",
     isActiveSpin: Boolean = false,
     enableSquishPhysics: Boolean = modelAssetPath.contains("gemini_star"),
+    canvasScale: Float = 1f,
     onTap: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -82,8 +83,8 @@ fun Hero3DBadge(
         else -> surfaceColor
     }
 
-    val badgeView = remember(context, modelAssetPath, enableSquishPhysics) {
-        Hero3DTextureView(context, modelAssetPath, enableSquishPhysics).apply {
+    val badgeView = remember(context, modelAssetPath, enableSquishPhysics, canvasScale) {
+        Hero3DTextureView(context, modelAssetPath, enableSquishPhysics, canvasScale).apply {
             setColors(
                 effectivePrimary,
                 effectiveSecondary,
@@ -136,7 +137,8 @@ fun Hero3DBadge(
 private class Hero3DTextureView(
     context: Context,
     modelAssetPath: String = "models/nimbus_logo.binobj",
-    private val squishPhysicsEnabled: Boolean = false
+    private val squishPhysicsEnabled: Boolean = false,
+    private val canvasScale: Float = 1f
 ) :
     TextureView(context),
     TextureView.SurfaceTextureListener,
@@ -147,7 +149,8 @@ private class Hero3DTextureView(
     private val renderer = Nimbus3DRenderer(
         context = context.applicationContext,
         modelAssetPath = modelAssetPath,
-        squishEnabled = squishPhysicsEnabled
+        squishEnabled = squishPhysicsEnabled,
+        canvasScale = canvasScale
     )
     private var onTapCallback: (() -> Unit)? = null
     private var downX = 0f
@@ -288,6 +291,15 @@ private class Hero3DTextureView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (canvasScale > 1.05f && width > 0 && height > 0) {
+                    val cx = width * 0.5f
+                    val cy = height * 0.5f
+                    val hitRadius = (min(width, height) * 0.5f / canvasScale) * 1.28f
+                    val dist = hypot(event.x - cx, event.y - cy)
+                    if (dist > hitRadius) {
+                        return false
+                    }
+                }
                 parent?.requestDisallowInterceptTouchEvent(true)
                 isDragging = true
                 dragMode = if (squishPhysicsEnabled) DragMode.PENDING else DragMode.SPIN
@@ -335,7 +347,7 @@ private class Hero3DTextureView(
                     }
 
                     if (dragMode == DragMode.GRAB) {
-                        val bodyRadius = (min(width, height) * 0.42f).coerceAtLeast(24f)
+                        val bodyRadius = (min(width, height) * 0.42f / canvasScale.coerceAtLeast(1f)).coerceAtLeast(24f)
                         val cx = width * 0.5f
                         val cy = height * 0.5f
                         val normPullX = (event.x - cx) / bodyRadius
@@ -624,7 +636,8 @@ private class Hero3DTextureView(
 private class Nimbus3DRenderer(
     private val context: Context,
     private val modelAssetPath: String = MODEL_ASSET_PATH,
-    private val squishEnabled: Boolean = false
+    private val squishEnabled: Boolean = false,
+    private val canvasScale: Float = 1f
 ) {
     @Volatile
     private var activeSpinEnabled = false
@@ -860,9 +873,9 @@ private class Nimbus3DRenderer(
         if (width <= 0 || height <= 0) return
         GLES20.glViewport(0, 0, width, height)
         val aspect = width.toFloat() / height.toFloat()
-        val baseCamZ = if (squishEnabled) 3.72f else 3.55f
+        val baseCamZ = (if (squishEnabled) 3.72f else 3.55f) * canvasScale.coerceAtLeast(1f)
         cameraZ = if (aspect < 1f) baseCamZ / aspect else baseCamZ
-        Matrix.perspectiveM(projectionMatrix, 0, 38f, aspect, 0.5f, 20f)
+        Matrix.perspectiveM(projectionMatrix, 0, 38f, aspect, 0.5f, 36f)
     }
 
     fun onDrawFrame() {

@@ -233,6 +233,7 @@ class MainActivity : ComponentActivity() {
 
                             AppScreen.AGENT -> {
                                 AgentScreen(
+                                chatHeaderStyle = uiState.settings.chatHeaderStyle,
                                     turns = uiState.agentTurns,
                                     recommendedTasks = uiState.recommendedSchedules,
                                     isLoading = uiState.isLoadingAgent,
