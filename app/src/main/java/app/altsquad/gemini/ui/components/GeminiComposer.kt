@@ -133,6 +133,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -790,15 +791,16 @@ fun GeminiComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val latestQuickMedia by rememberUpdatedState(quickMediaItems)
                     Box(contentAlignment = Alignment.Center) {
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
-                                .pointerInput(quickMediaItems) {
+                                .pointerInput(Unit) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false)
-                                        val quickUp = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                        val quickUp = withTimeoutOrNull(220L) {
                                             waitForUpOrCancellation()
                                         }
                                         if (quickUp != null) {
@@ -831,7 +833,7 @@ fun GeminiComposer(
                                                         NimbusHaptics.confirm(context)
                                                         onPickPhotos()
                                                     } else if (chosenIdx != null) {
-                                                        quickMediaItems.getOrNull(chosenIdx)?.let { entry ->
+                                                        latestQuickMedia.getOrNull(chosenIdx)?.let { entry ->
                                                             NimbusHaptics.confirm(context)
                                                             onAddQuickMediaUri(entry.uri)
                                                         }
@@ -842,8 +844,9 @@ fun GeminiComposer(
                                                 val dxDp = with(density) { change.position.x.toDp().value }
                                                 val dyDp = with(density) { change.position.y.toDp().value }
                                                 val nextAll = dyDp < -104f
-                                                val nextIdx = if (!nextAll && dyDp in -104f..-8f && dxDp >= -14f && quickMediaItems.isNotEmpty()) {
-                                                    ((dxDp + 8f) / 72f).toInt().coerceIn(0, quickMediaItems.lastIndex)
+                                                val curItems = latestQuickMedia
+                                                val nextIdx = if (!nextAll && dyDp in -104f..-8f && dxDp >= -14f && curItems.isNotEmpty()) {
+                                                    ((dxDp + 8f) / 72f).toInt().coerceIn(0, curItems.lastIndex)
                                                 } else {
                                                     null
                                                 }

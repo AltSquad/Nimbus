@@ -159,6 +159,9 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.material3.carousel.HorizontalMultiBrowseCarousel
+import androidx.compose.material3.carousel.rememberCarouselState
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -1013,6 +1016,18 @@ fun ChatScreen(
                         .fillMaxSize()
                         .padding(bottom = innerPadding.calculateBottomPadding())
                 ) {
+                    val chatSurfaceColor = MaterialTheme.colorScheme.surface
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .drawWithContent {
+                                chatBackdropLayer.record {
+                                    drawRect(chatSurfaceColor)
+                                    this@drawWithContent.drawContent()
+                                }
+                                drawLayer(chatBackdropLayer)
+                            }
+                    ) {
                     if (activeMessages.isEmpty()) {
                         EmptyChatGreeting(
                             isTaskMode = effectiveTaskMode,
@@ -1055,14 +1070,7 @@ fun ChatScreen(
                         val activeSessionCid = uiState.activeSession?.cid
                         LazyColumn(
                             state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .drawWithContent {
-                                    chatBackdropLayer.record {
-                                        this@drawWithContent.drawContent()
-                                    }
-                                    drawLayer(chatBackdropLayer)
-                                },
+                            modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
@@ -1097,7 +1105,8 @@ fun ChatScreen(
                                     if (message.isUser) {
                                         UserMessageBubble(
                                             message = message,
-                                            onEdit = { onEditUserMessage(message) }
+                                            onEdit = { onEditUserMessage(message) },
+                                            onImageClick = { previewImage = it }
                                         )
                                     } else {
                                         AssistantMessageBlock(
@@ -1141,6 +1150,8 @@ fun ChatScreen(
                         uiState.selectedModel?.displayName?.ifBlank { uiState.selectedModel?.shortName }
                     ).ifEmpty { "Модель" }
 
+                    }
+
                     ChatHeaderContainer(
                         style = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle),
                         backdropLayer = chatBackdropLayer,
@@ -1162,6 +1173,9 @@ fun ChatScreen(
                                     }
                                 },
                                 title = {
+                                    val latestModels by rememberUpdatedState(uiState.availableModels)
+                                    val latestShowModelMenu by rememberUpdatedState(showModelMenu)
+                                    val latestOnSelectModel by rememberUpdatedState(onSelectModel)
                                     Box {
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
@@ -1172,14 +1186,13 @@ fun ChatScreen(
                                             },
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))
-                                                .pointerInput(uiState.availableModels, showModelMenu) {
-                                                    val longPressMs = viewConfiguration.longPressTimeoutMillis
+                                                .pointerInput(Unit) {
                                                     val rowHeightPx = with(density) { 48.dp.toPx() }
                                                     val topOffsetPx = with(density) { 52.dp.toPx() }
                                                     awaitEachGesture {
                                                         val down = awaitFirstDown(requireUnconsumed = false)
                                                         down.consume()
-                                                        val quickUp = withTimeoutOrNull(longPressMs) {
+                                                        val quickUp = withTimeoutOrNull(200L) {
                                                             while (true) {
                                                                 val event = awaitPointerEvent()
                                                                 val change = event.changes.firstOrNull { it.id == down.id } ?: continue
@@ -1195,43 +1208,48 @@ fun ChatScreen(
                                                             NimbusHaptics.tick(context)
                                                             isHoldingModelMenu = false
                                                             hoveredModelIndex = null
-                                                            showModelMenu = !showModelMenu
+                                                            showModelMenu = !latestShowModelMenu
                                                             return@awaitEachGesture
                                                         }
-                                                        // Long press hold -> open anchored menu and track vertical slide
+                                                        // Single-hold gesture -> open anchored menu and track vertical slide without restarting pointerInput
                                                         NimbusHaptics.confirm(context)
                                                         isHoldingModelMenu = true
                                                         showModelMenu = true
                                                         hoveredModelIndex = null
                                                         var lastHover: Int? = null
-                                                        while (true) {
-                                                            val event = awaitPointerEvent()
-                                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                                            change.consume()
-                                                            if (!change.pressed) break
-                                                            val relY = change.position.y - topOffsetPx
-                                                            val nextIdx = if (relY >= 0f && uiState.availableModels.isNotEmpty()) {
-                                                                val idx = (relY / rowHeightPx).toInt()
-                                                                if (idx in uiState.availableModels.indices) idx else null
-                                                            } else {
-                                                                null
-                                                            }
-                                                            if (nextIdx != lastHover) {
-                                                                lastHover = nextIdx
-                                                                hoveredModelIndex = nextIdx
-                                                                if (nextIdx != null) {
-                                                                    NimbusHaptics.tick(context)
+                                                        try {
+                                                            while (true) {
+                                                                val event = awaitPointerEvent()
+                                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                                change.consume()
+                                                                if (!change.pressed) break
+                                                                val models = latestModels
+                                                                val relY = change.position.y - topOffsetPx
+                                                                val nextIdx = if (relY >= 0f && models.isNotEmpty()) {
+                                                                    val idx = (relY / rowHeightPx).toInt()
+                                                                    if (idx in models.indices) idx else null
+                                                                } else {
+                                                                    null
+                                                                }
+                                                                if (nextIdx != lastHover) {
+                                                                    lastHover = nextIdx
+                                                                    hoveredModelIndex = nextIdx
+                                                                    if (nextIdx != null) {
+                                                                        NimbusHaptics.tick(context)
+                                                                    }
                                                                 }
                                                             }
+                                                            val chosenIdx = lastHover
+                                                            val models = latestModels
+                                                            if (chosenIdx != null && chosenIdx in models.indices) {
+                                                                NimbusHaptics.confirm(context)
+                                                                latestOnSelectModel(models[chosenIdx])
+                                                            }
+                                                        } finally {
+                                                            isHoldingModelMenu = false
+                                                            hoveredModelIndex = null
+                                                            showModelMenu = false
                                                         }
-                                                        val chosenIdx = lastHover
-                                                        if (chosenIdx != null && chosenIdx in uiState.availableModels.indices) {
-                                                            NimbusHaptics.confirm(context)
-                                                            onSelectModel(uiState.availableModels[chosenIdx])
-                                                        }
-                                                        isHoldingModelMenu = false
-                                                        hoveredModelIndex = null
-                                                        showModelMenu = false
                                                     }
                                                 }
                                         ) {
@@ -1383,9 +1401,15 @@ fun ChatScreen(
 
                                     Spacer(modifier = Modifier.width(2.dp))
 
+                                    val latestSavedAccounts by rememberUpdatedState(uiState.savedAccounts)
+                                    val latestIsGuest by rememberUpdatedState(uiState.isGuestMode)
+                                    val latestActiveAccId by rememberUpdatedState(uiState.activeAccountId)
+                                    val latestShowAccSheet by rememberUpdatedState(showAccountSheet)
+                                    val latestOnSwitchAcc by rememberUpdatedState(onSwitchAccount)
+                                    val latestOnAddAcc by rememberUpdatedState(onAddAccount)
+                                    val latestOnEnterGuest by rememberUpdatedState(onEnterGuestMode)
+                                    val latestOnOpenSettings by rememberUpdatedState(onOpenSettings)
                                     Box(modifier = Modifier.padding(end = 8.dp)) {
-                                        val accountActionCount = if (uiState.isGuestMode) 2 else 3
-                                        val totalAccountItems = uiState.savedAccounts.size + accountActionCount
                                         WavyAvatarLimitRing(
                                             ringMode = if (uiState.isGuestMode) {
                                                 AvatarLimitRingMode.HIDDEN
@@ -1397,17 +1421,15 @@ fun ChatScreen(
                                             Box(
                                                 modifier = Modifier
                                                     .clip(CircleShape)
-                                                    .pointerInput(uiState.savedAccounts, uiState.isGuestMode, showAccountSheet) {
-                                                        val longPressMs = viewConfiguration.longPressTimeoutMillis
+                                                    .pointerInput(Unit) {
                                                         val accountRowPx = with(density) { 52.dp.toPx() }
                                                         val actionRowPx = with(density) { 46.dp.toPx() }
                                                         val dividerPx = with(density) { 10.dp.toPx() }
                                                         val topOffsetPx = with(density) { 52.dp.toPx() }
-                                                        val accountsBlockPx = uiState.savedAccounts.size * accountRowPx
                                                         awaitEachGesture {
                                                             val down = awaitFirstDown(requireUnconsumed = false)
                                                             down.consume()
-                                                            val quickUp = withTimeoutOrNull(longPressMs) {
+                                                            val quickUp = withTimeoutOrNull(200L) {
                                                                 while (true) {
                                                                     val event = awaitPointerEvent()
                                                                     val change = event.changes.firstOrNull { it.id == down.id } ?: continue
@@ -1423,7 +1445,7 @@ fun ChatScreen(
                                                                 NimbusHaptics.tick(context)
                                                                 isHoldingAccountMenu = false
                                                                 hoveredAccountItemIndex = null
-                                                                showAccountSheet = !showAccountSheet
+                                                                showAccountSheet = !latestShowAccSheet
                                                                 return@awaitEachGesture
                                                             }
                                                             NimbusHaptics.confirm(context)
@@ -1431,55 +1453,66 @@ fun ChatScreen(
                                                             showAccountSheet = true
                                                             hoveredAccountItemIndex = null
                                                             var lastHover: Int? = null
-                                                            while (true) {
-                                                                val event = awaitPointerEvent()
-                                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                                                change.consume()
-                                                                if (!change.pressed) break
-                                                                val relY = change.position.y - topOffsetPx
-                                                                val nextIdx = if (relY >= 0f) {
-                                                                    if (uiState.savedAccounts.isNotEmpty() && relY < accountsBlockPx) {
-                                                                        (relY / accountRowPx).toInt().coerceIn(0, uiState.savedAccounts.lastIndex)
-                                                                    } else {
-                                                                        val afterAccounts = if (uiState.savedAccounts.isNotEmpty()) {
-                                                                            relY - accountsBlockPx - dividerPx
+                                                            try {
+                                                                while (true) {
+                                                                    val event = awaitPointerEvent()
+                                                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                                    change.consume()
+                                                                    if (!change.pressed) break
+                                                                    val accs = latestSavedAccounts
+                                                                    val isGuest = latestIsGuest
+                                                                    val actionCount = if (isGuest) 2 else 3
+                                                                    val accountsBlockPx = accs.size * accountRowPx
+                                                                    val relY = change.position.y - topOffsetPx
+                                                                    val nextIdx = if (relY >= 0f) {
+                                                                        if (accs.isNotEmpty() && relY < accountsBlockPx) {
+                                                                            (relY / accountRowPx).toInt().coerceIn(0, accs.lastIndex)
                                                                         } else {
-                                                                            relY
+                                                                            val afterAccounts = if (accs.isNotEmpty()) {
+                                                                                relY - accountsBlockPx - dividerPx
+                                                                            } else {
+                                                                                relY
+                                                                            }
+                                                                            if (afterAccounts >= 0f) {
+                                                                                val aIdx = (afterAccounts / actionRowPx).toInt()
+                                                                                if (aIdx in 0 until actionCount) accs.size + aIdx else null
+                                                                            } else null
                                                                         }
-                                                                        if (afterAccounts >= 0f) {
-                                                                            val aIdx = (afterAccounts / actionRowPx).toInt()
-                                                                            if (aIdx in 0 until accountActionCount) uiState.savedAccounts.size + aIdx else null
-                                                                        } else null
-                                                                    }
-                                                                } else null
-                                                                if (nextIdx != lastHover) {
-                                                                    lastHover = nextIdx
-                                                                    hoveredAccountItemIndex = nextIdx
-                                                                    if (nextIdx != null) {
-                                                                        NimbusHaptics.tick(context)
+                                                                    } else null
+                                                                    if (nextIdx != lastHover) {
+                                                                        lastHover = nextIdx
+                                                                        hoveredAccountItemIndex = nextIdx
+                                                                        if (nextIdx != null) {
+                                                                            NimbusHaptics.tick(context)
+                                                                        }
                                                                     }
                                                                 }
-                                                            }
-                                                            val chosen = lastHover
-                                                            if (chosen != null && chosen in 0 until totalAccountItems) {
-                                                                NimbusHaptics.confirm(context)
-                                                                if (chosen < uiState.savedAccounts.size) {
-                                                                    val targetAcc = uiState.savedAccounts[chosen]
-                                                                    if (uiState.isGuestMode || targetAcc.id != uiState.activeAccountId) {
-                                                                        onSwitchAccount(targetAcc.id)
-                                                                    }
-                                                                } else {
-                                                                    val actionOffset = chosen - uiState.savedAccounts.size
-                                                                    when {
-                                                                        actionOffset == 0 -> onAddAccount()
-                                                                        !uiState.isGuestMode && actionOffset == 1 -> onEnterGuestMode()
-                                                                        else -> onOpenSettings()
+                                                                val accs = latestSavedAccounts
+                                                                val isGuest = latestIsGuest
+                                                                val actionCount = if (isGuest) 2 else 3
+                                                                val totalItems = accs.size + actionCount
+                                                                val chosen = lastHover
+                                                                if (chosen != null && chosen in 0 until totalItems) {
+                                                                    NimbusHaptics.confirm(context)
+                                                                    if (chosen < accs.size) {
+                                                                        val targetAcc = accs[chosen]
+                                                                        if (isGuest || targetAcc.id != latestActiveAccId) {
+                                                                            latestOnSwitchAcc(targetAcc.id)
+                                                                        }
+                                                                    } else {
+                                                                        val actionOffset = chosen - accs.size
+                                                                        when {
+                                                                            actionOffset == 0 -> latestOnAddAcc()
+                                                                            !isGuest && actionOffset == 1 -> latestOnEnterGuest()
+                                                                            else -> latestOnOpenSettings()
+                                                                        }
                                                                     }
                                                                 }
+                                                            } finally {
+                                                                isHoldingAccountMenu = false
+                                                                hoveredAccountItemIndex = null
+                                                                showAccountSheet = false
                                                             }
-                                                            isHoldingAccountMenu = false
-                                                            hoveredAccountItemIndex = null
-                                                            showAccountSheet = false
                                                         }
                                                     }
                                             ) {
@@ -2403,11 +2436,12 @@ private fun EmptyChatGreeting(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun UserMessageBubble(
     message: ChatMessage,
-    onEdit: () -> Unit
+    onEdit: () -> Unit,
+    onImageClick: (GeneratedImage) -> Unit = {}
 ) {
     val haptics = LocalHapticFeedback.current
     Column(
@@ -2416,44 +2450,124 @@ private fun UserMessageBubble(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (message.attachments.isNotEmpty()) {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                reverseLayout = true
-            ) {
-                items(message.attachments, key = { it.id }) { att ->
-                    if (att.mimeType.startsWith("image/", ignoreCase = true)) {
+            val atts = message.attachments
+            if (atts.size == 1) {
+                val att = atts.first()
+                if (att.mimeType.startsWith("image/", ignoreCase = true)) {
+                    AsyncImage(
+                        model = att.localUri,
+                        contentDescription = att.fileName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .width(204.dp)
+                            .height(152.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .clickable {
+                                onImageClick(GeneratedImage(url = att.localUri, title = att.fileName))
+                            }
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.widthIn(min = 160.dp, max = 260.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (att.mimeType.startsWith("video/", ignoreCase = true)) Icons.Rounded.Movie else Icons.Rounded.Description,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = att.fileName,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Material 3 Expressive Multi-Browse Media & Files Carousel
+                HorizontalMultiBrowseCarousel(
+                    state = rememberCarouselState { atts.size },
+                    preferredItemWidth = 186.dp,
+                    itemSpacing = 8.dp,
+                    contentPadding = PaddingValues(horizontal = 2.dp),
+                    modifier = Modifier
+                        .widthIn(max = 320.dp)
+                        .fillMaxWidth()
+                        .height(152.dp)
+                ) { idx ->
+                    val att = atts[idx]
+                    val isImage = att.mimeType.startsWith("image/", ignoreCase = true)
+                    val isVideo = att.mimeType.startsWith("video/", ignoreCase = true)
+                    if (isImage) {
                         AsyncImage(
                             model = att.localUri,
                             contentDescription = att.fileName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .size(120.dp)
-                                .clip(RoundedCornerShape(18.dp))
+                                .fillMaxSize()
+                                .maskClip(RoundedCornerShape(24.dp))
                                 .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                .clickable {
+                                    onImageClick(GeneratedImage(url = att.localUri, title = att.fileName))
+                                }
                         )
                     } else {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .maskClip(RoundedCornerShape(24.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                .padding(14.dp),
+                            contentAlignment = Alignment.BottomStart
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .size(38.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Description,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isVideo) Icons.Rounded.Movie else Icons.Rounded.Description,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = att.fileName,
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                     color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 180.dp)
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = att.mimeType.substringAfter('/').uppercase().take(12).ifBlank { "FILE" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
                         }

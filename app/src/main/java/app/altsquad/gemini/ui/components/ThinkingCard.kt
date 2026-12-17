@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -198,10 +199,11 @@ fun ThinkingCard(
         else -> "Размышления"
     }
 
-    // Show live 3-step preview even when collapsed during streaming (matches official Gemini)
+    // Show live 3-step preview even when collapsed during streaming (matches official Gemini, borderless & no background)
+    val isCompactPreview = !expanded && isStreaming && entries.isNotEmpty()
     val visibleEntries = when {
         expanded -> entries
-        isStreaming && entries.isNotEmpty() -> entries.takeLast(3)
+        isCompactPreview -> entries.takeLast(3)
         else -> emptyList()
     }
 
@@ -213,11 +215,15 @@ fun ThinkingCard(
             .clip(shape)
             .animateContentSize(animationSpec = expressiveSpatialSpring<IntSize>()),
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(
-            width = 0.75.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-        )
+        color = if (isCompactPreview) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerLow,
+        border = if (isCompactPreview) {
+            null
+        } else {
+            BorderStroke(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+            )
+        }
     ) {
         Column(
             modifier = Modifier
@@ -230,7 +236,10 @@ fun ThinkingCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .padding(
+                        horizontal = if (isCompactPreview) 2.dp else 14.dp,
+                        vertical = if (isCompactPreview) 8.dp else 11.dp
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -270,7 +279,11 @@ fun ThinkingCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 14.dp, bottom = 12.dp)
+                        .padding(
+                            start = if (isCompactPreview) 0.dp else 12.dp,
+                            end = if (isCompactPreview) 2.dp else 14.dp,
+                            bottom = if (isCompactPreview) 4.dp else 12.dp
+                        )
                 ) {
                     visibleEntries.forEachIndexed { idx, entry ->
                         val isLast = idx == visibleEntries.lastIndex

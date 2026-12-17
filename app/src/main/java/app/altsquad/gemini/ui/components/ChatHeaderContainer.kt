@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
@@ -105,7 +106,7 @@ fun ChatHeaderContainer(
         }
 
         ChatHeaderStyle.PROGRESSIVE_BLUR -> {
-            Box(modifier = modifier.fillMaxWidth()) {
+            Box(modifier = modifier.fillMaxWidth().clipToBounds()) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null) {
                     // Progressive Gaussian blur bands: strongest at the top, feathering to 0 at the bottom
                     val blurBands = listOf(

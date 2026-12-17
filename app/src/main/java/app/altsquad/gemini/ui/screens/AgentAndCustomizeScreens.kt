@@ -306,11 +306,23 @@ fun AgentScreen(
                 if (agentHeaderHeightPx > 0) (measured - 24.dp).coerceAtLeast(92.dp) else 108.dp
             }
 
+            val agentSurfaceColor = MaterialTheme.colorScheme.surface
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = innerPadding.calculateBottomPadding())
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawWithContent {
+                            agentBackdropLayer.record {
+                                drawRect(agentSurfaceColor)
+                                this@drawWithContent.drawContent()
+                            }
+                            drawLayer(agentBackdropLayer)
+                        }
+                ) {
                 if (isLoading && turns.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -352,14 +364,7 @@ fun AgentScreen(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .drawWithContent {
-                                agentBackdropLayer.record {
-                                    this@drawWithContent.drawContent()
-                                }
-                                drawLayer(agentBackdropLayer)
-                            },
+                        modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
                             start = 14.dp,
                             end = 14.dp,
@@ -376,6 +381,7 @@ fun AgentScreen(
                             )
                         }
                     }
+                }
                 }
 
                 // Full-bleed overlaid header so agent messages scroll behind HUG / PROGRESSIVE_BLUR / GRADIENT
