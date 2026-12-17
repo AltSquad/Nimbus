@@ -1142,6 +1142,8 @@ fun ChatScreen(
                         }
                     }
 
+                    }
+
                     // Full-bleed overlaid header so messages scroll behind HUG / PROGRESSIVE_BLUR / GRADIENT
                     val haptics = LocalHapticFeedback.current
                     val headerToolLabel = activeToolLabel(uiState.selectedToolMode)
@@ -1149,8 +1151,6 @@ fun ChatScreen(
                     val modelDisplayTitle = stripGeminiPrefix(
                         uiState.selectedModel?.displayName?.ifBlank { uiState.selectedModel?.shortName }
                     ).ifEmpty { "Модель" }
-
-                    }
 
                     ChatHeaderContainer(
                         style = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle),
