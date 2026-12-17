@@ -675,7 +675,7 @@ fun CustomizeChatsScreen(
     isGuestMode: Boolean,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
-    onToggleSkill: (ManagedSkill, Boolean) -> Unit,
+    onToggleSkill: (String, Boolean) -> Unit,
     onAddRecommendedSkill: (String) -> Unit,
     onDeleteSkill: (String) -> Unit,
     onToggleConnector: (GeminiConnector, Boolean) -> Unit,
@@ -1080,7 +1080,7 @@ private fun ConnectorRowCard(
 private fun SkillsTabContent(
     installed: List<ManagedSkill>,
     available: List<RecommendedSkill>,
-    onToggleSkill: (ManagedSkill, Boolean) -> Unit,
+    onToggleSkill: (String, Boolean) -> Unit,
     onAddSkill: (String) -> Unit,
     onDeleteSkill: (String) -> Unit
 ) {
@@ -1157,7 +1157,7 @@ private fun SkillsTabContent(
                             }
                             Switch(
                                 checked = skill.enabled,
-                                onCheckedChange = { onToggleSkill(skill, it) }
+                                onCheckedChange = { onToggleSkill(skill.id, it) }
                             )
                         }
 
