@@ -430,15 +430,33 @@ fun SettingsScreen(
                     }
                 )
 
-                SettingsPage.SAVED_INFO -> InAppGoogleWebSubPage(
-                    url = "https://gemini.google.com/saved-info",
-                    onPrepareCookies = { viewModel.prepareWebViewCookies() }
-                )
+                SettingsPage.SAVED_INFO -> {
+                    LaunchedEffect(Unit) {
+                        viewModel.loadSavedInfo()
+                    }
+                    SavedInfoSubPage(
+                        items = uiState.savedInfoItems,
+                        isLoading = uiState.isLoadingSavedInfo,
+                        error = uiState.savedInfoError,
+                        onRefresh = { viewModel.loadSavedInfo() },
+                        onAdd = { text -> viewModel.addSavedInfo(text) },
+                        onDelete = { id -> viewModel.deleteSavedInfo(id) }
+                    )
+                }
 
-                SettingsPage.GEMINI_ACTIVITY -> InAppGoogleWebSubPage(
-                    url = "https://myactivity.google.com/product/gemini",
-                    onPrepareCookies = { viewModel.prepareWebViewCookies() }
-                )
+                SettingsPage.GEMINI_ACTIVITY -> {
+                    LaunchedEffect(Unit) {
+                        viewModel.loadGeminiActivity()
+                    }
+                    GeminiActivitySubPage(
+                        summary = uiState.geminiActivitySummary,
+                        isLoading = uiState.isLoadingGeminiActivity,
+                        error = uiState.geminiActivityError,
+                        onRefresh = { viewModel.loadGeminiActivity() },
+                        onToggleTracking = { enabled -> viewModel.setGeminiActivityEnabled(enabled) },
+                        onReauth = { viewModel.openAuthForAccountSwitch() }
+                    )
+                }
 
                 SettingsPage.VOICE_ASSISTANT -> VoiceAssistantSubPage(
                     settings = uiState.settings,

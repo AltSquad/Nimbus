@@ -104,6 +104,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -306,7 +307,6 @@ fun AgentScreen(
                 if (agentHeaderHeightPx > 0) (measured - 24.dp).coerceAtLeast(92.dp) else 108.dp
             }
 
-            val agentSurfaceColor = MaterialTheme.colorScheme.surface
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -317,7 +317,7 @@ fun AgentScreen(
                         .fillMaxSize()
                         .drawWithContent {
                             agentBackdropLayer.record {
-                                drawRect(agentSurfaceColor)
+                                drawRect(Color.Transparent, blendMode = BlendMode.Clear)
                                 this@drawWithContent.drawContent()
                             }
                             drawLayer(agentBackdropLayer)
