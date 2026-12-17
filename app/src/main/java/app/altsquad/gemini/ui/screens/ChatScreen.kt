@@ -987,6 +987,7 @@ fun ChatScreen(
 
                         val lastAssistantId = activeMessages.lastOrNull { !it.isUser }?.id
                         val activeSessionCid = uiState.activeSession?.cid
+                        key(uiState.activeSessionId, uiState.isTemporaryChat) {
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
@@ -1020,7 +1021,7 @@ fun ChatScreen(
                                 }
                             }
                             items(displayedMessages, key = { it.id }) { message ->
-                                Box(modifier = Modifier.animateItem()) {
+                                Box(modifier = Modifier.fillMaxWidth()) {
                                     if (message.isUser) {
                                         UserMessageBubble(
                                             message = message,
@@ -1562,6 +1563,7 @@ fun ChatScreen(
                             )
 
 
+                        }
                         }
                     }
 
@@ -3241,6 +3243,7 @@ private fun AssistantMessageBlock(
             if (displayText.isNotBlank()) {
                 MarkdownRenderer(
                     content = displayText,
+                    isStreaming = message.isStreaming,
                     onQuoteSelected = onQuoteText
                 )
             }

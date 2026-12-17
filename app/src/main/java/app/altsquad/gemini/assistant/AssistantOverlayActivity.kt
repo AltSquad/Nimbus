@@ -342,14 +342,14 @@ uniform float2 iResolution;
 uniform float iTime;
 uniform float iSweep;
 uniform float iBottomHalo;
-uniform float iProgress;
+uniform float iRipple;
 uniform float3 iColorA;
 uniform float3 iColorB;
 uniform float3 iColorC;
 
 float hash21(float2 p) {
-    p = fract(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
+    p = fract(p * float2(127.1, 311.7));
+    p += dot(p, p + 34.5);
     return fract(p.x * p.y);
 }
 
@@ -357,48 +357,55 @@ half4 main(float2 fragCoord) {
     float2 res = max(iResolution, float2(1.0, 1.0));
     float2 uv = fragCoord / res;
     float minDim = min(res.x, res.y);
+    float aspect = res.x / res.y;
 
     float dLeft = fragCoord.x / minDim;
     float dRight = (res.x - fragCoord.x) / minDim;
     float dTop = fragCoord.y / minDim;
     float dBottom = (res.y - fragCoord.y) / minDim;
 
+    // Warm/pastel Monet gradient cycling smoothly around the perimeter
     float2 centered = uv - float2(0.5, 0.5);
     float angle = atan(centered.y, centered.x);
-    float t = iTime * 1.6;
+    float t = iTime * 1.85;
 
-    float w1 = 0.5 + 0.5 * sin(angle * 2.0 + t + uv.x * 2.6);
-    float w2 = 0.5 + 0.5 * cos(angle * 3.0 - t * 0.95 + uv.y * 2.2);
-    float3 col = mix(iColorA, iColorB, smoothstep(0.12, 0.88, w1));
-    col = mix(col, iColorC, smoothstep(0.20, 0.90, w2) * 0.48);
+    float w1 = 0.5 + 0.5 * sin(angle * 2.0 + t + uv.x * 2.8);
+    float w2 = 0.5 + 0.5 * cos(angle * 3.0 - t * 1.1 + uv.y * 2.4);
+    float3 col = mix(iColorA, iColorB, smoothstep(0.10, 0.90, w1));
+    col = mix(col, iColorC, smoothstep(0.18, 0.88, w2) * 0.45);
+    // Lift perimeter tint slightly toward luminous pastel like 8651.mp4
+    float3 luminousCol = mix(col, float3(1.0, 0.95, 0.92), 0.34);
 
-    // Crisp 4-edge Monet aurora perimeter sweep during entrance
-    float sideGlow = (exp(-dLeft / 0.032) + exp(-dRight / 0.032)) * 0.85;
-    float topGlow = exp(-dTop / 0.072) * 0.72;
-    float bottomEdge = exp(-dBottom / 0.14) * 0.60;
-    float perimeter = clamp(sideGlow + topGlow + bottomEdge * 0.65, 0.0, 1.0) * iSweep;
+    // Crisp 4-edge Monet aurora border sweep on entrance
+    float sideGlow = (exp(-dLeft / 0.028) + exp(-dRight / 0.028)) * 0.92;
+    float topGlow = exp(-dTop / 0.055) * 0.62;
+    float bottomEdge = exp(-dBottom / 0.115) * 0.72;
+    float perimeter = clamp(sideGlow + topGlow + bottomEdge * 0.70, 0.0, 1.0) * iSweep;
 
-    // Soft localized bottom bloom behind pill
-    float2 pillCenter = float2(0.5, 0.96);
-    float2 delta = float2((uv.x - pillCenter.x) * 1.25, (uv.y - pillCenter.y) * 2.85);
-    float bottomBloom = exp(-length(delta) * 2.25) * 0.86 * iBottomHalo;
+    // Soft localized bottom glow behind pill
+    float2 pillOrigin = float2(0.5, 0.955);
+    float2 delta = float2((uv.x - pillOrigin.x) * aspect, uv.y - pillOrigin.y);
+    float distFromPill = length(delta);
+    float bottomBloom = exp(-distFromPill * 3.6) * 0.78 * iBottomHalo;
 
-    // Halftone / star-dot sparkle shimmer radiating from bottom & along glowing edges (matches 8651.mp4)
-    float cellSize = max(13.0, minDim * 0.0155);
+    // Exact 8651.mp4 fine micro-dot radial expanding ripple (~6px pinpoint grid!)
+    float cellSize = max(5.5, minDim * 0.0062);
     float2 cellId = floor(fragCoord / cellSize);
     float2 cellUv = fract(fragCoord / cellSize) - 0.5;
+    float dotShape = smoothstep(0.29, 0.10, length(cellUv));
+
+    float r = clamp(iRipple, 0.0, 1.0);
+    float waveRadius = 0.04 + r * 0.62;
+    float ringBand = exp(-pow((distFromPill - waveRadius) / 0.115, 2.0));
+    float innerTrail = smoothstep(waveRadius + 0.04, max(0.0, waveRadius - 0.22), distFromPill) * (1.0 - r * 0.85) * 0.65;
+    float rippleFade = smoothstep(0.0, 0.12, r) * (1.0 - smoothstep(0.58, 1.0, r));
+
     float rnd = hash21(cellId);
-    float twinkle = 0.30 + 0.70 * (0.5 + 0.5 * sin(iTime * 7.2 + rnd * 6.28318));
-    float dotMask = smoothstep(0.28, 0.05, length(cellUv)) * step(0.18, rnd);
+    float shimmer = 0.42 + 0.58 * (0.5 + 0.5 * sin(distFromPill * 28.0 - iTime * 9.0 + rnd * 6.28318));
+    float microDots = dotShape * shimmer * clamp(ringBand + innerTrail, 0.0, 1.0) * rippleFade;
 
-    // Rising shimmer wave from bottom of screen during entrance reveal
-    float waveY = 1.0 - clamp(iProgress, 0.0, 1.0) * 0.42;
-    float waveBand = exp(-pow((uv.y - waveY) * 5.2, 2.0)) * 0.65;
-    float dotZone = clamp(bottomBloom * 1.15 + perimeter * 0.90 + waveBand * iSweep * 0.55, 0.0, 1.0);
-    float sparkle = dotMask * twinkle * dotZone * max(iSweep, iBottomHalo * 0.65);
-
-    float3 finalCol = mix(col, float3(1.0, 0.96, 0.92), clamp(sparkle * 0.68, 0.0, 0.75));
-    float alpha = clamp(perimeter * 0.68 + bottomBloom * 0.78 + sparkle * 0.72, 0.0, 0.88);
+    float3 finalCol = mix(luminousCol, float3(1.0, 0.98, 0.96), clamp(microDots * 0.82, 0.0, 0.85));
+    float alpha = clamp(perimeter * 0.72 + bottomBloom * 0.68 + microDots * 0.88, 0.0, 0.92);
     return half4(half3(finalCol * alpha), half(alpha));
 }
 """
@@ -408,18 +415,20 @@ half4 main(float2 fragCoord) {
 private fun EntranceAuroraShader(
     sweepAlpha: Float,
     bottomHaloAlpha: Float,
-    entranceProgress: Float,
+    rippleProgress: Float,
     colorA: Color,
     colorB: Color,
     colorC: Color,
     modifier: Modifier = Modifier
 ) {
-    if (sweepAlpha <= 0.004f && bottomHaloAlpha <= 0.004f) return
+    val activeRipple = rippleProgress > 0.004f && rippleProgress < 0.996f
+    if (sweepAlpha <= 0.004f && bottomHaloAlpha <= 0.004f && !activeRipple) return
     val shader = remember { runCatching { RuntimeShader(ENTRANCE_AURORA_AGSL) }.getOrNull() }
     if (shader == null) {
         EntranceAuroraFallback(
             sweepAlpha = sweepAlpha,
             bottomHaloAlpha = bottomHaloAlpha,
+            rippleProgress = rippleProgress,
             colorA = colorA,
             colorB = colorB,
             modifier = modifier
@@ -445,7 +454,7 @@ private fun EntranceAuroraShader(
             shader.setFloatUniform("iTime", timeSec)
             shader.setFloatUniform("iSweep", sweepAlpha.coerceIn(0f, 1f))
             shader.setFloatUniform("iBottomHalo", bottomHaloAlpha.coerceIn(0f, 1f))
-            shader.setFloatUniform("iProgress", entranceProgress.coerceIn(0f, 1f))
+            shader.setFloatUniform("iRipple", rippleProgress.coerceIn(0f, 1f))
             shader.setFloatUniform("iColorA", colorA.red, colorA.green, colorA.blue)
             shader.setFloatUniform("iColorB", colorB.red, colorB.green, colorB.blue)
             shader.setFloatUniform("iColorC", colorC.red, colorC.green, colorC.blue)
@@ -458,81 +467,71 @@ private fun EntranceAuroraShader(
 private fun EntranceAuroraFallback(
     sweepAlpha: Float,
     bottomHaloAlpha: Float,
+    rippleProgress: Float,
     colorA: Color,
     colorB: Color,
     modifier: Modifier = Modifier
 ) {
-    if (sweepAlpha <= 0.004f && bottomHaloAlpha <= 0.004f) return
-    var timeSec by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(Unit) {
-        var startNanos = -1L
-        while (true) {
-            withFrameNanos { frameNanos ->
-                if (startNanos < 0L) startNanos = frameNanos
-                timeSec = ((frameNanos - startNanos) / 1_000_000_000.0).toFloat() % 1000f
-            }
-        }
-    }
+    val activeRipple = rippleProgress > 0.004f && rippleProgress < 0.996f
+    if (sweepAlpha <= 0.004f && bottomHaloAlpha <= 0.004f && !activeRipple) return
 
     Canvas(modifier = modifier.fillMaxSize()) {
+        val origin = Offset(size.width * 0.5f, size.height * 0.955f)
         if (bottomHaloAlpha > 0.004f) {
-            val center = Offset(size.width * 0.5f, size.height * 0.97f)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        colorA.copy(alpha = 0.52f * bottomHaloAlpha),
-                        colorB.copy(alpha = 0.25f * bottomHaloAlpha),
+                        colorA.copy(alpha = 0.48f * bottomHaloAlpha),
+                        colorB.copy(alpha = 0.22f * bottomHaloAlpha),
                         Color.Transparent
                     ),
-                    center = center,
-                    radius = size.width * 0.78f
+                    center = origin,
+                    radius = size.width * 0.72f
                 ),
-                radius = size.width * 0.78f,
-                center = center
+                radius = size.width * 0.72f,
+                center = origin
             )
         }
         if (sweepAlpha > 0.004f) {
-            val edgeW = 16.dp.toPx()
+            val edgeW = 14.dp.toPx()
             drawRect(
                 brush = Brush.horizontalGradient(
-                    colors = listOf(colorA.copy(alpha = 0.42f * sweepAlpha), Color.Transparent),
+                    colors = listOf(colorA.copy(alpha = 0.44f * sweepAlpha), Color.Transparent),
                     startX = 0f,
                     endX = edgeW
                 )
             )
             drawRect(
                 brush = Brush.horizontalGradient(
-                    colors = listOf(Color.Transparent, colorB.copy(alpha = 0.42f * sweepAlpha)),
+                    colors = listOf(Color.Transparent, colorB.copy(alpha = 0.44f * sweepAlpha)),
                     startX = size.width - edgeW,
                     endX = size.width
                 )
             )
-            // Subtle twinkling dot grid along bottom glow
-            val stepPx = 14.dp.toPx()
-            val dotR = 1.6.dp.toPx()
-            val startY = size.height * 0.76f
-            var y = startY
-            var row = 0
+        }
+        if (activeRipple) {
+            val r = rippleProgress.coerceIn(0f, 1f)
+            val fade = (if (r < 0.15f) r / 0.15f else 1f - ((r - 0.55f).coerceAtLeast(0f) / 0.45f)).coerceIn(0f, 1f)
+            val waveR = size.minDimension * (0.08f + r * 0.78f)
+            val bandW = size.minDimension * 0.15f
+            val stepPx = 5.5.dp.toPx()
+            val dotR = 0.9.dp.toPx()
+            val minY = (origin.y - waveR - bandW).coerceAtLeast(size.height * 0.55f)
+            var y = minY
             while (y < size.height) {
-                val yFrac = ((y - startY) / (size.height - startY)).coerceIn(0f, 1f)
-                var x = (if (row % 2 == 0) 0f else stepPx * 0.5f)
-                var colIdx = 0
+                var x = 0f
                 while (x < size.width) {
-                    val phase = (row * 17 + colIdx * 31) % 23
-                    val tw = 0.35f + 0.65f * (0.5f + 0.5f * kotlin.math.sin(timeSec * 6.5f + phase).toFloat())
-                    val dotAlpha = (yFrac * tw * sweepAlpha * 0.55f).coerceIn(0f, 0.7f)
-                    if (dotAlpha > 0.04f) {
-                        drawCircle(
-                            color = Color.White.copy(alpha = dotAlpha),
-                            radius = dotR,
-                            center = Offset(x, y)
-                        )
+                    val dist = kotlin.math.hypot((x - origin.x).toDouble(), (y - origin.y).toDouble()).toFloat()
+                    val diff = kotlin.math.abs(dist - waveR)
+                    if (diff < bandW) {
+                        val a = ((1f - diff / bandW) * fade * 0.75f).coerceIn(0f, 0.8f)
+                        if (a > 0.05f) {
+                            drawCircle(color = Color.White.copy(alpha = a), radius = dotR, center = Offset(x, y))
+                        }
                     }
                     x += stepPx
-                    colIdx++
                 }
                 y += stepPx
-                row++
             }
         }
     }
@@ -697,6 +696,7 @@ fun AssistantOverlayContent(
     val chipProgress = remember { Animatable(0f) }
     val entranceSweepAlpha = remember { Animatable(0f) }
     val entranceBottomHalo = remember { Animatable(0f) }
+    val entranceRipple = remember { Animatable(0f) }
     val dragOffsetPx = remember { Animatable(0f) }
 
     val hasScreenshot = remember(showTrigger, screenshotVersion) {
@@ -720,6 +720,7 @@ fun AssistantOverlayContent(
         chipProgress.snapTo(0f)
         entranceSweepAlpha.snapTo(0f)
         entranceBottomHalo.snapTo(0f)
+        entranceRipple.snapTo(0f)
         NimbusHaptics.confirm(context)
 
         launch {
@@ -744,6 +745,9 @@ fun AssistantOverlayContent(
             entranceBottomHalo.animateTo(1f, tween(durationMillis = 280, easing = EmphasizedDecelerateEasing))
             delay(160)
             entranceBottomHalo.animateTo(0f, tween(durationMillis = 780, easing = FastOutSlowInEasing))
+        }
+        launch {
+            entranceRipple.animateTo(1f, tween(durationMillis = 980, easing = FastOutSlowInEasing))
         }
     }
 
@@ -954,7 +958,7 @@ fun AssistantOverlayContent(
             EntranceAuroraShader(
                 sweepAlpha = entranceSweepAlpha.value,
                 bottomHaloAlpha = effectiveBottomHalo,
-                entranceProgress = enterProgress.value,
+                rippleProgress = entranceRipple.value,
                 colorA = colorPrimary,
                 colorB = colorTertiary,
                 colorC = colorSecondary
@@ -963,6 +967,7 @@ fun AssistantOverlayContent(
             EntranceAuroraFallback(
                 sweepAlpha = entranceSweepAlpha.value,
                 bottomHaloAlpha = effectiveBottomHalo,
+                rippleProgress = entranceRipple.value,
                 colorA = colorPrimary,
                 colorB = colorTertiary
             )
@@ -1460,6 +1465,7 @@ private fun OverlayTurnItem(
         if (turn.responseText.isNotBlank()) {
             MarkdownRenderer(
                 content = turn.responseText,
+                isStreaming = turn.isStreaming,
                 modifier = Modifier.fillMaxWidth()
             )
         }
