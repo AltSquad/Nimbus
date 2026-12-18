@@ -3081,6 +3081,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             try {
                 streamGenerate(
                     prompt = "Запомни в разделе «Информация о вас» (Saved info) следующую инструкцию дословно и ответь только «Готово»: $clean",
+                    cid = null,
+                    rid = null,
+                    rcid = null,
+                    model = null,
                     isTemporaryChat = false
                 ).collect { chunk ->
                     if (!chunk.cid.isNullOrBlank()) helperCid = chunk.cid
