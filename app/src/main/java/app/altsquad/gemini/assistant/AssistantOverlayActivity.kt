@@ -690,7 +690,7 @@ fun AssistantOverlayContent(
     var selectedToolMode by remember(showTrigger) { mutableStateOf<Int?>(null) }
     var personalAiEnabled by remember(showTrigger) { mutableStateOf(initialPersonalAi) }
     var shizukuAiEnabled by remember(showTrigger) { mutableStateOf(initialShizukuAi) }
-    val shizukuBridge = remember { ShizukuBridge() }
+    val shizukuBridge = remember(context) { ShizukuBridge(context.applicationContext) }
     DisposableEffect(shizukuBridge) {
         shizukuBridge.attach()
         onDispose { shizukuBridge.detach() }
@@ -918,8 +918,8 @@ fun AssistantOverlayContent(
                             scope.launch {
                                 val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
                                 val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
-                                submitPrompt(
-                                    promptOverride = buildString {
+                                submitInlinePrompt(
+                                    rawPrompt = buildString {
                                         appendLine("[Вывод Shizuku ADB]")
                                         appendLine("Команда: `$combinedCmd`")
                                         appendLine("Результат:")
@@ -928,7 +928,9 @@ fun AssistantOverlayContent(
                                         appendLine("```")
                                         append("Продолжи ответ пользователю с учётом этого результата.")
                                     },
-                                    forceScreenshot = false
+                                    includeScreenshot = false,
+                                    mediaUrisSnapshot = emptyList(),
+                                    speakReply = speakNextReply
                                 )
                             }
                         } else if (speakNextReply && chunk.text.isNotBlank()) {
