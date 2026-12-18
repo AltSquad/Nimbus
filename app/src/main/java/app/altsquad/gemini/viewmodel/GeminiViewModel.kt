@@ -2185,7 +2185,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     ?: 0
 
                 if (stateSnapshot.settings.shizukuAiEnabled && !shizukuInstructionSynced) {
-                    ensureShizukuSavedInstructionSynced(enabled = true)
+                    syncShizukuSkill(enabled = true)
                 }
 
                 webClient.streamGenerate(
@@ -2813,7 +2813,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             startAutoCookieRotationIfNeeded()
         }
         if (updated.shizukuAiEnabled != previous.shizukuAiEnabled) {
-            syncShizukuSavedInstruction(enabled = updated.shizukuAiEnabled)
+            syncShizukuSkill(enabled = updated.shizukuAiEnabled)
         }
         viewModelScope.launch {
             localChatStore.saveSettings(updated)
@@ -2971,40 +2971,97 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile
     private var shizukuInstructionSynced: Boolean = false
 
-    fun syncShizukuSavedInstruction(enabled: Boolean) {
+    fun syncShizukuSkill(enabled: Boolean) {
         viewModelScope.launch {
-            ensureShizukuSavedInstructionSynced(enabled)
+            ensureShizukuSkillSynced(enabled)
         }
     }
 
-    private suspend fun ensureShizukuSavedInstructionSynced(enabled: Boolean) {
-        val existing = webClient.fetchSavedInfo().getOrNull() ?: return
-        val matching = existing.filter {
-            it.text.contains("[[SHIZUKU:", ignoreCase = true) ||
-                it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
+    private suspend fun ensureShizukuSkillSynced(enabled: Boolean) {
+        // Clean up any legacy Saved Info entry from earlier versions
+        runCatching {
+            val saved = webClient.fetchSavedInfo().getOrNull().orEmpty()
+            saved.filter {
+                it.text.contains("[[SHIZUKU:", ignoreCase = true) ||
+                    it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
+            }.forEach { webClient.deleteSavedInfo(it.id) }
         }
+
+        val skills = webClient.listManagedSkills().getOrNull() ?: return
+        val existing = skills.firstOrNull {
+            it.name.equals(SHIZUKU_SKILL_NAME, ignoreCase = true)
+        }
+
         if (enabled) {
-            val hasLatest = matching.any { it.text.trim() == SHIZUKU_SAVED_INSTRUCTION.trim() }
-            if (!hasLatest) {
-                matching.forEach { item -> webClient.deleteSavedInfo(item.id) }
-                webClient.addSavedInfo(SHIZUKU_SAVED_INSTRUCTION)
+            if (existing != null) {
+                if (!existing.enabled) {
+                    webClient.setManagedSkillEnabled(existing.id, true)
+                }
+                shizukuInstructionSynced = true
+                return
             }
-        } else {
-            matching.forEach { item ->
-                webClient.deleteSavedInfo(item.id)
+            // Auto-create the nimbus-shizuku-adb skill via an invisible temporary Task Mode call
+            showSnackbar("Создаю серверный скилл Shizuku ADB...")
+            val model = _uiState.value.selectedModel
+            runCatching {
+                webClient.streamGenerate(
+                    prompt = SHIZUKU_SKILL_CREATION_PROMPT,
+                    cid = null,
+                    rid = null,
+                    rcid = null,
+                    model = model,
+                    uploadedAttachments = emptyList(),
+                    isTemporaryChat = true,
+                    featureMode = 40,
+                    thinkingLevelOverride = null,
+                    personalIntelligenceEnabled = null,
+                    previousTurnCount = 0
+                ).collect { /* wait for skill creation completion */ }
             }
+            val refreshed = webClient.listManagedSkills().getOrNull().orEmpty()
+            val created = refreshed.firstOrNull { it.name.equals(SHIZUKU_SKILL_NAME, ignoreCase = true) }
+            if (created != null) {
+                if (!created.enabled) {
+                    webClient.setManagedSkillEnabled(created.id, true)
+                }
+                _uiState.update { it.copy(managedSkills = refreshed) }
+                showSnackbar("Скилл Shizuku ADB создан и включён")
+            }
+        } else if (existing != null && existing.enabled) {
+            webClient.setManagedSkillEnabled(existing.id, false)
         }
         shizukuInstructionSynced = true
     }
 
     companion object {
         private const val ROTATE_INTERVAL_MS = 10L * 60L * 1000L
-        private const val SHIZUKU_SAVED_INSTRUCTION =
-            "Важная возможность клиента Nimbus: на Android-устройстве пользователя подключён Shizuku (ADB shell). " +
-                "Никогда не отвечай, что у тебя нет доступа к ADB или телефону. " +
-                "Когда пользователь просит выполнить действие на телефоне (открыть настройки/приложение, переключить функцию, прочитать батарею/пакеты/свойства и т.д.), " +
-                "выведи на отдельной строке тег [[SHIZUKU:команда]] без префикса adb shell (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:am start -a android.settings.SETTINGS]]). " +
-                "Клиент автоматически выполнит команду через Shizuku и пришлёт stdout/stderr для продолжения ответа."
+        const val SHIZUKU_SKILL_NAME = "nimbus-shizuku-adb"
+        const val SHIZUKU_SKILL_CREATION_PROMPT =
+            "Создай и сразу сохрани новый пользовательский скилл с именем nimbus-shizuku-adb без дополнительных вопросов, используя ровно этот SKILL.md:\n\n" +
+                "```markdown\n" +
+                "---\n" +
+                "name: nimbus-shizuku-adb\n" +
+                "description: Execute Android device actions and ADB shell commands via Shizuku in the Nimbus client. Trigger whenever the user asks to control their Android phone or inspect device state: change brightness, volume, Wi-Fi, Bluetooth, DND, airplane mode, flashlight, open apps or system settings, check battery, running processes, installed packages, screen resolution, logs, or run any ADB or shell command on the device.\n" +
+                "---\n" +
+                "# Nimbus Shizuku ADB\n\n" +
+                "Enables Gemini to control the user's Android device and query system information through Shizuku (ADB shell) integrated into the Nimbus Android client.\n\n" +
+                "## When to Use\n\n" +
+                "Use this skill whenever the user asks to perform an action on their phone or read device data, including:\n\n" +
+                "- Changing screen brightness, timeout, rotation, or display settings\n" +
+                "- Adjusting media, ring, or alarm volume, or toggling Do Not Disturb\n" +
+                "- Toggling Wi-Fi, Bluetooth, mobile data, or opening system settings and apps\n" +
+                "- Checking battery status, temperature, storage, memory, installed packages, or Android properties\n" +
+                "- Running any explicit ADB, shell, or Shizuku command on the device\n\n" +
+                "## Steps\n\n" +
+                "1. Do not reply that you lack access to the device or ADB. In the Nimbus client, Shizuku executes shell commands directly on the user's Android device when you emit a command tag.\n" +
+                "2. Emit the shell command on its own line using the exact format [[SHIZUKU:command]] without the adb shell prefix. You can emit multiple tags or chain commands with &&.\n" +
+                "3. Keep the message accompanying the tag brief.\n" +
+                "4. After Nimbus runs the command, it sends back a follow-up message starting with [Вывод Shizuku ADB] containing stdout and stderr. Use that output to answer the user clearly.\n\n" +
+                "## Gotchas\n\n" +
+                "- Never include adb shell inside the tag.\n" +
+                "- Do not wrap the live command tag in inline code backticks or fenced code blocks.\n" +
+                "- Avoid destructive commands unless explicitly requested.\n" +
+                "```"
     }
 
     fun loadSavedInfo() {

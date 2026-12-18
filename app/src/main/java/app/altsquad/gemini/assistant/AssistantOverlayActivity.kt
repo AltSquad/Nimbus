@@ -1546,23 +1546,29 @@ fun AssistantOverlayContent(
                     val store = app.altsquad.gemini.data.LocalChatStore(context.applicationContext)
                     val cur = store.loadSettings()
                     store.saveSettings(cur.copy(shizukuAiEnabled = enabled))
-                    val existing = webClient.fetchSavedInfo().getOrNull() ?: return@launch
-                    val matching = existing.filter {
-                        it.text.contains("[[SHIZUKU:", ignoreCase = true) ||
-                            it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
+                    val skills = webClient.listManagedSkills().getOrNull() ?: return@launch
+                    val existing = skills.firstOrNull {
+                        it.name.equals(app.altsquad.gemini.viewmodel.GeminiViewModel.SHIZUKU_SKILL_NAME, ignoreCase = true)
                     }
                     if (enabled) {
-                        if (matching.isEmpty()) {
-                            webClient.addSavedInfo(
-                                "Важная возможность клиента Nimbus: на Android-устройстве пользователя подключён Shizuku (ADB shell). " +
-                                    "Никогда не отвечай, что у тебя нет доступа к ADB или телефону. " +
-                                    "Когда пользователь просит выполнить действие на телефоне (открыть настройки/приложение, переключить функцию, прочитать батарею/пакеты/свойства и т.д.), " +
-                                    "выведи на отдельной строке тег [[SHIZUKU:команда]] без префикса adb shell (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:am start -a android.settings.SETTINGS]]). " +
-                                    "Клиент автоматически выполнит команду через Shizuku и пришлёт stdout/stderr для продолжения ответа."
-                            )
+                        if (existing != null) {
+                            if (!existing.enabled) webClient.setManagedSkillEnabled(existing.id, true)
+                        } else {
+                            runCatching {
+                                webClient.streamGenerate(
+                                    prompt = app.altsquad.gemini.viewmodel.GeminiViewModel.SHIZUKU_SKILL_CREATION_PROMPT,
+                                    cid = null,
+                                    rid = null,
+                                    rcid = null,
+                                    model = null,
+                                    uploadedAttachments = emptyList(),
+                                    isTemporaryChat = true,
+                                    featureMode = 40
+                                ).collect { }
+                            }
                         }
-                    } else {
-                        matching.forEach { webClient.deleteSavedInfo(it.id) }
+                    } else if (existing != null && existing.enabled) {
+                        webClient.setManagedSkillEnabled(existing.id, false)
                     }
                 }
             },
