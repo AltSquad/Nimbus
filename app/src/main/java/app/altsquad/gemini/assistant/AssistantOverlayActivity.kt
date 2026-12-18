@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -21,6 +22,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
@@ -123,7 +125,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
@@ -160,6 +165,7 @@ import app.altsquad.gemini.voice.LocalTtsController
 import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.voice.VoiceInputController
 import coil.compose.AsyncImage
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -828,7 +834,8 @@ fun AssistantOverlayContent(
         showAttachSheet = false
         attachScreenToNext = false
         attachedMediaUris = emptyList()
-        speakNextReply = speakReply
+        val shouldSpeak = speakReply
+        speakNextReply = shouldSpeak
         ttsController.stop()
         NimbusHaptics.send(context)
 
@@ -858,6 +865,7 @@ fun AssistantOverlayContent(
                 }
 
                 var receivedText = false
+                var finalResponseText = ""
                 webClient.streamGenerate(
                     prompt = prompt,
                     cid = sessionCid,
@@ -874,6 +882,7 @@ fun AssistantOverlayContent(
                     if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
 
                     if (chunk.text.isNotEmpty()) {
+                        finalResponseText = chunk.text
                         if (!receivedText) {
                             receivedText = true
                             NimbusHaptics.tap(context)
@@ -893,59 +902,67 @@ fun AssistantOverlayContent(
                             )
                         } else t
                     }
-
-                    if (chunk.isComplete) {
-                        NimbusHaptics.responseComplete(context)
-                        val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
-                        val textNoCode = chunk.text
-                            .replace(Regex("""```[\s\S]*?```"""), "")
-                            .replace(Regex("""`[^`\n]+`"""), "")
-                        val shizukuCmds = if (shizukuAiEnabled) {
-                            shizukuRegex.findAll(textNoCode)
-                                .map { it.groupValues[1].trim() }
-                                .filter { cmd ->
-                                    cmd.isNotEmpty() &&
-                                        cmd != "..." &&
-                                        !cmd.equals("команда", ignoreCase = true) &&
-                                        !cmd.equals("command", ignoreCase = true)
-                                }
-                                .toList()
-                        } else emptyList()
-                        if (shizukuCmds.isNotEmpty()) {
-                            val combinedCmd = shizukuCmds.joinToString(" && ")
-                                .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
-                                .trim()
-                            val cleanReply = chunk.text.replace(shizukuRegex, "").trim()
-                            turns = turns.map { t ->
-                                if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
-                            }
-                            scope.launch {
-                                val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
-                                val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
-                                submitInlinePrompt(
-                                    rawPrompt = buildString {
-                                        appendLine("[Вывод Shizuku ADB]")
-                                        appendLine("Команда: `$combinedCmd`")
-                                        appendLine("Результат:")
-                                        appendLine("```")
-                                        appendLine(outText)
-                                        appendLine("```")
-                                        append("Продолжи ответ пользователю с учётом этого результата.")
-                                    },
-                                    includeScreenshot = false,
-                                    mediaUrisSnapshot = emptyList(),
-                                    speakReply = speakNextReply
-                                )
-                            }
-                        } else if (speakNextReply && chunk.text.isNotBlank()) {
-                            speakNextReply = false
-                            ttsController.speakWithGeminiOrLocal(chunk.text, preferredVoiceName = ttsVoiceName, languageTag = voiceLanguage, webClient = webClient)
-                        }
-                    }
                 }
 
                 turns = turns.map { t ->
                     if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
+                }
+
+                if (finalResponseText.isNotBlank()) {
+                    NimbusHaptics.responseComplete(context)
+                    val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
+                    val textNoCode = finalResponseText
+                        .replace(Regex("""```[\s\S]*?```"""), "")
+                        .replace(Regex("""`[^`\n]+`"""), "")
+                    val shizukuCmds = if (shizukuAiEnabled) {
+                        shizukuRegex.findAll(textNoCode)
+                            .map { it.groupValues[1].trim() }
+                            .filter { cmd ->
+                                cmd.isNotEmpty() &&
+                                    cmd != "..." &&
+                                    !cmd.equals("команда", ignoreCase = true) &&
+                                    !cmd.equals("command", ignoreCase = true)
+                            }
+                            .toList()
+                    } else emptyList()
+                    if (shizukuCmds.isNotEmpty()) {
+                        val combinedCmd = shizukuCmds.joinToString(" && ")
+                            .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
+                            .trim()
+                        val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
+                        turns = turns.map { t ->
+                            if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                        }
+                        scope.launch {
+                            val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
+                            val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
+                            submitInlinePrompt(
+                                rawPrompt = buildString {
+                                    appendLine("[Вывод Shizuku ADB]")
+                                    appendLine("Команда: `$combinedCmd`")
+                                    appendLine("Результат:")
+                                    appendLine("```")
+                                    appendLine(outText)
+                                    appendLine("```")
+                                    append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                },
+                                includeScreenshot = false,
+                                mediaUrisSnapshot = emptyList(),
+                                speakReply = shouldSpeak
+                            )
+                        }
+                    } else if (shouldSpeak) {
+                        speakNextReply = false
+                        val speakable = finalResponseText.replace(shizukuRegex, "").trim()
+                        if (speakable.isNotBlank()) {
+                            ttsController.speakWithGeminiOrLocal(
+                                speakable,
+                                preferredVoiceName = ttsVoiceName,
+                                languageTag = voiceLanguage,
+                                webClient = webClient
+                            )
+                        }
+                    }
                 }
             } catch (ce: CancellationException) {
                 turns = turns.map { t ->
@@ -980,7 +997,8 @@ fun AssistantOverlayContent(
         activeStreamJob?.cancel()
         showAttachSheet = false
         attachScreenToNext = false
-        speakNextReply = speakReply
+        val shouldSpeak = speakReply
+        speakNextReply = shouldSpeak
         ttsController.stop()
         NimbusHaptics.send(context)
 
@@ -1039,6 +1057,7 @@ fun AssistantOverlayContent(
                     "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке."
                 }
                 var receivedText = false
+                var finalResponseText = ""
                 webClient.streamGenerate(
                     prompt = audioPromptText,
                     cid = sessionCid,
@@ -1055,6 +1074,7 @@ fun AssistantOverlayContent(
                     if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
 
                     if (chunk.text.isNotEmpty()) {
+                        finalResponseText = chunk.text
                         if (!receivedText) {
                             receivedText = true
                             NimbusHaptics.tap(context)
@@ -1074,64 +1094,67 @@ fun AssistantOverlayContent(
                             )
                         } else t
                     }
+                }
 
-                    if (chunk.isComplete) {
-                        NimbusHaptics.responseComplete(context)
-                        val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
-                        val textNoCode = chunk.text
-                            .replace(Regex("""```[\s\S]*?```"""), "")
-                            .replace(Regex("""`[^`\n]+`"""), "")
-                        val shizukuCmds = if (shizukuAiEnabled) {
-                            shizukuRegex.findAll(textNoCode)
-                                .map { it.groupValues[1].trim() }
-                                .filter { cmd ->
-                                    cmd.isNotEmpty() &&
-                                        cmd != "..." &&
-                                        !cmd.equals("команда", ignoreCase = true) &&
-                                        !cmd.equals("command", ignoreCase = true)
-                                }
-                                .toList()
-                        } else emptyList()
-                        if (shizukuCmds.isNotEmpty()) {
-                            val combinedCmd = shizukuCmds.joinToString(" && ")
-                                .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
-                                .trim()
-                            val cleanReply = chunk.text.replace(shizukuRegex, "").trim()
-                            turns = turns.map { t ->
-                                if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                turns = turns.map { t ->
+                    if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
+                }
+
+                if (finalResponseText.isNotBlank()) {
+                    NimbusHaptics.responseComplete(context)
+                    val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
+                    val textNoCode = finalResponseText
+                        .replace(Regex("""```[\s\S]*?```"""), "")
+                        .replace(Regex("""`[^`\n]+`"""), "")
+                    val shizukuCmds = if (shizukuAiEnabled) {
+                        shizukuRegex.findAll(textNoCode)
+                            .map { it.groupValues[1].trim() }
+                            .filter { cmd ->
+                                cmd.isNotEmpty() &&
+                                    cmd != "..." &&
+                                    !cmd.equals("команда", ignoreCase = true) &&
+                                    !cmd.equals("command", ignoreCase = true)
                             }
-                            scope.launch {
-                                val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
-                                val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
-                                submitInlinePrompt(
-                                    rawPrompt = buildString {
-                                        appendLine("[Вывод Shizuku ADB]")
-                                        appendLine("Команда: `$combinedCmd`")
-                                        appendLine("Результат:")
-                                        appendLine("```")
-                                        appendLine(outText)
-                                        appendLine("```")
-                                        append("Продолжи ответ пользователю кратко с учётом этого результата.")
-                                    },
-                                    includeScreenshot = false,
-                                    mediaUrisSnapshot = emptyList(),
-                                    speakReply = speakNextReply
-                                )
-                            }
-                        } else if (speakNextReply && chunk.text.isNotBlank()) {
-                            speakNextReply = false
+                            .toList()
+                    } else emptyList()
+                    if (shizukuCmds.isNotEmpty()) {
+                        val combinedCmd = shizukuCmds.joinToString(" && ")
+                            .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
+                            .trim()
+                        val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
+                        turns = turns.map { t ->
+                            if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                        }
+                        scope.launch {
+                            val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
+                            val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
+                            submitInlinePrompt(
+                                rawPrompt = buildString {
+                                    appendLine("[Вывод Shizuku ADB]")
+                                    appendLine("Команда: `$combinedCmd`")
+                                    appendLine("Результат:")
+                                    appendLine("```")
+                                    appendLine(outText)
+                                    appendLine("```")
+                                    append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                },
+                                includeScreenshot = false,
+                                mediaUrisSnapshot = emptyList(),
+                                speakReply = shouldSpeak
+                            )
+                        }
+                    } else if (shouldSpeak) {
+                        speakNextReply = false
+                        val speakable = finalResponseText.replace(shizukuRegex, "").trim()
+                        if (speakable.isNotBlank()) {
                             ttsController.speakWithGeminiOrLocal(
-                                chunk.text,
+                                speakable,
                                 preferredVoiceName = ttsVoiceName,
                                 languageTag = voiceLanguage,
                                 webClient = webClient
                             )
                         }
                     }
-                }
-
-                turns = turns.map { t ->
-                    if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
                 }
             } catch (ce: CancellationException) {
                 turns = turns.map { t ->
@@ -1152,7 +1175,7 @@ fun AssistantOverlayContent(
         }
     }
 
-    fun startOverlayVoice(speakReply: Boolean = false) {
+    fun startOverlayVoice(speakReply: Boolean = false, forceDirectAudio: Boolean = false) {
         ttsController.stop()
         voiceController.startListening(
             onFinalResult = { spoken ->
@@ -1172,7 +1195,7 @@ fun AssistantOverlayContent(
                 NimbusHaptics.confirm(context)
                 submitAudioPrompt(audioFile, includeScreenshot = attachScreenToNext, speakReply = speakReply)
             },
-            preferDirectAudio = isMinimizedToStar
+            preferDirectAudio = forceDirectAudio || isMinimizedToStar
         )
     }
 
@@ -1183,7 +1206,7 @@ fun AssistantOverlayContent(
     LaunchedEffect(externalMicGrantPulse) {
         if (externalMicGrantPulse) {
             onConsumeMicGrantPulse()
-            startOverlayVoice()
+            startOverlayVoice(speakReply = isMinimizedToStar, forceDirectAudio = isMinimizedToStar)
         }
     }
 
@@ -1223,56 +1246,111 @@ fun AssistantOverlayContent(
     val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
 
     if (isMinimizedToStar) {
-        val touchInsetPx = with(density) { 10.dp.toPx() }
-        val starState = when {
-            isListening -> "listening"
-            isAnyStreaming -> "thinking"
-            isSpeaking -> "speaking"
-            else -> "idle"
+        BackHandler(enabled = true) {
+            // Do not close the floating 3D star on Back gesture; drag it onto the bottom X to dismiss
         }
-        val starInf = rememberInfiniteTransition(label = "starStateAnim")
-        val thinkingOrbitAngle by starInf.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1200, easing = LinearEasing)
-            ),
-            label = "thinkingOrbit"
+
+        val touchInsetPx = with(density) { 10.dp.toPx() }
+        val dismissRadiusPx = with(density) { 82.dp.toPx() }
+        val starStateCode = when {
+            isListening -> 1
+            isAnyStreaming -> 2
+            isSpeaking -> 3
+            else -> 0
+        }
+
+        var isDraggingStar by remember { mutableStateOf(false) }
+        var isOverDismissTarget by remember { mutableStateOf(false) }
+        var starCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+        var dismissCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+
+        val dismissScale by animateFloatAsState(
+            targetValue = if (isOverDismissTarget) 1.22f else 1.0f,
+            animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+            label = "dismissTargetScale"
         )
-        val wavePhase by starInf.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1350, easing = FastOutSlowInEasing)
-            ),
-            label = "wavePhase"
+        val dismissBgColor by animateColorAsState(
+            targetValue = if (isOverDismissTarget) {
+                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.96f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
+            },
+            animationSpec = tween(durationMillis = 160),
+            label = "dismissTargetBg"
         )
-        val speakPulse by starInf.animateFloat(
-            initialValue = 0.96f,
-            targetValue = 1.08f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 480, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "speakPulse"
+        val dismissIconColor by animateColorAsState(
+            targetValue = if (isOverDismissTarget) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            animationSpec = tween(durationMillis = 160),
+            label = "dismissTargetFg"
         )
-        val animatedRmsScale by animateFloatAsState(
-            targetValue = if (isListening) (1.0f + (rmsLevel.coerceIn(0f, 1f) * 0.22f)) else 1.0f,
-            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-            label = "rmsScale"
-        )
-        val listenColor = MaterialTheme.colorScheme.error
-        val thinkColor = MaterialTheme.colorScheme.tertiary
-        val speakColor = MaterialTheme.colorScheme.primary
 
         Box(modifier = Modifier.fillMaxSize()) {
-            Column(
+            AnimatedVisibility(
+                visible = isDraggingStar,
+                enter = fadeIn(tween(150)) + scaleIn(
+                    initialScale = 0.7f,
+                    animationSpec = spring(dampingRatio = 0.76f, stiffness = 460f)
+                ) + slideInVertically(initialOffsetY = { it / 2 }),
+                exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.7f) + slideOutVertically(targetOffsetY = { it / 2 }),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(bottom = 28.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = dismissBgColor,
+                    shadowElevation = if (isOverDismissTarget) 10.dp else 6.dp,
+                    modifier = Modifier
+                        .size(64.dp)
+                        .graphicsLayer {
+                            scaleX = dismissScale
+                            scaleY = dismissScale
+                        }
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInWindow()
+                            dismissCenterInWindow = Offset(
+                                (b.left + b.right) * 0.5f,
+                                (b.top + b.bottom) * 0.5f
+                            )
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Закрыть",
+                            tint = dismissIconColor,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
+            }
+
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 8.dp, bottom = 92.dp)
                     .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
+                    .size(144.dp)
                     .onGloballyPositioned { coords ->
                         val b = coords.boundsInWindow()
+                        val center = Offset((b.left + b.right) * 0.5f, (b.top + b.bottom) * 0.5f)
+                        starCenterInWindow = center
+                        if (isDraggingStar && dismissCenterInWindow != Offset.Zero) {
+                            val dist = hypot(
+                                center.x - dismissCenterInWindow.x,
+                                center.y - dismissCenterInWindow.y
+                            )
+                            val nowOver = dist <= dismissRadiusPx
+                            if (nowOver != isOverDismissTarget) {
+                                isOverDismissTarget = nowOver
+                                if (nowOver) NimbusHaptics.confirm(context)
+                            }
+                        }
                         onMinimizedTouchBoundsChanged(
                             android.graphics.Rect(
                                 (b.left + touchInsetPx).roundToInt().coerceAtLeast(0),
@@ -1282,103 +1360,16 @@ fun AssistantOverlayContent(
                             )
                         )
                     },
-                horizontalAlignment = Alignment.CenterHorizontally
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier.size(144.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (starState != "idle") {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val cx = size.width / 2f
-                            val cy = size.height / 2f
-                            val baseR = size.minDimension * 0.30f
-                            when (starState) {
-                                "listening" -> {
-                                    // Live mic-reactive coral/red pulse rings
-                                    val r1 = baseR * (1.02f + wavePhase * 0.48f) * animatedRmsScale
-                                    drawCircle(
-                                        color = listenColor.copy(alpha = (1f - wavePhase) * 0.55f),
-                                        radius = r1.coerceAtMost(size.minDimension * 0.49f),
-                                        center = Offset(cx, cy),
-                                        style = Stroke(width = 3.dp.toPx())
-                                    )
-                                    val r2 = baseR * (0.95f + (rmsLevel.coerceIn(0f, 1f) * 0.28f))
-                                    drawCircle(
-                                        color = listenColor.copy(alpha = 0.22f),
-                                        radius = r2.coerceAtMost(size.minDimension * 0.46f),
-                                        center = Offset(cx, cy)
-                                    )
-                                }
-                                "thinking" -> {
-                                    // Crisp orbiting spinner arcs in tertiary color
-                                    val arcR = baseR * 1.24f
-                                    val topLeft = Offset(cx - arcR, cy - arcR)
-                                    val arcSize = Size(arcR * 2f, arcR * 2f)
-                                    drawArc(
-                                        color = thinkColor.copy(alpha = 0.20f),
-                                        startAngle = 0f,
-                                        sweepAngle = 360f,
-                                        useCenter = false,
-                                        topLeft = topLeft,
-                                        size = arcSize,
-                                        style = Stroke(width = 3.dp.toPx())
-                                    )
-                                    drawArc(
-                                        color = thinkColor.copy(alpha = 0.92f),
-                                        startAngle = thinkingOrbitAngle,
-                                        sweepAngle = 110f,
-                                        useCenter = false,
-                                        topLeft = topLeft,
-                                        size = arcSize,
-                                        style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
-                                    )
-                                    drawArc(
-                                        color = speakColor.copy(alpha = 0.65f),
-                                        startAngle = thinkingOrbitAngle + 180f,
-                                        sweepAngle = 70f,
-                                        useCenter = false,
-                                        topLeft = topLeft,
-                                        size = arcSize,
-                                        style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
-                                    )
-                                }
-                                "speaking" -> {
-                                    // Smooth double outward speech waves in primary color
-                                    val phase2 = (wavePhase + 0.5f) % 1f
-                                    drawCircle(
-                                        color = speakColor.copy(alpha = (1f - wavePhase) * 0.58f),
-                                        radius = baseR * (1.0f + wavePhase * 0.52f),
-                                        center = Offset(cx, cy),
-                                        style = Stroke(width = 3.dp.toPx())
-                                    )
-                                    drawCircle(
-                                        color = speakColor.copy(alpha = (1f - phase2) * 0.45f),
-                                        radius = baseR * (1.0f + phase2 * 0.52f),
-                                        center = Offset(cx, cy),
-                                        style = Stroke(width = 2.5.dp.toPx())
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Hero3DBadge(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                val sc = when (starState) {
-                                    "listening" -> animatedRmsScale
-                                    "speaking" -> speakPulse
-                                    else -> 1f
-                                }
-                                scaleX = sc
-                                scaleY = sc
-                            },
-                        modelAssetPath = "models/gemini_star.binobj",
-                        isActiveSpin = starState == "thinking",
-                        canvasScale = 1.90f,
-                        onTap = {
+                Hero3DBadge(
+                    modifier = Modifier.fillMaxSize(),
+                    modelAssetPath = "models/gemini_star.binobj",
+                    isActiveSpin = starStateCode == 2,
+                    starState = starStateCode,
+                    voiceLevel = rmsLevel,
+                    canvasScale = 1.90f,
+                    onTap = {
                         when {
                             isListening -> voiceController.stopListening()
                             isSpeaking -> ttsController.stop()
@@ -1388,7 +1379,7 @@ fun AssistantOverlayContent(
                                     Manifest.permission.RECORD_AUDIO
                                 ) == PackageManager.PERMISSION_GRANTED
                                 if (granted) {
-                                    startOverlayVoice(speakReply = true)
+                                    startOverlayVoice(speakReply = true, forceDirectAudio = true)
                                 } else if (onRequestMicPermission != null) {
                                     onRequestMicPermission()
                                 } else {
@@ -1406,45 +1397,32 @@ fun AssistantOverlayContent(
                         onMinimizedTouchBoundsChanged(null)
                         isMinimizedToStar = false
                     },
-                        onDragMove = { dx, dy ->
-                            starOffsetX += dx
-                            starOffsetY += dy
+                    onDragMove = { dx, dy ->
+                        starOffsetX += dx
+                        starOffsetY += dy
+                    },
+                    onDragStateChanged = { dragging ->
+                        if (dragging) {
+                            isDraggingStar = true
+                        } else {
+                            val shouldDismiss = isOverDismissTarget
+                            isDraggingStar = false
+                            isOverDismissTarget = false
+                            if (shouldDismiss) {
+                                NimbusHaptics.send(context)
+                                voiceController.stopListening()
+                                ttsController.stop()
+                                activeStreamJob?.cancel()
+                                activeStreamJob = null
+                                onMinimizedTouchBoundsChanged(null)
+                                isMinimizedToStar = false
+                                starOffsetX = 0f
+                                starOffsetY = 0f
+                                onDismiss()
+                            }
                         }
-                    )
-                }
-
-                if (starState != "idle") {
-                    val (pillLabel, pillBg, pillFg) = when (starState) {
-                        "listening" -> Triple(
-                            "Слушаю...",
-                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f),
-                            MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        "thinking" -> Triple(
-                            "Думаю...",
-                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.94f),
-                            MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                        else -> Triple(
-                            "Говорю...",
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        )
                     }
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = pillBg,
-                        shadowElevation = 4.dp,
-                        modifier = Modifier.offset(y = (-14).dp)
-                    ) {
-                        Text(
-                            text = pillLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = pillFg,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                        )
-                    }
-                }
+                )
             }
         }
         return
@@ -1742,6 +1720,27 @@ fun AssistantOverlayContent(
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
+                    }
+                },
+                onVoiceControlClick = {
+                    NimbusHaptics.confirm(context)
+                    showAttachSheet = false
+                    val granted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        isMinimizedToStar = true
+                        startOverlayVoice(speakReply = true, forceDirectAudio = true)
+                    } else if (onRequestMicPermission != null) {
+                        isMinimizedToStar = true
+                        onRequestMicPermission()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "Разреши доступ к микрофону в настройках Nimbus",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             )
@@ -2152,7 +2151,8 @@ private fun OverlayComposerPill(
     onRequestMediaPermission: (() -> Unit)?,
     onSubmit: () -> Unit,
     onStopStreaming: () -> Unit,
-    onMicClick: () -> Unit
+    onMicClick: () -> Unit,
+    onVoiceControlClick: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2431,11 +2431,60 @@ private fun OverlayComposerPill(
                     colorPrimary = colorPrimary,
                     onSubmit = onSubmit,
                     onStopStreaming = onStopStreaming,
-                    onMicClick = onMicClick
+                    onMicClick = onMicClick,
+                    onVoiceControlClick = onVoiceControlClick
                 )
             }
         }
     }
+}
+
+private val OverlayVoiceControlIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "OverlayVoiceControl",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        // Speaking profile silhouette matching Gemini overlay voice-control icon
+        path(
+            stroke = SolidColor(Color.White),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(9.2f, 5.2f)
+            curveTo(10.8f, 6.2f, 11.4f, 7.6f, 11.1f, 9.1f)
+            lineTo(12.2f, 10.9f)
+            curveTo(12.5f, 11.4f, 12.2f, 12.0f, 11.6f, 12.1f)
+            lineTo(10.8f, 12.2f)
+            lineTo(10.8f, 13.7f)
+            curveTo(10.8f, 14.5f, 10.2f, 15.1f, 9.4f, 15.2f)
+            lineTo(8.3f, 15.3f)
+            lineTo(8.3f, 17.0f)
+            curveTo(8.3f, 18.2f, 7.2f, 19.0f, 5.8f, 18.8f)
+            lineTo(4.2f, 18.4f)
+        }
+        // Inner voice wave arc
+        path(
+            stroke = SolidColor(Color.White),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round
+        ) {
+            moveTo(15.2f, 9.2f)
+            curveTo(16.6f, 10.4f, 16.6f, 13.4f, 15.2f, 14.8f)
+        }
+        // Outer voice wave arc
+        path(
+            stroke = SolidColor(Color.White),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round
+        ) {
+            moveTo(18.0f, 7.0f)
+            curveTo(20.4f, 9.4f, 20.4f, 14.6f, 18.0f, 17.0f)
+        }
+    }.build()
 }
 
 @Composable
@@ -2447,7 +2496,8 @@ private fun OverlayTrailingActionButton(
     colorPrimary: Color,
     onSubmit: () -> Unit,
     onStopStreaming: () -> Unit,
-    onMicClick: () -> Unit
+    onMicClick: () -> Unit,
+    onVoiceControlClick: () -> Unit
 ) {
     val mode = when {
         isAnyStreaming -> 2
@@ -2503,24 +2553,43 @@ private fun OverlayTrailingActionButton(
                     animationSpec = tween(durationMillis = 90),
                     label = "mic_pulse"
                 )
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .graphicsLayer {
-                            scaleX = micScale
-                            scaleY = micScale
-                        }
-                        .clip(CircleShape)
-                        .background(if (isListening) colorPrimary else Color.Transparent)
-                        .clickable(onClick = onMicClick),
-                    contentAlignment = Alignment.Center
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Mic,
-                        contentDescription = if (isListening) "Остановить запись" else "Голосовой ввод",
-                        tint = if (isListening) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .graphicsLayer {
+                                scaleX = micScale
+                                scaleY = micScale
+                            }
+                            .clip(CircleShape)
+                            .background(if (isListening) colorPrimary else colorPrimary.copy(alpha = 0.16f))
+                            .clickable(onClick = onMicClick),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Mic,
+                            contentDescription = if (isListening) "Остановить запись" else "Голосовой ввод",
+                            tint = if (isListening) MaterialTheme.colorScheme.onPrimary else colorPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onVoiceControlClick),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = OverlayVoiceControlIcon,
+                            contentDescription = "Голосовое управление",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
         }

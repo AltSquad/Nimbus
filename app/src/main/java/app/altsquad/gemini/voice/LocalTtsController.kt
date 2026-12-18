@@ -52,13 +52,23 @@ class LocalTtsController(context: Context) {
 
         _isSpeaking.value = true
         activeSpeakJob = controllerScope.launch {
-            val mp3Bytes = runCatching {
+            var mp3Bytes = runCatching {
                 webClient.synthesizeTtsAudio(
                     text = cleaned,
                     voiceName = serverVoice,
                     locale = resolvedLocale
                 )
             }.getOrNull()
+
+            if ((mp3Bytes == null || mp3Bytes.isEmpty()) && serverVoice != null) {
+                mp3Bytes = runCatching {
+                    webClient.synthesizeTtsAudio(
+                        text = cleaned,
+                        voiceName = null,
+                        locale = resolvedLocale
+                    )
+                }.getOrNull()
+            }
 
             if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
                 playMp3Bytes(mp3Bytes)
@@ -89,7 +99,7 @@ class LocalTtsController(context: Context) {
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -135,9 +145,19 @@ class LocalTtsController(context: Context) {
     }
 
     private fun cleanMarkdownForSpeech(raw: String): String {
+        val shellTokenRegex = Regex(
+            "(?:^|\\s)(?:adb\\s+shell|settings\\s+|monkey\\s+|am\\s+|pm\\s+|cmd\\s+|svc\\s+|dumpsys\\s+|input\\s+|getprop|setprop|wm\\s+|su\\s+)|[;|&$]|--[a-zA-Z]|/[a-z]+/",
+            RegexOption.IGNORE_CASE
+        )
         return raw
-            .replace(Regex("```[\\s\\S]*?```"), " Код опущен. ")
-            .replace(Regex("`([^`]+)`"), "$1")
+            .replace(Regex("<<<NIMBUS_SHIZUKU>>>[\\s\\S]*?<<<END_NIMBUS_SHIZUKU>>>", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\[\\[SHIZUKU:[\\s\\S]*?]]", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\[Вывод Shizuku ADB][\\s\\S]*", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("```[\\s\\S]*?```"), " ")
+            .replace(Regex("`([^`]+)`")) { m ->
+                val inner = m.groupValues[1].trim()
+                if (shellTokenRegex.containsMatchIn(inner) || inner.length > 36) " " else inner
+            }
             .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
             .replace(Regex("https?://\\S+"), "")
             .replace(Regex("[*_~#>]+"), " ")

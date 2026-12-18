@@ -60,11 +60,14 @@ fun Hero3DBadge(
     outlineColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     modelAssetPath: String = "models/nimbus_logo.binobj",
     isActiveSpin: Boolean = false,
+    starState: Int = 0, // 0=IDLE, 1=LISTENING, 2=THINKING, 3=SPEAKING
+    voiceLevel: Float = 0f,
     enableSquishPhysics: Boolean = modelAssetPath.contains("gemini_star"),
     canvasScale: Float = 1f,
     onTap: (() -> Unit)? = null,
     onDoubleTap: (() -> Unit)? = null,
-    onDragMove: ((dx: Float, dy: Float) -> Unit)? = null
+    onDragMove: ((dx: Float, dy: Float) -> Unit)? = null,
+    onDragStateChanged: ((isDragging: Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -94,9 +97,11 @@ fun Hero3DBadge(
                 effectiveAlpha
             )
             setActiveSpin(isActiveSpin)
+            setStarVoiceState(starState, voiceLevel)
             setOnTapListener(onTap)
             setOnDoubleTapListener(onDoubleTap)
             setOnDragMoveListener(onDragMove)
+            setOnDragStateChangedListener(onDragStateChanged)
         }
     }
 
@@ -131,9 +136,11 @@ fun Hero3DBadge(
                     effectiveAlpha
                 )
                 view.setActiveSpin(isActiveSpin)
+                view.setStarVoiceState(starState, voiceLevel)
                 view.setOnTapListener(onTap)
                 view.setOnDoubleTapListener(onDoubleTap)
                 view.setOnDragMoveListener(onDragMove)
+                view.setOnDragStateChangedListener(onDragStateChanged)
             }
         )
     }
@@ -161,6 +168,8 @@ private class Hero3DTextureView(
     private var onTapCallback: (() -> Unit)? = null
     private var onDoubleTapCallback: (() -> Unit)? = null
     private var onDragMoveCallback: ((dx: Float, dy: Float) -> Unit)? = null
+    private var onDragStateChangedCallback: ((isDragging: Boolean) -> Unit)? = null
+    private var dragNotifiedActive = false
     private var downX = 0f
     private var downY = 0f
     private var downRawX = 0f
@@ -212,6 +221,10 @@ private class Hero3DTextureView(
         renderer.setActiveSpin(active)
     }
 
+    fun setStarVoiceState(state: Int, level: Float) {
+        renderer.setStarVoiceState(state, level)
+    }
+
     fun setOnTapListener(callback: (() -> Unit)?) {
         onTapCallback = callback
     }
@@ -222,6 +235,10 @@ private class Hero3DTextureView(
 
     fun setOnDragMoveListener(callback: ((dx: Float, dy: Float) -> Unit)?) {
         onDragMoveCallback = callback
+    }
+
+    fun setOnDragStateChangedListener(callback: ((isDragging: Boolean) -> Unit)?) {
+        onDragStateChangedCallback = callback
     }
 
     fun startInteractiveSession() {
@@ -332,6 +349,7 @@ private class Hero3DTextureView(
                 }
                 parent?.requestDisallowInterceptTouchEvent(true)
                 isDragging = true
+                dragNotifiedActive = false
                 dragMode = if (squishPhysicsEnabled) DragMode.PENDING else DragMode.SPIN
                 lastStretchTension = 0f
                 spinAccumDeg = 0f
@@ -387,6 +405,11 @@ private class Hero3DTextureView(
                         }
                     }
 
+                    if (dragMode != DragMode.PENDING && dragMove != null && !dragNotifiedActive) {
+                        dragNotifiedActive = true
+                        onDragStateChangedCallback?.invoke(true)
+                    }
+
                     if (dragMode == DragMode.GRAB) {
                         if (dragMove != null) {
                             dragMove.invoke(rawDx, rawDy)
@@ -437,6 +460,10 @@ private class Hero3DTextureView(
                 parent?.requestDisallowInterceptTouchEvent(false)
                 if (isDragging) {
                     isDragging = false
+                    if (dragNotifiedActive) {
+                        dragNotifiedActive = false
+                        onDragStateChangedCallback?.invoke(false)
+                    }
                     val finishedMode = dragMode
                     dragMode = DragMode.NONE
                     val elapsedMs = (System.nanoTime() - downTimeNs) / 1_000_000L
@@ -726,11 +753,23 @@ private class Nimbus3DRenderer(
 ) {
     @Volatile
     private var activeSpinEnabled = false
+    @Volatile
+    private var starVoiceState = 0 // 0=IDLE, 1=LISTENING, 2=THINKING, 3=SPEAKING
+    @Volatile
+    private var voiceLevelTarget = 0f
+    private var smoothedVoiceLevel = 0f
+    private var stateBlendListen = 0f
+    private var stateBlendSpeak = 0f
     private var activeSpinSpeed = 0f
     private var activeSpinAngle = 0f
 
     fun setActiveSpin(active: Boolean) {
         activeSpinEnabled = active
+    }
+
+    fun setStarVoiceState(state: Int, level: Float) {
+        starVoiceState = state
+        voiceLevelTarget = level.coerceIn(0f, 1f)
     }
 
     private val projectionMatrix = FloatArray(16)
@@ -977,8 +1016,28 @@ private class Nimbus3DRenderer(
             enterAlpha = (enterAlpha + dt / 0.28f).coerceAtMost(1f)
         }
 
-        // Smooth flecks drift
-        xOffset = (xOffset + dt * 0.032f) % 1f
+        // Smooth voice-state blends & voice level envelope
+        val isListeningState = starVoiceState == 1
+        val isThinkingState = activeSpinEnabled || starVoiceState == 2
+        val isSpeakingState = starVoiceState == 3
+        val vTarget = if (isListeningState) voiceLevelTarget else 0f
+        val vRate = if (vTarget > smoothedVoiceLevel) 16f else 6.5f
+        smoothedVoiceLevel += (vTarget - smoothedVoiceLevel) * (1f - exp(-vRate * dt))
+        stateBlendListen += ((if (isListeningState) 1f else 0f) - stateBlendListen) * (1f - exp(-7f * dt))
+        stateBlendSpeak += ((if (isSpeakingState) 1f else 0f) - stateBlendSpeak) * (1f - exp(-7f * dt))
+
+        val vocalCadence = if (stateBlendSpeak > 0.01f) {
+            (0.5f + 0.5f * sin(elapsedSec * 9.2f) * cos(elapsedSec * 3.8f)).coerceIn(0f, 1f) * stateBlendSpeak
+        } else 0f
+
+        // State-driven flecks (sparkles) drift speed inside the 3D star
+        val flecksSpeed = when {
+            isThinkingState -> 0.21f
+            stateBlendListen > 0.05f -> 0.085f + smoothedVoiceLevel * 0.24f
+            stateBlendSpeak > 0.05f -> 0.12f + vocalCadence * 0.18f
+            else -> 0.032f
+        }
+        xOffset = (xOffset + dt * flecksSpeed) % 1f
 
         // Spring-damped physical tilt (critically damped feel)
         run {
@@ -1113,7 +1172,7 @@ private class Nimbus3DRenderer(
             sin(elapsedSec * 1.45f) * 0.045f
         }
 
-        val targetSpinSpeed = if (activeSpinEnabled) 185f else 0f
+        val targetSpinSpeed = if (isThinkingState) 205f else 0f
         activeSpinSpeed += (targetSpinSpeed - activeSpinSpeed) * (dt * 4.5f).coerceAtMost(1f)
         if (activeSpinSpeed > 0.5f) {
             activeSpinAngle = (activeSpinAngle + activeSpinSpeed * dt) % 360f
@@ -1189,8 +1248,21 @@ private class Nimbus3DRenderer(
             spinSy = 1f + stretchAmt * 0.25f
             spinSz = 1f / (1f + stretchAmt * 0.72f)
 
+            // Subtle live voice / speaking squish directly on the 3D star mesh
+            if (stateBlendListen > 0.01f) {
+                val listenPulse = (sin(elapsedSec * 4.2f) * 0.035f + smoothedVoiceLevel * 0.14f) * stateBlendListen
+                whipSy = (whipSy + listenPulse).coerceIn(0.84f, 1.24f)
+                whipSx = (whipSx + listenPulse * 0.85f).coerceIn(0.84f, 1.22f)
+            }
+            if (stateBlendSpeak > 0.01f) {
+                val speakPulseY = (vocalCadence - 0.35f) * 0.16f
+                val speakPulseX = (0.35f - vocalCadence) * 0.07f + vocalCadence * 0.09f
+                whipSy = (whipSy + speakPulseY).coerceIn(0.84f, 1.22f)
+                whipSx = (whipSx + speakPulseX).coerceIn(0.84f, 1.20f)
+            }
+
             // Thinking pulse wave fade-in/out
-            val targetWave = if (activeSpinEnabled) 1f else 0f
+            val targetWave = if (isThinkingState) 1f else 0f
             thinkWaveW += (targetWave - thinkWaveW) * (1f - exp(-dt * if (targetWave > thinkWaveW) 4.8f else 8.5f))
             if (thinkWaveW < 1e-4f && targetWave == 0f) thinkWaveW = 0f
             if (thinkWaveW > 1e-4f) {
@@ -1207,12 +1279,21 @@ private class Nimbus3DRenderer(
         Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, cameraZ, 0f, 0f, 0f, 0f, 1f, 0f)
         Matrix.multiplyMM(vpMatrix, 0, projectionMatrix, 0, viewMatrix, 0)
 
+        val stateBobY = (sin(elapsedSec * 6.4f) * 0.032f * stateBlendSpeak) + (smoothedVoiceLevel * 0.045f * stateBlendListen)
+        val stateRoll = (sin(elapsedSec * 4.4f) * 6.5f * stateBlendSpeak) + (sin(elapsedSec * 3.1f) * 4.0f * stateBlendListen)
+        val statePitchExtra = (sin(elapsedSec * 5.6f) * 7.5f * stateBlendSpeak) - (smoothedVoiceLevel * 9.0f * stateBlendListen)
+        val stateScale = 1f + (smoothedVoiceLevel * 0.11f * stateBlendListen) + (vocalCadence * 0.085f)
+
         Matrix.setIdentityM(worldMatrix, 0)
-        Matrix.translateM(worldMatrix, 0, 0f, idleBobY, 0f)
-        if (idleRoll != 0f) {
-            Matrix.rotateM(worldMatrix, 0, idleRoll, 0f, 0f, 1f)
+        Matrix.translateM(worldMatrix, 0, 0f, idleBobY + stateBobY, 0f)
+        if (stateScale != 1f) {
+            Matrix.scaleM(worldMatrix, 0, stateScale, stateScale, stateScale)
         }
-        Matrix.rotateM(worldMatrix, 0, totalPitch, 1f, 0f, 0f)
+        val combinedRoll = idleRoll + stateRoll
+        if (combinedRoll != 0f) {
+            Matrix.rotateM(worldMatrix, 0, combinedRoll, 0f, 0f, 1f)
+        }
+        Matrix.rotateM(worldMatrix, 0, (totalPitch + statePitchExtra).coerceIn(-75f, 75f), 1f, 0f, 0f)
         Matrix.rotateM(worldMatrix, 0, totalYaw, 0f, 1f, 0f)
 
         val stride = 8 * 4 // 3 pos + 3 normal + 2 uv floats
@@ -1240,9 +1321,16 @@ private class Nimbus3DRenderer(
             (totalPitch * (PI.toFloat() / 180f)) * 0.22f
         )
         GLES20.glUniform1f(uAlphaLoc, enterAlpha * badgeAlpha)
-        GLES20.glUniform1f(uSpec1Loc, 1.35f)
+        val dynamicSpec1 = 1.35f + (smoothedVoiceLevel * 0.48f * stateBlendListen) + (vocalCadence * 0.35f) + (if (isThinkingState) 0.28f else 0f)
+        val dynamicNormalSpec = when {
+            isThinkingState -> 1.15f + 0.35f * sin(elapsedSec * 6.2f)
+            stateBlendListen > 0.05f -> 0.85f + smoothedVoiceLevel * 1.15f
+            stateBlendSpeak > 0.05f -> 0.90f + vocalCadence * 0.95f
+            else -> 0.58f
+        }
+        GLES20.glUniform1f(uSpec1Loc, dynamicSpec1)
         GLES20.glUniform1f(uSpec2Loc, 0.28f)
-        GLES20.glUniform1f(uNormalSpecLoc, 0.58f)
+        GLES20.glUniform1f(uNormalSpecLoc, dynamicNormalSpec)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flecksTexId)
