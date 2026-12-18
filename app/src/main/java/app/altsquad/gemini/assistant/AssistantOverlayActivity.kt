@@ -229,6 +229,10 @@ class AssistantOverlayActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
 
         setContent {
             val context = LocalContext.current
@@ -2638,14 +2642,14 @@ private fun OverlayTrailingActionButton(
                                 scaleY = micScale
                             }
                             .clip(CircleShape)
-                            .background(if (isListening) colorPrimary else colorPrimary.copy(alpha = 0.16f))
+                            .background(if (isListening) colorPrimary else Color.Transparent)
                             .clickable(onClick = onMicClick),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Mic,
                             contentDescription = if (isListening) "Остановить запись" else "Голосовой ввод",
-                            tint = if (isListening) MaterialTheme.colorScheme.onPrimary else colorPrimary,
+                            tint = if (isListening) MaterialTheme.colorScheme.onPrimary else Color.White.copy(alpha = 0.90f),
                             modifier = Modifier.size(22.dp)
                         )
                     }

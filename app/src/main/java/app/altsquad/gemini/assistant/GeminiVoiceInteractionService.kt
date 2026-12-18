@@ -207,6 +207,10 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             win.statusBarColor = Color.TRANSPARENT
             @Suppress("DEPRECATION")
             win.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                win.isNavigationBarContrastEnforced = false
+                win.isStatusBarContrastEnforced = false
+            }
             enforceNoSoftInputPan(win)
             WindowCompat.setDecorFitsSystemWindows(win, false)
             attachViewTreeOwners()
