@@ -150,6 +150,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.material.icons.rounded.Terminal
 import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.shizuku.ShizukuStatus
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 
 private enum class SettingsPage(val title: String) {
     MAIN("Настройки"),
