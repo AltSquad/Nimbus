@@ -284,7 +284,6 @@ import kotlin.math.cos
 import kotlin.math.sin
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.StopCircle
-import androidx.compose.material.icons.rounded.Videocam
 
 @Composable
 private fun NimbusCleanDragHandle() {
@@ -371,7 +370,6 @@ fun ChatScreen(
     onOpenNotebooks: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
     onOpenAgent: () -> Unit = {},
-    onOpenLiveBeta: () -> Unit = {},
     onToggleSpeakMessage: (String, String) -> Unit = { _, _ -> },
     onSnackbarShown: () -> Unit,
     onTogglePinChat: (String) -> Unit = {},
@@ -920,10 +918,6 @@ fun ChatScreen(
                 onOpenAgent = {
                     scope.launch { drawerState.close() }
                     onOpenAgent()
-                },
-                onOpenLiveBeta = {
-                    scope.launch { drawerState.close() }
-                    onOpenLiveBeta()
                 },
                 onOpenScheduled = {
                     scope.launch { drawerState.close() }
@@ -4498,7 +4492,6 @@ private fun ChatNavigationDrawerContent(
     onOpenLibrary: () -> Unit,
     onOpenVideos: () -> Unit,
     onOpenAgent: () -> Unit = {},
-    onOpenLiveBeta: () -> Unit = {},
     onOpenScheduled: () -> Unit = {},
     onOpenNotebooks: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
@@ -4623,11 +4616,6 @@ private fun ChatNavigationDrawerContent(
                     icon = Icons.Rounded.SmartToy,
                     label = "Agent",
                     onClick = onOpenAgent
-                )
-                DrawerMenuItem(
-                    icon = Icons.Rounded.Videocam,
-                    label = "Live Beta",
-                    onClick = onOpenLiveBeta
                 )
                 DrawerMenuItem(
                     icon = Icons.Rounded.Apps,

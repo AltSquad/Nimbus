@@ -34,7 +34,6 @@ import app.altsquad.gemini.ui.screens.NotebooksScreen
 import app.altsquad.gemini.ui.screens.ScheduledActionsScreen
 import app.altsquad.gemini.ui.screens.SettingsScreen
 import app.altsquad.gemini.ui.screens.AgentScreen
-import app.altsquad.gemini.ui.screens.BetaLiveScreen
 import app.altsquad.gemini.ui.screens.CustomizeChatsScreen
 import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
@@ -58,7 +57,7 @@ class MainActivity : ComponentActivity() {
             val authenticatedImageClient = remember { viewModel.getAuthenticatedImageClient() }
 
             val canHandleBack = when (uiState.screen) {
-                AppScreen.AGENT, AppScreen.LIVE_BETA, AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS -> true
+                AppScreen.AGENT, AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS -> true
                 AppScreen.AUTH -> uiState.canNavigateBackFromAuth
                 AppScreen.CHAT -> false
             }
@@ -177,7 +176,6 @@ class MainActivity : ComponentActivity() {
                                     onOpenNotebooks = { viewModel.navigateTo(AppScreen.NOTEBOOKS) },
                                     onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) },
                                     onOpenAgent = viewModel::openAgentChat,
-                                    onOpenLiveBeta = { viewModel.navigateTo(AppScreen.LIVE_BETA) },
                                     onToggleSpeakMessage = viewModel::toggleSpeakMessage,
                                     onSnackbarShown = viewModel::clearSnackbar,
                                     onTogglePinChat = viewModel::togglePinChat,
@@ -272,18 +270,6 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
-                            AppScreen.LIVE_BETA -> {
-                                BetaLiveScreen(
-                                    webClient = viewModel.liveWebClient,
-                                    ttsController = viewModel.liveTtsController,
-                                    availableModels = uiState.availableModels,
-                                    selectedModel = uiState.selectedModel,
-                                    ttsVoiceName = uiState.settings.ttsVoiceName,
-                                    voiceLanguage = uiState.settings.voiceLanguage,
-                                    onNavigateBack = viewModel::navigateBack
-                                )
-                            }
-
                             AppScreen.SETTINGS -> {
                                 SettingsScreen(
                                     accountEmail = uiState.accountEmail,
@@ -346,7 +332,7 @@ class MainActivity : ComponentActivity() {
     private fun screenDepth(screen: AppScreen): Int = when (screen) {
         AppScreen.AUTH -> 0
         AppScreen.CHAT -> 1
-        AppScreen.AGENT, AppScreen.LIVE_BETA, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS, AppScreen.SETTINGS -> 2
+        AppScreen.AGENT, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS, AppScreen.SETTINGS -> 2
         AppScreen.DEBUG -> 3
     }
 }
