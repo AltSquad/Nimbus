@@ -2246,9 +2246,13 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     !apiPrompt.startsWith("[Вывод Shizuku ADB]") &&
                     shizukuBridge.refreshStatus() == ShizukuStatus.READY
                 ) {
+                    val screenRes = shizukuBridge.getScreenResolution()
+                    val resLine = screenRes?.let { (w, h) ->
+                        " Реальное разрешение экрана: ${w}x${h} (используй координаты именно в этом разрешении для input tap/swipe)."
+                    }.orEmpty()
                     buildString {
                         appendLine("<<<NIMBUS_SHIZUKU>>>")
-                        appendLine("Важно: ты сам ничего не запускаешь — на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell). Когда пользователь просит выполнить действие на Android-телефоне (открыть приложение, настройки, пасхалку, изменить яркость/громкость/Wi-Fi/Bluetooth, прочитать батарею/пакеты/логи), не отказывай и не спорь об отсутствии доступа — просто выведи на отдельной строке текстовый тег [[SHIZUKU:команда]] без префикса adb shell. Парсер Nimbus сам выполнит команду и пришлёт stdout/stderr в следующем сообщении.")
+                        appendLine("Важно: на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell).$resLine Когда пользователь просит выполнить действие на Android-телефоне, не отказывай — выведи на отдельной строке [[SHIZUKU:команда]] без префикса adb shell. Для поиска сторонних приложений используй pm list packages -3 | grep -i <имя> (не pm list packages без -3). Для запуска — monkey -p <package> -c android.intent.category.LAUNCHER 1. Парсер выполнит команду, запишет короткое видео экрана и пришлёт результат. Не пиши теги [cite: ...] в ответе.")
                         appendLine("<<<END_NIMBUS_SHIZUKU>>>")
                         appendLine()
                         append(apiPrompt)
@@ -3297,7 +3301,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         if (cleanCmd.isEmpty()) return
         viewModelScope.launch {
             showSnackbar("Shizuku: выполняю команду и записываю экран...")
-            val recorded = shizukuBridge.runShellWithScreenRecord(cleanCmd, timeoutSeconds = 26L)
+            val recorded = shizukuBridge.runShellWithScreenRecord(cleanCmd, timeoutSeconds = 16L)
             val outputText = recorded.output
             val trimmedOut = if (outputText.length > 6000) {
                 outputText.take(6000) + "\n...(вывод обрезан)"

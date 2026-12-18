@@ -151,6 +151,7 @@ class LocalTtsController(context: Context) {
         )
         return raw
             .replace(Regex("<<<NIMBUS_SHIZUKU>>>[\\s\\S]*?<<<END_NIMBUS_SHIZUKU>>>", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("[ \\t]*\\[\\s*cite(?:_start|_end|\\s*:\\s*[^\\]]+)\\s*]", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\[\\[SHIZUKU:[\\s\\S]*?]]", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\[Вывод Shizuku ADB][\\s\\S]*", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("```[\\s\\S]*?```"), " ")

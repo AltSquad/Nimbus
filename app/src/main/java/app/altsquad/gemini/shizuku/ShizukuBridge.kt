@@ -130,13 +130,42 @@ class ShizukuBridge(context: Context) {
         }
     }
 
+    @Volatile
+    private var cachedScreenSize: Pair<Int, Int>? = null
+
+    suspend fun getScreenResolution(): Pair<Int, Int>? = withContext(Dispatchers.IO) {
+        cachedScreenSize?.let { return@withContext it }
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val out = runShell("wm size", timeoutSeconds = 4L).getOrNull().orEmpty()
+        val regex = Regex("""(\d{3,4})x(\d{3,4})""")
+        val overrideMatch = Regex("""Override size:\s*(\d{3,4})x(\d{3,4})""", RegexOption.IGNORE_CASE).find(out)
+        val match = overrideMatch ?: regex.find(out)
+        val w = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val h = match?.groupValues?.getOrNull(2)?.toIntOrNull()
+        if (w != null && h != null && w >= 240 && h >= 240) {
+            (w to h).also { cachedScreenSize = it }
+        } else {
+            null
+        }
+    }
+
+    private fun buildRecordSizeArg(screenSize: Pair<Int, Int>?): String {
+        val (w, h) = screenSize ?: return ""
+        val targetW = 540
+        if (w <= targetW) return ""
+        val rawH = (h.toFloat() * targetW / w.toFloat()).toInt()
+        val alignedW = ((targetW + 8) / 16) * 16
+        val alignedH = (((rawH + 8) / 16) * 16).coerceAtLeast(256)
+        return "--size ${alignedW}x${alignedH} "
+    }
+
     private fun sharedShellCacheDir(): File {
         val dir = File(appContext.externalCacheDir ?: appContext.cacheDir, "shizuku_media")
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
 
-    suspend fun captureScreenJpeg(maxWidth: Int = 720, quality: Int = 82): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun captureScreenJpeg(maxWidth: Int = 720, quality: Int = 76): ByteArray? = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) return@withContext null
         val pngFile = File(sharedShellCacheDir(), "screen_${System.currentTimeMillis()}.png")
         try {
@@ -167,8 +196,8 @@ class ShizukuBridge(context: Context) {
 
     suspend fun runShellWithScreenRecord(
         command: String,
-        timeoutSeconds: Long = 26L,
-        postSettleMs: Long = 1200L
+        timeoutSeconds: Long = 16L,
+        postSettleMs: Long = 650L
     ): ShizukuRecordedResult = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) {
             return@withContext ShizukuRecordedResult(
@@ -178,17 +207,18 @@ class ShizukuBridge(context: Context) {
                 mediaMimeType = null
             )
         }
+        val sizeArg = buildRecordSizeArg(getScreenResolution())
         val stamp = System.currentTimeMillis()
         val dir = sharedShellCacheDir()
         val mp4File = File(dir, "action_$stamp.mp4")
         val outFile = File(dir, "action_$stamp.txt")
         val mp4Path = mp4File.absolutePath.replace("'", "'\\''")
         val outPath = outFile.absolutePath.replace("'", "'\\''")
-        val settleSec = (postSettleMs.coerceIn(400L, 3000L) / 1000.0)
+        val settleSec = (postSettleMs.coerceIn(350L, 2000L) / 1000.0)
         val wrapped = buildString {
-            append("screenrecord --bit-rate 1500000 --time-limit 12 '$mp4Path' >/dev/null 2>&1 & ")
+            append("screenrecord ${sizeArg}--bit-rate 500000 --time-limit 4 '$mp4Path' >/dev/null 2>&1 & ")
             append("REC_PID=$!; ")
-            append("sleep 0.25; ")
+            append("sleep 0.15; ")
             append("( $command ) >'$outPath' 2>&1; ")
             append("sleep $settleSec; ")
             append("kill -INT \$REC_PID 2>/dev/null; ")
@@ -203,7 +233,7 @@ class ShizukuBridge(context: Context) {
                 else ->
                     res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }
             }
-            val mp4Bytes = if (mp4File.exists() && mp4File.length() in 2048L..(14L * 1024L * 1024L)) {
+            val mp4Bytes = if (mp4File.exists() && mp4File.length() in 2048L..(2L * 1024L * 1024L)) {
                 runCatching { mp4File.readBytes() }.getOrNull()
             } else {
                 null
