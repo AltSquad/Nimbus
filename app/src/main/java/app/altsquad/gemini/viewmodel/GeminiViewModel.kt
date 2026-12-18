@@ -71,7 +71,6 @@ enum class AppScreen {
     SCHEDULED,
     NOTEBOOKS,
     SKILLS,
-    LIVE_BETA,
     SETTINGS,
     DEBUG
 }
@@ -155,8 +154,6 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     private val localChatStore = LocalChatStore(appContext)
     private val webClient = GeminiWebClient(cookieVault)
     private val ttsController = LocalTtsController(appContext)
-    val liveWebClient: GeminiWebClient get() = webClient
-    val liveTtsController: LocalTtsController get() = ttsController
 
     private val exportJson = Json {
         ignoreUnknownKeys = true
@@ -2711,7 +2708,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         when (current) {
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
             AppScreen.SCHEDULED, AppScreen.SKILLS -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
-            AppScreen.SETTINGS, AppScreen.AGENT, AppScreen.LIVE_BETA -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.SETTINGS, AppScreen.AGENT -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
             AppScreen.NOTEBOOKS -> {
                 if (_uiState.value.selectedNotebook != null) {
                     closeNotebookDetail()

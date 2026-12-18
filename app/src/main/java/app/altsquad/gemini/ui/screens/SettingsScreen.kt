@@ -147,7 +147,9 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Terminal
+import app.altsquad.gemini.shizuku.ShizukuBridge
+import app.altsquad.gemini.shizuku.ShizukuStatus
 
 private enum class SettingsPage(val title: String) {
     MAIN("Настройки"),
@@ -160,6 +162,7 @@ private enum class SettingsPage(val title: String) {
     GEMINI_ACTIVITY("История действий Gemini"),
     VOICE_ASSISTANT("Голосовой ввод и ассистент"),
     HISTORY_BACKUP("История и резервные копии"),
+    SHIZUKU("Shizuku (ADB)"),
     NETWORK_DIAGNOSTICS("Сеть и диагностика")
 }
 
@@ -355,8 +358,7 @@ fun SettingsScreen(
                     uiState = uiState,
                     onNavigate = { currentPage = it },
                     onOpenScheduled = { viewModel.navigateTo(AppScreen.SCHEDULED) },
-                    onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) },
-                    onOpenLiveBeta = { viewModel.navigateTo(AppScreen.LIVE_BETA) }
+                    onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) }
                 )
 
                 SettingsPage.ACCOUNT -> {
@@ -505,6 +507,8 @@ fun SettingsScreen(
                     onClearAllChats = { viewModel.clearAllChats() }
                 )
 
+                SettingsPage.SHIZUKU -> ShizukuSubPage()
+
                 SettingsPage.NETWORK_DIAGNOSTICS -> NetworkDiagnosticsSubPage(
                     settings = uiState.settings,
                     debugEntryCount = debugEntries.size,
@@ -524,8 +528,7 @@ private fun MainSettingsList(
     uiState: GeminiUiState,
     onNavigate: (SettingsPage) -> Unit,
     onOpenScheduled: () -> Unit,
-    onOpenSkills: () -> Unit,
-    onOpenLiveBeta: () -> Unit = {}
+    onOpenSkills: () -> Unit
 ) {
     val settings = uiState.settings
     val themeLabel = when (ThemeMode.fromString(settings.themeMode)) {
@@ -577,12 +580,12 @@ private fun MainSettingsList(
             )
             PastelSettingsRow(
                 position = SegmentedPosition.LAST,
-                icon = Icons.Rounded.Videocam,
+                icon = Icons.Rounded.Terminal,
                 badgeBg = PastelBadges.AppearanceBg,
                 badgeFg = PastelBadges.AppearanceFg,
-                title = "Live Beta и Shizuku",
-                subtitle = "Камера, экран, выделение объектов и курсор-агент",
-                onClick = onOpenLiveBeta
+                title = "Shizuku (ADB)",
+                subtitle = "Разрешение Shizuku и выполнение ADB-команд",
+                onClick = { onNavigate(SettingsPage.SHIZUKU) }
             )
         }
 
@@ -2682,3 +2685,98 @@ private fun SettingsToggleCard(
     }
 }
 
+
+
+@Composable
+private fun ShizukuSubPage() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val bridge = remember(context) { ShizukuBridge(context) }
+    val status by bridge.status.collectAsState()
+    var commandText by remember { mutableStateOf("") }
+    var outputText by remember { mutableStateOf("") }
+    var isRunning by remember { mutableStateOf(false) }
+
+    DisposableEffect(bridge) {
+        bridge.attach()
+        onDispose { bridge.detach() }
+    }
+
+    SettingsScrollColumn {
+        SettingsGroup(title = "Подключение Shizuku") {
+            val statusTitle = when (status) {
+                ShizukuStatus.READY -> "Shizuku подключён"
+                ShizukuStatus.PERMISSION_REQUIRED -> "Требуется разрешение Shizuku"
+                ShizukuStatus.BINDER_DEAD -> "Shizuku не запущен"
+            }
+            val statusSubtitle = when (status) {
+                ShizukuStatus.READY -> "Можно выполнять ADB/shell-команды на устройстве"
+                ShizukuStatus.PERMISSION_REQUIRED -> "Нажми, чтобы выдать Nimbus доступ к Shizuku"
+                ShizukuStatus.BINDER_DEAD -> "Запусти сервис Shizuku и нажми для проверки"
+            }
+            SettingsActionCard(
+                position = SegmentedPosition.SINGLE,
+                icon = Icons.Rounded.Terminal,
+                title = statusTitle,
+                subtitle = statusSubtitle,
+                onClick = {
+                    if (status == ShizukuStatus.PERMISSION_REQUIRED) {
+                        bridge.requestPermission()
+                    } else {
+                        bridge.refreshStatus()
+                    }
+                }
+            )
+        }
+
+        SettingsGroup(title = "Выполнение ADB-команды") {
+            SegmentedCard(position = SegmentedPosition.SINGLE) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = commandText,
+                        onValueChange = { commandText = it },
+                        label = { Text("Shell / ADB команда") },
+                        placeholder = { Text("Например: wm size или dumpsys battery") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        enabled = !isRunning && commandText.isNotBlank() && status == ShizukuStatus.READY,
+                        onClick = {
+                            val cmd = commandText.trim()
+                            isRunning = true
+                            outputText = "Выполнение..."
+                            scope.launch {
+                                val res = bridge.runShell(cmd)
+                                outputText = res.getOrElse { "Ошибка: ${it.message}" }
+                                isRunning = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isRunning) "Выполняется..." else "Выполнить через Shizuku")
+                    }
+                    if (outputText.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = outputText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
