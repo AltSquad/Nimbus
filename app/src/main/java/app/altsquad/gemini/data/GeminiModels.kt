@@ -52,7 +52,8 @@ enum class AvatarLimitRingMode {
 data class SavedAccount(
     val id: String,
     val email: String = "",
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+    val avatarUrl: String = ""
 ) {
     val label: String
         get() = email.ifBlank { "Аккаунт Google" }

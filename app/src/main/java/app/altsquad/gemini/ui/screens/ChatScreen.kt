@@ -282,6 +282,9 @@ import okhttp3.OkHttpClient
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.Videocam
 
 @Composable
 private fun NimbusCleanDragHandle() {
@@ -368,6 +371,8 @@ fun ChatScreen(
     onOpenNotebooks: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
     onOpenAgent: () -> Unit = {},
+    onOpenLiveBeta: () -> Unit = {},
+    onToggleSpeakMessage: (String, String) -> Unit = { _, _ -> },
     onSnackbarShown: () -> Unit,
     onTogglePinChat: (String) -> Unit = {},
     onRenameChat: (String, String) -> Unit = { _, _ -> },
@@ -916,6 +921,10 @@ fun ChatScreen(
                     scope.launch { drawerState.close() }
                     onOpenAgent()
                 },
+                onOpenLiveBeta = {
+                    scope.launch { drawerState.close() }
+                    onOpenLiveBeta()
+                },
                 onOpenScheduled = {
                     scope.launch { drawerState.close() }
                     onOpenScheduled()
@@ -1094,6 +1103,8 @@ fun ChatScreen(
                                             },
                                             onQuoteText = onQuoteText,
                                             onRegenerate = onRegenerateLast,
+                                            isSpeakingMessage = uiState.speakingMessageId == message.id,
+                                            onToggleSpeak = { onToggleSpeakMessage(message.id, message.text) },
                                             onReplyToMessage = onReplyToMessage,
                                             onCopied = {
                                                 scope.launch {
@@ -1118,8 +1129,17 @@ fun ChatScreen(
                         uiState.selectedModel?.displayName?.ifBlank { uiState.selectedModel?.shortName }
                     ).ifEmpty { "Модель" }
 
+                    val headerStyle = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle)
+                    val useHeaderIconPills = headerStyle == ChatHeaderStyle.PROGRESSIVE_BLUR ||
+                        headerStyle == ChatHeaderStyle.GRADIENT
+                    val headerPillColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f)
+                    val headerPillBorder = BorderStroke(
+                        0.5.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
+                    )
+
                     ChatHeaderContainer(
-                        style = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle),
+                        style = headerStyle,
                         backdropLayer = chatBackdropLayer,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -1129,13 +1149,28 @@ fun ChatScreen(
                         Column(modifier = Modifier.fillMaxWidth()) {
                             TopAppBar(
                                 navigationIcon = {
-                                    IconButton(onClick = {
-                                        NimbusHaptics.tap(context)
-                                        scope.launch { drawerState.open() }
-                                    }) {
-                                        TwoLineMenuIcon(
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
+                                    val menuBtn: @Composable () -> Unit = {
+                                        IconButton(
+                                            onClick = {
+                                                NimbusHaptics.tap(context)
+                                                scope.launch { drawerState.open() }
+                                            },
+                                            modifier = if (useHeaderIconPills) Modifier.size(40.dp) else Modifier
+                                        ) {
+                                            TwoLineMenuIcon(
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                    if (useHeaderIconPills) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = headerPillColor,
+                                            border = headerPillBorder,
+                                            modifier = Modifier.padding(start = 8.dp).size(40.dp)
+                                        ) { menuBtn() }
+                                    } else {
+                                        menuBtn()
                                     }
                                 },
                                 title = {
@@ -1318,17 +1353,30 @@ fun ChatScreen(
                                         activeMessages.any { msg -> msg.taskSteps.isNotEmpty() }
                                     }
                                     if (hasActiveTaskOrSubagent) {
-                                        IconButton(
-                                            onClick = {
-                                                NimbusHaptics.tick(context)
-                                                showTaskOverviewSheet = true
+                                        val taskBtn: @Composable () -> Unit = {
+                                            IconButton(
+                                                onClick = {
+                                                    NimbusHaptics.tick(context)
+                                                    showTaskOverviewSheet = true
+                                                },
+                                                modifier = if (useHeaderIconPills) Modifier.size(40.dp) else Modifier
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Checklist,
+                                                    contentDescription = "Задачи и субагенты",
+                                                    tint = MaterialTheme.colorScheme.onSurface
+                                                )
                                             }
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Checklist,
-                                                contentDescription = "Задачи и субагенты",
-                                                tint = MaterialTheme.colorScheme.onSurface
-                                            )
+                                        }
+                                        if (useHeaderIconPills) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = headerPillColor,
+                                                border = headerPillBorder,
+                                                modifier = Modifier.padding(end = 4.dp).size(40.dp)
+                                            ) { taskBtn() }
+                                        } else {
+                                            taskBtn()
                                         }
                                     }
                                     val activeToolCode = uiState.selectedToolMode
@@ -1369,35 +1417,64 @@ fun ChatScreen(
                                         }
                                     }
 
-                                    ThinkingSpeedometerButton(
-                                        thinkingLevel = uiState.thinkingLevelOverride,
-                                        onClick = {
-                                            NimbusHaptics.tick(context)
-                                            val next = nextThinkingLevel(uiState.thinkingLevelOverride)
-                                            onSetThinkingLevel(next)
-                                            scope.launch {
-                                                snackbarHostState.currentSnackbarData?.dismiss()
-                                                snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next)}")
+                                    val speedBtn: @Composable () -> Unit = {
+                                        ThinkingSpeedometerButton(
+                                            thinkingLevel = uiState.thinkingLevelOverride,
+                                            onClick = {
+                                                NimbusHaptics.tick(context)
+                                                val next = nextThinkingLevel(uiState.thinkingLevelOverride)
+                                                onSetThinkingLevel(next)
+                                                scope.launch {
+                                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                                    snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next)}")
+                                                }
                                             }
+                                        )
+                                    }
+                                    if (useHeaderIconPills) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = headerPillColor,
+                                            border = headerPillBorder,
+                                            modifier = Modifier.padding(end = 4.dp).size(40.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) { speedBtn() }
                                         }
-                                    )
+                                    } else {
+                                        speedBtn()
+                                    }
 
                                     if (!uiState.isGuestMode) {
-                                        IconButton(onClick = {
-                                            NimbusHaptics.toggle(context, !uiState.isTemporaryChat)
-                                            onToggleTemporaryChat()
-                                        }) {
-                                            if (uiState.isTemporaryChat) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Close,
-                                                    contentDescription = "Закрыть временный чат",
-                                                    tint = MaterialTheme.colorScheme.primary
-                                                )
-                                            } else {
-                                                GhostIcon(
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
+                                        val ghostBtn: @Composable () -> Unit = {
+                                            IconButton(
+                                                onClick = {
+                                                    NimbusHaptics.toggle(context, !uiState.isTemporaryChat)
+                                                    onToggleTemporaryChat()
+                                                },
+                                                modifier = if (useHeaderIconPills) Modifier.size(40.dp) else Modifier
+                                            ) {
+                                                if (uiState.isTemporaryChat) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Close,
+                                                        contentDescription = "Закрыть временный чат",
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                } else {
+                                                    GhostIcon(
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
                                             }
+                                        }
+                                        if (useHeaderIconPills) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = headerPillColor,
+                                                border = headerPillBorder,
+                                                modifier = Modifier.padding(end = 4.dp).size(40.dp)
+                                            ) { ghostBtn() }
+                                        } else {
+                                            ghostBtn()
                                         }
                                     }
 
@@ -1584,6 +1661,8 @@ fun ChatScreen(
                                                         isGuestMode = uiState.isGuestMode,
                                                         savedAccounts = uiState.savedAccounts,
                                                         activeAccountId = uiState.activeAccountId,
+                                                        activeAvatarUrl = uiState.accountAvatarUrl,
+                                                        imageLoader = authenticatedImageLoader,
                                                         hoveredItemIndex = hoveredAccountItemIndex,
                                                         onSwitchAccount = { accountId ->
                                                             NimbusHaptics.confirm(context)
@@ -2296,6 +2375,8 @@ private fun QuickAccountSwitcherPopover(
     isGuestMode: Boolean,
     savedAccounts: List<SavedAccount>,
     activeAccountId: String?,
+    activeAvatarUrl: String? = null,
+    imageLoader: ImageLoader? = null,
     hoveredItemIndex: Int? = null,
     onSwitchAccount: (String) -> Unit,
     onRemoveAccount: (String) -> Unit,
@@ -2368,6 +2449,10 @@ private fun QuickAccountSwitcherPopover(
                                 },
                                 modifier = Modifier.size(30.dp)
                             ) {
+                                val accContext = LocalContext.current
+                                val resolvedAvatarUrl = acc.avatarUrl.ifBlank {
+                                    if (isActive) activeAvatarUrl.orEmpty() else ""
+                                }
                                 Box(contentAlignment = Alignment.Center) {
                                     val letter = acc.label.trim().firstOrNull()?.uppercaseChar()
                                     if (letter != null) {
@@ -2386,6 +2471,18 @@ private fun QuickAccountSwitcherPopover(
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    if (resolvedAvatarUrl.isNotBlank() && imageLoader != null) {
+                                        AsyncImage(
+                                            model = ImageRequest.Builder(accContext)
+                                                .data(resolvedAvatarUrl)
+                                                .crossfade(true)
+                                                .build(),
+                                            imageLoader = imageLoader,
+                                            contentDescription = acc.label,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     }
                                 }
@@ -3147,6 +3244,8 @@ private fun AssistantMessageBlock(
     onSelectElicitation: (String) -> Unit,
     onQuoteText: (String) -> Unit,
     onRegenerate: () -> Unit,
+    isSpeakingMessage: Boolean = false,
+    onToggleSpeak: () -> Unit = {},
     onReplyToMessage: (ChatMessage) -> Unit,
     onCopied: () -> Unit
 ) {
@@ -3413,6 +3512,21 @@ private fun AssistantMessageBlock(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                }
+
+                IconButton(
+                    onClick = {
+                        NimbusHaptics.tick(context)
+                        onToggleSpeak()
+                    },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isSpeakingMessage) Icons.Rounded.StopCircle else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = if (isSpeakingMessage) "Остановить озвучку" else "Озвучить",
+                        tint = if (isSpeakingMessage) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
 
                 IconButton(
@@ -4384,6 +4498,7 @@ private fun ChatNavigationDrawerContent(
     onOpenLibrary: () -> Unit,
     onOpenVideos: () -> Unit,
     onOpenAgent: () -> Unit = {},
+    onOpenLiveBeta: () -> Unit = {},
     onOpenScheduled: () -> Unit = {},
     onOpenNotebooks: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
@@ -4508,6 +4623,11 @@ private fun ChatNavigationDrawerContent(
                     icon = Icons.Rounded.SmartToy,
                     label = "Agent",
                     onClick = onOpenAgent
+                )
+                DrawerMenuItem(
+                    icon = Icons.Rounded.Videocam,
+                    label = "Live Beta",
+                    onClick = onOpenLiveBeta
                 )
                 DrawerMenuItem(
                     icon = Icons.Rounded.Apps,
