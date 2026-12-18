@@ -3086,7 +3086,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     if (!chunk.cid.isNullOrBlank()) helperCid = chunk.cid
                 }
             } finally {
-                helperCid?.let { cid -> runCatching { deleteConversation(cid) } }
+                helperCid?.let { cid -> runCatching { deleteChat(cid) } }
             }
             Unit
         }
