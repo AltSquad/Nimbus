@@ -228,12 +228,12 @@ class ShizukuBridge(context: Context) {
         ).getOrNull().orEmpty()
         if (!xml.contains("<node")) return@withContext null
 
-        val nodeRegex = Regex("""<node\b[^>]*>""")
-        val attrText = Regex("""\btext="([^"]+)"""")
-        val attrDesc = Regex("""\bcontent-desc="([^"]+)"""")
-        val attrClickable = Regex("""\bclickable="true"""")
-        val attrBounds = Regex("""\bbounds="\[(\d+),(\d+)]\[(\d+),(\d+)]"""")
-        val attrClass = Regex("""\bclass="[^"]*\.([^."]+)"""")
+        val nodeRegex = Regex("<node\\b[^>]*>")
+        val attrText = Regex("\\btext=\"([^\"]+)\"")
+        val attrDesc = Regex("\\bcontent-desc=\"([^\"]+)\"")
+        val attrClickable = Regex("\\bclickable=\"true\"")
+        val attrBounds = Regex("\\bbounds=\"\\[(\\d+),(\\d+)]\\[(\\d+),(\\d+)]\"")
+        val attrClass = Regex("\\bclass=\"[^\"]*\\.([^.\"]+)\"")
 
         val lines = mutableListOf<String>()
         val seen = HashSet<String>()
@@ -241,7 +241,7 @@ class ShizukuBridge(context: Context) {
             val node = m.value
             val label = (attrText.find(node)?.groupValues?.get(1)
                 ?: attrDesc.find(node)?.groupValues?.get(1))
-                ?.replace("&quot;", """)
+                ?.replace("&quot;", "\"")
                 ?.replace("&amp;", "&")
                 ?.replace("\n", " ")
                 ?.trim()
