@@ -149,21 +149,70 @@ class LocalTtsController(context: Context) {
             "(?:^|\\s)(?:adb\\s+shell|settings\\s+|monkey\\s+|am\\s+|pm\\s+|cmd\\s+|svc\\s+|dumpsys\\s+|input\\s+|getprop|setprop|wm\\s+|su\\s+)|[;|&$]|--[a-zA-Z]|/[a-z]+/",
             RegexOption.IGNORE_CASE
         )
-        return raw
+        var text = raw
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            // Internal tags, citations, Shizuku blocks
             .replace(Regex("<<<NIMBUS_SHIZUKU>>>[\\s\\S]*?<<<END_NIMBUS_SHIZUKU>>>", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("[ \\t]*\\[\\s*cite(?:_start|_end|\\s*:\\s*[^\\]]+)\\s*]", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\[\\[SHIZUKU:[\\s\\S]*?]]", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\[Вывод Shizuku ADB][\\s\\S]*", RegexOption.IGNORE_CASE), " ")
+            // Fenced code blocks and display math
             .replace(Regex("```[\\s\\S]*?```"), " ")
-            .replace(Regex("`([^`]+)`")) { m ->
+            .replace(Regex("\\$\\$[\\s\\S]*?\\$\\$"), " ")
+            // Inline code: keep short readable words, drop shell commands/long snippets
+            .replace(Regex("`([^`\\n]+)`")) { m ->
                 val inner = m.groupValues[1].trim()
                 if (shellTokenRegex.containsMatchIn(inner) || inner.length > 36) " " else inner
             }
+            // Markdown images and links
+            .replace(Regex("!\\[([^\\]]*)]\\([^)]+\\)"), " ")
             .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
-            .replace(Regex("https?://\\S+"), "")
-            .replace(Regex("[*_~#>]+"), " ")
+            .replace(Regex("\\[([^\\]]+)]\\[[^\\]]*]"), "$1")
+            .replace(Regex("(?m)^\\s*\\[[^\\]]+]:\\s*\\S+.*$"), " ")
+            .replace(Regex("https?://\\S+"), " ")
+            // HTML tags and entities
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", " и ")
+            .replace("&quot;", " ")
+            .replace("&lt;", " ")
+            .replace("&gt;", " ")
+            // Markdown tables and horizontal rules
+            .replace(Regex("(?m)^\\s*\\|?\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)*\\|?\\s*$"), " ")
+            .replace(Regex("(?m)^\\s*([-*_]\\s*){3,}$"), " ")
+            .replace("|", ", ")
+            // Headings & blockquotes -> add natural pause
+            .replace(Regex("(?m)^\\s*#{1,6}\\s+(.+?)\\s*#*$")) { m ->
+                val h = m.groupValues[1].trim()
+                if (h.isEmpty()) "" else if (h.last() in ".!?…:") "$h\n" else "$h.\n"
+            }
+            .replace(Regex("(?m)^\\s*>+\\s*"), "")
+            // Bullet and task list prefixes
+            .replace(Regex("(?m)^\\s*[-*•+]\\s+\\[[ xX]]\\s+"), "")
+            .replace(Regex("(?m)^\\s*[-*•+]\\s+"), "")
+            // Bold / italic / strikethrough wrappers & escaped markdown chars
+            .replace(Regex("\\*\\*([^*\\n]+)\\*\\*"), "$1")
+            .replace(Regex("__([^_\\n]+)__"), "$1")
+            .replace(Regex("~~([^~\\n]+)~~"), "$1")
+            .replace(Regex("\\*([^*\\n]+)\\*"), "$1")
+            .replace(Regex("(?<!\\w)_([^_\\n]+)_(?!\\w)"), "$1")
+            .replace(Regex("\\\\([\\*_~#\\[\\]()>`|\\-])"), "$1")
+            // Text emoticons like :3, :<, :), :(, :D, :P, ;), ^_^, >_<
+            .replace(Regex("(^|\\s)(?:[:;=8][-^]?[)D(\\/\\[\\]<>3pP*]|\\^_\\^|>_<|T_T|xD|XD)(?=$|\\s|[.,!?])"), "$1")
+            // Stray markdown/formatting symbols
+            .replace(Regex("[*_~#`\\[\\]{}<>\\\\]+"), " ")
+
+        // Turn line breaks into natural speech pauses so paragraphs and list items don't glue together
+        text = text
+            .replace(Regex("([^.!?…:,;\n])\\n+"), "$1. ")
+            .replace(Regex("\\n+"), " ")
+            .replace(Regex("\\s+([.,!?;:])"), "$1")
+            .replace(Regex("([.,!?;:])\\s*\\."), "$1")
             .replace(Regex("\\s+"), " ")
             .trim()
             .take(1800)
+
+        return text
     }
 }

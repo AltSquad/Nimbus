@@ -211,28 +211,26 @@ class ShizukuBridge(context: Context) {
         val stamp = System.currentTimeMillis()
         val dir = sharedShellCacheDir()
         val mp4File = File(dir, "action_$stamp.mp4")
-        val outFile = File(dir, "action_$stamp.txt")
         val mp4Path = mp4File.absolutePath.replace("'", "'\\''")
-        val outPath = outFile.absolutePath.replace("'", "'\\''")
         val settleSec = (postSettleMs.coerceIn(350L, 2000L) / 1000.0)
+        // IMPORTANT: never redirect $command stdout/stderr directly to a FUSE/app_data file!
+        // Android cmd services (input, pm, am, package, activity) pass stdout/stderr FDs to
+        // system_server over Binder, and SELinux rejects FUSE FDs with Failed transaction.
+        // Piping through `| cat` keeps the FD as shell:fifo_file (pipefs), which system_server accepts.
         val wrapped = buildString {
-            append("screenrecord ${sizeArg}--bit-rate 500000 --time-limit 4 '$mp4Path' >/dev/null 2>&1 & ")
+            append("screenrecord ${sizeArg}--bit-rate 500000 --time-limit 4 '$mp4Path' </dev/null >/dev/null 2>&1 & ")
             append("REC_PID=$!; ")
             append("sleep 0.15; ")
-            append("( $command ) >'$outPath' 2>&1; ")
+            append("( $command ) </dev/null 2>&1 | cat; ")
             append("sleep $settleSec; ")
             append("kill -INT \$REC_PID 2>/dev/null; ")
-            append("wait \$REC_PID 2>/dev/null; ")
-            append("cat '$outPath' 2>/dev/null")
+            append("wait \$REC_PID 2>/dev/null")
         }
         try {
             val res = runShell(wrapped, timeoutSeconds = timeoutSeconds)
-            val textOut = when {
-                outFile.exists() && outFile.length() > 0L ->
-                    runCatching { outFile.readText() }.getOrDefault("").ifBlank { "(пустой вывод)" }
-                else ->
-                    res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }
-            }
+            val textOut = res.getOrElse { err ->
+                "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}"
+            }.ifBlank { "(пустой вывод)" }
             val mp4Bytes = if (mp4File.exists() && mp4File.length() in 2048L..(2L * 1024L * 1024L)) {
                 runCatching { mp4File.readBytes() }.getOrNull()
             } else {
@@ -256,7 +254,6 @@ class ShizukuBridge(context: Context) {
             }
         } finally {
             runCatching { mp4File.delete() }
-            runCatching { outFile.delete() }
         }
     }
 
