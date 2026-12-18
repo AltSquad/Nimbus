@@ -152,6 +152,14 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
         super.onBackPressed()
     }
 
+    override fun onCloseSystemDialogs() {
+        if (minimizedTouchRect != null) {
+            // Keep the floating 3D star alive when exiting apps via Home/Recents swipe
+            return
+        }
+        super.onCloseSystemDialogs()
+    }
+
     private fun updateMinimizedWindowFocusability(isMinimized: Boolean) {
         val win = window?.window ?: return
         runCatching {
