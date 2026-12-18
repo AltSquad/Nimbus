@@ -97,6 +97,7 @@ import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.rounded.Add
@@ -250,6 +251,8 @@ fun GeminiComposer(
     mapsEnabled: Boolean = false,
     personalIntelligenceEnabled: Boolean = true,
     onTogglePersonalIntelligence: (Boolean) -> Unit = {},
+    shizukuAiEnabled: Boolean = false,
+    onToggleShizukuAi: (Boolean) -> Unit = {},
     hasProSubscription: Boolean = false,
     isTaskMode: Boolean,
     onSetTaskMode: (Boolean) -> Unit,
@@ -492,6 +495,8 @@ fun GeminiComposer(
                 selectedToolMode = selectedToolMode,
                 personalIntelligenceEnabled = personalIntelligenceEnabled,
                 onTogglePersonalIntelligence = onTogglePersonalIntelligence,
+                shizukuAiEnabled = shizukuAiEnabled,
+                onToggleShizukuAi = onToggleShizukuAi,
                 onPickPhotos = {
                     showAttachSheet = false
                     onPickPhotos()
@@ -1181,6 +1186,8 @@ fun NimbusAttachSheetContent(
     selectedToolMode: Int?,
     personalIntelligenceEnabled: Boolean = true,
     onTogglePersonalIntelligence: (Boolean) -> Unit = {},
+    shizukuAiEnabled: Boolean = false,
+    onToggleShizukuAi: (Boolean) -> Unit = {},
     onPickPhotos: () -> Unit,
     onTakePhoto: () -> Unit,
     onPickFiles: () -> Unit,
@@ -1378,6 +1385,57 @@ fun NimbusAttachSheetContent(
                 Switch(
                     checked = personalIntelligenceEnabled,
                     onCheckedChange = onTogglePersonalIntelligence
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { onToggleShizukuAi(!shizukuAiEnabled) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Terminal,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Команды Shizuku",
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest
+                        ) {
+                            Text(
+                                text = "ADB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Выполнять ADB/shell-команды на устройстве",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = shizukuAiEnabled,
+                    onCheckedChange = onToggleShizukuAi
                 )
             }
         }

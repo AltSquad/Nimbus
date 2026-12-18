@@ -234,6 +234,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         voiceLanguage = settings.voiceLanguage,
                         ttsVoiceName = settings.ttsVoiceName,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
+                        initialShizukuAi = settings.shizukuAiEnabled,
                         mapsEnabled = settings.mapsEnabled,
                         applyImePadding = true,
                         onMinimizedTouchBoundsChanged = { rect ->
