@@ -942,7 +942,7 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 26L)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 16L)
                             val outText = recorded.output.take(4000)
                             val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
                                 withContext(Dispatchers.IO) {
@@ -1079,16 +1079,20 @@ fun AssistantOverlayContent(
                     }
                 }
 
+                val screenRes = if (shizukuReady) shizukuBridge.getScreenResolution() else null
+                val resLine = screenRes?.let { (w, h) ->
+                    " Реальное разрешение экрана: ${w}x${h} (используй координаты именно в этом разрешении для input tap/swipe, т.к. скриншот и видео уменьшены)."
+                }.orEmpty()
                 val audioPromptText = if (shizukuReady) {
                     buildString {
                         appendLine("<<<NIMBUS_SHIZUKU>>>")
-                        appendLine("Важно: ты видишь текущий экран Android-телефона (прикреплён скриншот), а на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell). Если пользователь просит выполнить действие на устройстве (открыть приложение, нажать на элемент, пролистать, изменить яркость/громкость/Wi-Fi/Bluetooth, проверить экран и т.д.), не отказывай — выведи на отдельной строке текстовый тег [[SHIZUKU:команда]] без префикса adb shell (например monkey -p <package> -c android.intent.category.LAUNCHER 1, input tap X Y, input swipe, settings put ...). Во время выполнения команды клиент запишет видео с экрана и отправит его тебе вместе с выводом, чтобы ты увидел результат и при необходимости выполнил следующий шаг.")
+                        appendLine("Важно: ты видишь текущий экран Android-телефона (прикреплён скриншот), а на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell).$resLine Если пользователь просит выполнить действие на устройстве, не отказывай — выведи на отдельной строке [[SHIZUKU:команда]] без префикса adb shell. Правила: 1) Для поиска сторонних приложений используй pm list packages -3 | grep -i <имя> (НЕ вызывай pm list packages без -3, иначе возможна ошибка Binder-транзакции). 2) Для запуска используй monkey -p <package> -c android.intent.category.LAUNCHER 1. 3) Для точных нажатий при сомнении сначала сделай uiautomator dump /sdcard/ui.xml && grep -oE '(text|content-desc)=\"[^\"]+\"[^>]*bounds=\"\\[[^]]+]\"' /sdcard/ui.xml. 4) Объединяй последовательные действия через && в одну команду, чтобы не тратить лишние ходы. 5) Во время выполнения клиент запишет короткое видео экрана и пришлёт тебе. 6) Никогда не пиши теги [cite: ...] в ответе.")
                         appendLine("<<<END_NIMBUS_SHIZUKU>>>")
                         appendLine()
                         append("Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке.")
                     }
                 } else {
-                    "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке."
+                    "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке (без тегов [cite: ...])."
                 }
                 var receivedText = false
                 var finalResponseText = ""
@@ -1160,7 +1164,7 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 26L)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 16L)
                             val outText = recorded.output.take(4000)
                             val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
                                 withContext(Dispatchers.IO) {

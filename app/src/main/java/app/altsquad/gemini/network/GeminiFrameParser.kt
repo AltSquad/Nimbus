@@ -61,6 +61,10 @@ internal object GeminiFrameParser {
         "<Immersive\\b[^>]*?/?>",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
+    private val CITE_TAG_REGEX = Regex(
+        "[ \\t]*\\[\\s*cite(?:_start|_end|\\s*:\\s*[^\\]]+)\\s*]",
+        RegexOption.IGNORE_CASE
+    )
     private val EXCESS_NEWLINES_REGEX = Regex("\\n{3,}")
     private val CODE_FENCE_REGEX = Regex(
         "```([a-zA-Z0-9_+\\-#.]*)\\s*\\n([\\s\\S]*?)\\n```"
@@ -986,6 +990,7 @@ internal object GeminiFrameParser {
             .replace("\\]", "]")
             .replace("\\(", "(")
             .replace("\\)", ")")
+        text = CITE_TAG_REGEX.replace(text, "")
         text = collapseDuplicateLinks(text)
         text = EXCESS_NEWLINES_REGEX.replace(text, "\n\n")
         return text.trim()
