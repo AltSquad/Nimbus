@@ -2330,7 +2330,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     } else {
                         msg.taskSteps.map { it.copy(isRunning = false) }
                     }
-                    val shizukuRegex = Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE)
+                    val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
                     val shizukuMatches = if (stateSnapshot.settings.shizukuAiEnabled) {
                         val textWithoutCode = msg.text
                             .replace(Regex("""```[\s\S]*?```"""), "")

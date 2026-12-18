@@ -892,7 +892,7 @@ fun AssistantOverlayContent(
 
                     if (chunk.isComplete) {
                         NimbusHaptics.responseComplete(context)
-                        val shizukuRegex = Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE)
+                        val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
                         val textNoCode = chunk.text
                             .replace(Regex("""```[\s\S]*?```"""), "")
                             .replace(Regex("""`[^`\n]+`"""), "")
