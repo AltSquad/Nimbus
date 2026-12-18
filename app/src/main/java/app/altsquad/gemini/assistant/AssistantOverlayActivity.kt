@@ -15,6 +15,7 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -1246,8 +1247,10 @@ fun AssistantOverlayContent(
     val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
 
     if (isMinimizedToStar) {
-        BackHandler(enabled = true) {
-            // Do not close the floating 3D star on Back gesture; drag it onto the bottom X to dismiss
+        if (LocalOnBackPressedDispatcherOwner.current != null) {
+            BackHandler(enabled = true) {
+                // Do not close the floating 3D star on Back gesture; drag it onto the bottom X to dismiss
+            }
         }
 
         val touchInsetPx = with(density) { 10.dp.toPx() }
