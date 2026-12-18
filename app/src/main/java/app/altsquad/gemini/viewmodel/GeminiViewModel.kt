@@ -2185,7 +2185,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     ?: 0
 
                 if (stateSnapshot.settings.shizukuAiEnabled && !shizukuInstructionSynced) {
-                    syncShizukuSavedInstruction(enabled = true)
+                    ensureShizukuSavedInstructionSynced(enabled = true)
                 }
 
                 webClient.streamGenerate(
@@ -2332,7 +2332,20 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     val shizukuRegex = Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE)
                     val shizukuMatches = if (stateSnapshot.settings.shizukuAiEnabled) {
-                        shizukuRegex.findAll(msg.text).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
+                        val textWithoutCode = msg.text
+                            .replace(Regex("""```[\s\S]*?```"""), "")
+                            .replace(Regex("""`[^`\n]+`"""), "")
+                        shizukuRegex.findAll(textWithoutCode)
+                            .map { it.groupValues[1].trim() }
+                            .filter { cmd ->
+                                cmd.isNotEmpty() &&
+                                    cmd != "..." &&
+                                    !cmd.equals("команда", ignoreCase = true) &&
+                                    !cmd.equals("<команда>", ignoreCase = true) &&
+                                    !cmd.equals("command", ignoreCase = true) &&
+                                    !cmd.equals("<command>", ignoreCase = true)
+                            }
+                            .toList()
                     } else {
                         emptyList()
                     }
@@ -2811,6 +2824,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         updateSettings { it.copy(personalIntelligenceEnabled = enabled) }
     }
 
+    fun setShizukuAiEnabled(enabled: Boolean) {
+        updateSettings { it.copy(shizukuAiEnabled = enabled) }
+    }
+
     fun setAvatarLimitRingMode(mode: AvatarLimitRingMode) {
         updateSettings { it.copy(avatarLimitRingMode = mode) }
     }
@@ -2956,31 +2973,38 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun syncShizukuSavedInstruction(enabled: Boolean) {
         viewModelScope.launch {
-            val existing = webClient.fetchSavedInfo().getOrNull() ?: return@launch
-            val matching = existing.filter {
-                it.text.contains("[[SHIZUKU:", ignoreCase = true) ||
-                    it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
-            }
-            if (enabled) {
-                if (matching.isEmpty()) {
-                    webClient.addSavedInfo(SHIZUKU_SAVED_INSTRUCTION)
-                }
-            } else {
-                matching.forEach { item ->
-                    webClient.deleteSavedInfo(item.id)
-                }
-            }
-            shizukuInstructionSynced = true
+            ensureShizukuSavedInstructionSynced(enabled)
         }
+    }
+
+    private suspend fun ensureShizukuSavedInstructionSynced(enabled: Boolean) {
+        val existing = webClient.fetchSavedInfo().getOrNull() ?: return
+        val matching = existing.filter {
+            it.text.contains("[[SHIZUKU:", ignoreCase = true) ||
+                it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
+        }
+        if (enabled) {
+            val hasLatest = matching.any { it.text.trim() == SHIZUKU_SAVED_INSTRUCTION.trim() }
+            if (!hasLatest) {
+                matching.forEach { item -> webClient.deleteSavedInfo(item.id) }
+                webClient.addSavedInfo(SHIZUKU_SAVED_INSTRUCTION)
+            }
+        } else {
+            matching.forEach { item ->
+                webClient.deleteSavedInfo(item.id)
+            }
+        }
+        shizukuInstructionSynced = true
     }
 
     companion object {
         private const val ROTATE_INTERVAL_MS = 10L * 60L * 1000L
         private const val SHIZUKU_SAVED_INSTRUCTION =
-            "На Android-устройстве пользователя в клиенте Nimbus подключён Shizuku (ADB shell). " +
-                "Если пользователь просит выполнить действие на телефоне или получить системные данные через ADB/shell, " +
-                "напиши в ответе тег [[SHIZUKU:команда]] (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:am start -a android.settings.SETTINGS]]). " +
-                "Можно указать несколько тегов. После выполнения клиент автоматически пришлёт вывод stdout/stderr, чтобы ты продолжил ответ."
+            "Важная возможность клиента Nimbus: на Android-устройстве пользователя подключён Shizuku (ADB shell). " +
+                "Никогда не отвечай, что у тебя нет доступа к ADB или телефону. " +
+                "Когда пользователь просит выполнить действие на телефоне (открыть настройки/приложение, переключить функцию, прочитать батарею/пакеты/свойства и т.д.), " +
+                "выведи на отдельной строке тег [[SHIZUKU:команда]] без префикса adb shell (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:am start -a android.settings.SETTINGS]]). " +
+                "Клиент автоматически выполнит команду через Shizuku и пришлёт stdout/stderr для продолжения ответа."
     }
 
     fun loadSavedInfo() {
@@ -3110,7 +3134,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun executeShizukuCommandForAi(command: String) {
-        val cleanCmd = command.removePrefix("SHIZUKU:").trim()
+        val cleanCmd = command
+            .removePrefix("SHIZUKU:")
+            .trim()
+            .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
+            .trim()
         if (cleanCmd.isEmpty()) return
         viewModelScope.launch {
             showSnackbar("Shizuku: выполняю команду...")

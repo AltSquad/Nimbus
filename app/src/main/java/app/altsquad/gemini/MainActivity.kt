@@ -197,7 +197,8 @@ class MainActivity : ComponentActivity() {
                                     onRefreshLibrary = { viewModel.refreshLibrary(silent = false) },
                                     onAttachDriveFile = viewModel::attachGoogleDriveFile,
                                     onWebViewLibraryCaptured = viewModel::onWebViewLibraryCaptured,
-                                    onTogglePersonalIntelligence = viewModel::setPersonalIntelligenceEnabled
+                                    onTogglePersonalIntelligence = viewModel::setPersonalIntelligenceEnabled,
+                                    onToggleShizukuAi = viewModel::setShizukuAiEnabled
                                 )
                             }
 

@@ -153,6 +153,7 @@ import app.altsquad.gemini.ui.theme.GeminiTheme
 import app.altsquad.gemini.ui.theme.ThemeMode
 import app.altsquad.gemini.ui.components.Hero3DBadge
 import app.altsquad.gemini.voice.LocalTtsController
+import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.voice.VoiceInputController
 import coil.compose.AsyncImage
 import kotlin.math.roundToInt
@@ -255,6 +256,7 @@ class AssistantOverlayActivity : ComponentActivity() {
                     voiceLanguage = settings.voiceLanguage,
                     ttsVoiceName = settings.ttsVoiceName,
                     initialPersonalAi = settings.personalIntelligenceEnabled,
+                    initialShizukuAi = settings.shizukuAiEnabled,
                     mapsEnabled = settings.mapsEnabled,
                     onRequestMicPermission = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onRequestMediaPermission = {
@@ -651,6 +653,7 @@ fun AssistantOverlayContent(
     voiceLanguage: String,
     ttsVoiceName: String = "",
     initialPersonalAi: Boolean,
+    initialShizukuAi: Boolean = false,
     mapsEnabled: Boolean = false,
     applyImePadding: Boolean = true,
     onMinimizedTouchBoundsChanged: (android.graphics.Rect?) -> Unit = {},
@@ -686,6 +689,12 @@ fun AssistantOverlayContent(
     var inputText by remember(showTrigger) { mutableStateOf("") }
     var selectedToolMode by remember(showTrigger) { mutableStateOf<Int?>(null) }
     var personalAiEnabled by remember(showTrigger) { mutableStateOf(initialPersonalAi) }
+    var shizukuAiEnabled by remember(showTrigger) { mutableStateOf(initialShizukuAi) }
+    val shizukuBridge = remember(context) { ShizukuBridge(context.applicationContext) }
+    DisposableEffect(shizukuBridge) {
+        shizukuBridge.attach()
+        onDispose { shizukuBridge.detach() }
+    }
     var showAttachSheet by remember(showTrigger) { mutableStateOf(false) }
     var attachScreenToNext by remember(showTrigger) { mutableStateOf(false) }
     var attachedMediaUris by remember(showTrigger) { mutableStateOf<List<Uri>>(emptyList()) }
@@ -883,7 +892,48 @@ fun AssistantOverlayContent(
 
                     if (chunk.isComplete) {
                         NimbusHaptics.responseComplete(context)
-                        if (speakNextReply && chunk.text.isNotBlank()) {
+                        val shizukuRegex = Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE)
+                        val textNoCode = chunk.text
+                            .replace(Regex("""```[\s\S]*?```"""), "")
+                            .replace(Regex("""`[^`\n]+`"""), "")
+                        val shizukuCmds = if (shizukuAiEnabled) {
+                            shizukuRegex.findAll(textNoCode)
+                                .map { it.groupValues[1].trim() }
+                                .filter { cmd ->
+                                    cmd.isNotEmpty() &&
+                                        cmd != "..." &&
+                                        !cmd.equals("команда", ignoreCase = true) &&
+                                        !cmd.equals("command", ignoreCase = true)
+                                }
+                                .toList()
+                        } else emptyList()
+                        if (shizukuCmds.isNotEmpty()) {
+                            val combinedCmd = shizukuCmds.joinToString(" && ")
+                                .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
+                                .trim()
+                            val cleanReply = chunk.text.replace(shizukuRegex, "").trim()
+                            turns = turns.map { t ->
+                                if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                            }
+                            scope.launch {
+                                val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
+                                val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
+                                submitInlinePrompt(
+                                    rawPrompt = buildString {
+                                        appendLine("[Вывод Shizuku ADB]")
+                                        appendLine("Команда: `$combinedCmd`")
+                                        appendLine("Результат:")
+                                        appendLine("```")
+                                        appendLine(outText)
+                                        appendLine("```")
+                                        append("Продолжи ответ пользователю с учётом этого результата.")
+                                    },
+                                    includeScreenshot = false,
+                                    mediaUrisSnapshot = emptyList(),
+                                    speakReply = speakNextReply
+                                )
+                            }
+                        } else if (speakNextReply && chunk.text.isNotBlank()) {
                             speakNextReply = false
                             ttsController.speakWithGeminiOrLocal(chunk.text, preferredVoiceName = ttsVoiceName, languageTag = voiceLanguage, webClient = webClient)
                         }
@@ -1482,11 +1532,39 @@ fun AssistantOverlayContent(
             visible = showAttachSheet,
             selectedToolMode = selectedToolMode,
             personalAiEnabled = personalAiEnabled,
+            shizukuAiEnabled = shizukuAiEnabled,
             mapsEnabled = mapsEnabled,
             modifier = Modifier.align(Alignment.BottomCenter),
             onTogglePersonalIntelligence = { enabled ->
                 personalAiEnabled = enabled
                 NimbusHaptics.toggle(context, enabled)
+            },
+            onToggleShizukuAi = { enabled ->
+                shizukuAiEnabled = enabled
+                NimbusHaptics.toggle(context, enabled)
+                scope.launch {
+                    val store = app.altsquad.gemini.data.LocalChatStore(context.applicationContext)
+                    val cur = store.loadSettings()
+                    store.saveSettings(cur.copy(shizukuAiEnabled = enabled))
+                    val existing = webClient.fetchSavedInfo().getOrNull() ?: return@launch
+                    val matching = existing.filter {
+                        it.text.contains("[[SHIZUKU:", ignoreCase = true) ||
+                            it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
+                    }
+                    if (enabled) {
+                        if (matching.isEmpty()) {
+                            webClient.addSavedInfo(
+                                "Важная возможность клиента Nimbus: на Android-устройстве пользователя подключён Shizuku (ADB shell). " +
+                                    "Никогда не отвечай, что у тебя нет доступа к ADB или телефону. " +
+                                    "Когда пользователь просит выполнить действие на телефоне (открыть настройки/приложение, переключить функцию, прочитать батарею/пакеты/свойства и т.д.), " +
+                                    "выведи на отдельной строке тег [[SHIZUKU:команда]] без префикса adb shell (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:am start -a android.settings.SETTINGS]]). " +
+                                    "Клиент автоматически выполнит команду через Shizuku и пришлёт stdout/stderr для продолжения ответа."
+                            )
+                        }
+                    } else {
+                        matching.forEach { webClient.deleteSavedInfo(it.id) }
+                    }
+                }
             },
             onLaunchAction = { action ->
                 showAttachSheet = false
@@ -2229,9 +2307,11 @@ private fun OverlayAttachSheet(
     visible: Boolean,
     selectedToolMode: Int?,
     personalAiEnabled: Boolean,
+    shizukuAiEnabled: Boolean = false,
     mapsEnabled: Boolean,
     modifier: Modifier = Modifier,
     onTogglePersonalIntelligence: (Boolean) -> Unit,
+    onToggleShizukuAi: (Boolean) -> Unit = {},
     onLaunchAction: (String) -> Unit,
     onSelectTool: (Int) -> Unit
 ) {
@@ -2282,6 +2362,8 @@ private fun OverlayAttachSheet(
                     selectedToolMode = selectedToolMode,
                     personalIntelligenceEnabled = personalAiEnabled,
                     onTogglePersonalIntelligence = onTogglePersonalIntelligence,
+                    shizukuAiEnabled = shizukuAiEnabled,
+                    onToggleShizukuAi = onToggleShizukuAi,
                     onPickPhotos = { onLaunchAction("pick_photos") },
                     onTakePhoto = { onLaunchAction("take_photo") },
                     onPickFiles = { onLaunchAction("pick_files") },

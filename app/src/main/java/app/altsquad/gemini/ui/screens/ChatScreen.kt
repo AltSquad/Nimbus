@@ -376,6 +376,7 @@ fun ChatScreen(
     onOpenAgent: () -> Unit = {},
     onToggleSpeakMessage: (String, String) -> Unit = { _, _ -> },
     onExecuteShizukuCommand: (String) -> Unit = {},
+    onToggleShizukuAi: (Boolean) -> Unit = {},
     onSnackbarShown: () -> Unit,
     onTogglePinChat: (String) -> Unit = {},
     onRenameChat: (String, String) -> Unit = { _, _ -> },
@@ -1123,9 +1124,13 @@ fun ChatScreen(
                                             onApprovalDecision = { allow ->
                                                 if (allow) NimbusHaptics.confirm(context) else NimbusHaptics.warning(context)
                                                 val cmd = message.approvalCommand
-                                                if (cmd != null && cmd.startsWith("SHIZUKU: ")) {
+                                                val isShizukuCmd = cmd != null && (
+                                                    cmd.startsWith("SHIZUKU: ") ||
+                                                        (uiState.settings.shizukuAiEnabled && cmd.trim().startsWith("adb shell ", ignoreCase = true))
+                                                    )
+                                                if (isShizukuCmd && cmd != null) {
                                                     if (allow) {
-                                                        onExecuteShizukuCommand(cmd.removePrefix("SHIZUKU: "))
+                                                        onExecuteShizukuCommand(cmd)
                                                     } else {
                                                         onSendMessage("Не разрешать выполнение команды Shizuku")
                                                     }
@@ -1951,6 +1956,8 @@ fun ChatScreen(
                         },
                         personalIntelligenceEnabled = uiState.settings.personalIntelligenceEnabled,
                         onTogglePersonalIntelligence = onTogglePersonalIntelligence,
+                        shizukuAiEnabled = uiState.settings.shizukuAiEnabled,
+                        onToggleShizukuAi = onToggleShizukuAi,
                         hasProSubscription = uiState.hasProSubscription,
                         isTaskMode = effectiveTaskMode,
                         onSetTaskMode = onSetTaskMode,
