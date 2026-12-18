@@ -62,7 +62,9 @@ fun Hero3DBadge(
     isActiveSpin: Boolean = false,
     enableSquishPhysics: Boolean = modelAssetPath.contains("gemini_star"),
     canvasScale: Float = 1f,
-    onTap: (() -> Unit)? = null
+    onTap: (() -> Unit)? = null,
+    onDoubleTap: (() -> Unit)? = null,
+    onDragMove: ((dx: Float, dy: Float) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -93,6 +95,8 @@ fun Hero3DBadge(
             )
             setActiveSpin(isActiveSpin)
             setOnTapListener(onTap)
+            setOnDoubleTapListener(onDoubleTap)
+            setOnDragMoveListener(onDragMove)
         }
     }
 
@@ -128,6 +132,8 @@ fun Hero3DBadge(
                 )
                 view.setActiveSpin(isActiveSpin)
                 view.setOnTapListener(onTap)
+                view.setOnDoubleTapListener(onDoubleTap)
+                view.setOnDragMoveListener(onDragMove)
             }
         )
     }
@@ -153,13 +159,25 @@ private class Hero3DTextureView(
         canvasScale = canvasScale
     )
     private var onTapCallback: (() -> Unit)? = null
+    private var onDoubleTapCallback: (() -> Unit)? = null
+    private var onDragMoveCallback: ((dx: Float, dy: Float) -> Unit)? = null
     private var downX = 0f
     private var downY = 0f
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var lastRawX = 0f
+    private var lastRawY = 0f
+    private var dragPullX = 0f
+    private var dragPullY = 0f
     private var downTimeNs = 0L
     private var maxMoveSq = 0f
     private var dragMode = DragMode.NONE
     private var lastStretchTension = 0f
     private var spinAccumDeg = 0f
+    private var lastTapTimeNs = 0L
+    private var lastTapRawX = 0f
+    private var lastTapRawY = 0f
+    private var pendingSingleTapRunnable: Runnable? = null
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val tiltSensor: Sensor? =
@@ -198,6 +216,14 @@ private class Hero3DTextureView(
         onTapCallback = callback
     }
 
+    fun setOnDoubleTapListener(callback: (() -> Unit)?) {
+        onDoubleTapCallback = callback
+    }
+
+    fun setOnDragMoveListener(callback: ((dx: Float, dy: Float) -> Unit)?) {
+        onDragMoveCallback = callback
+    }
+
     fun startInteractiveSession() {
         isSessionActive = true
         val activeThread = renderThread
@@ -213,12 +239,16 @@ private class Hero3DTextureView(
     }
 
     fun pauseInteractiveSession() {
+        pendingSingleTapRunnable?.let { removeCallbacks(it) }
+        pendingSingleTapRunnable = null
         unregisterTiltSensor()
         isSessionActive = false
         renderThread?.setPaused(true)
     }
 
     fun releaseResources() {
+        pendingSingleTapRunnable?.let { removeCallbacks(it) }
+        pendingSingleTapRunnable = null
         unregisterTiltSensor()
         stopRenderThread()
     }
@@ -307,6 +337,12 @@ private class Hero3DTextureView(
                 spinAccumDeg = 0f
                 downX = event.x
                 downY = event.y
+                downRawX = event.rawX
+                downRawY = event.rawY
+                lastRawX = event.rawX
+                lastRawY = event.rawY
+                dragPullX = 0f
+                dragPullY = 0f
                 downTimeNs = System.nanoTime()
                 maxMoveSq = 0f
                 lastTouchX = event.x
@@ -322,10 +358,15 @@ private class Hero3DTextureView(
                 if (isDragging) {
                     val now = System.nanoTime()
                     val dtSec = ((now - lastTouchTimeNs) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
-                    val dx = event.x - lastTouchX
-                    val dy = event.y - lastTouchY
-                    val totalDx = event.x - downX
-                    val totalDy = event.y - downY
+                    val dragMove = onDragMoveCallback
+                    val rawDx = event.rawX - lastRawX
+                    val rawDy = event.rawY - lastRawY
+                    lastRawX = event.rawX
+                    lastRawY = event.rawY
+                    val dx = if (dragMove != null) rawDx else (event.x - lastTouchX)
+                    val dy = if (dragMove != null) rawDy else (event.y - lastTouchY)
+                    val totalDx = if (dragMove != null) (event.rawX - downRawX) else (event.x - downX)
+                    val totalDy = if (dragMove != null) (event.rawY - downRawY) else (event.y - downY)
                     val moveSq = totalDx * totalDx + totalDy * totalDy
                     if (moveSq > maxMoveSq) maxMoveSq = moveSq
                     lastTouchX = event.x
@@ -347,18 +388,34 @@ private class Hero3DTextureView(
                     }
 
                     if (dragMode == DragMode.GRAB) {
-                        val bodyRadius = (min(width, height) * 0.42f / canvasScale.coerceAtLeast(1f)).coerceAtLeast(24f)
-                        val cx = width * 0.5f
-                        val cy = height * 0.5f
-                        val normPullX = (event.x - cx) / bodyRadius
-                        val normPullY = -(event.y - cy) / bodyRadius
-                        renderer.updateSquishGrab(normPullX, normPullY)
-                        val tension = (hypot(normPullX, normPullY) / 1.45f).coerceIn(0f, 1f)
-                        if (abs(tension - lastStretchTension) >= 0.14f) {
-                            lastStretchTension = tension
-                            NimbusHaptics.squishStretchTick(context, tension)
+                        if (dragMove != null) {
+                            dragMove.invoke(rawDx, rawDy)
+                            val velScale = (260f * resources.displayMetrics.density).coerceAtLeast(180f)
+                            val targetPullX = ((rawDx / dtSec) / velScale).coerceIn(-1.25f, 1.25f)
+                            val targetPullY = (-(rawDy / dtSec) / velScale).coerceIn(-1.25f, 1.25f)
+                            dragPullX += (targetPullX - dragPullX) * 0.35f
+                            dragPullY += (targetPullY - dragPullY) * 0.35f
+                            renderer.updateSquishGrab(dragPullX, dragPullY)
+                            val tension = (hypot(dragPullX, dragPullY) / 1.25f).coerceIn(0f, 1f)
+                            if (abs(tension - lastStretchTension) >= 0.14f) {
+                                lastStretchTension = tension
+                                NimbusHaptics.squishStretchTick(context, tension)
+                            }
+                        } else {
+                            val bodyRadius = (min(width, height) * 0.42f / canvasScale.coerceAtLeast(1f)).coerceAtLeast(24f)
+                            val cx = width * 0.5f
+                            val cy = height * 0.5f
+                            val normPullX = (event.x - cx) / bodyRadius
+                            val normPullY = -(event.y - cy) / bodyRadius
+                            renderer.updateSquishGrab(normPullX, normPullY)
+                            val tension = (hypot(normPullX, normPullY) / 1.45f).coerceIn(0f, 1f)
+                            if (abs(tension - lastStretchTension) >= 0.14f) {
+                                lastStretchTension = tension
+                                NimbusHaptics.squishStretchTick(context, tension)
+                            }
                         }
                     } else if (dragMode == DragMode.SPIN) {
+                        dragMove?.invoke(rawDx, rawDy)
                         val scale = 0.44f
                         val dYaw = dx * scale
                         val dPitch = dy * scale
@@ -397,7 +454,35 @@ private class Hero3DTextureView(
                             renderer.releaseTouchDrag(flingYawVel = 180f, flingPitchVel = 0f)
                             NimbusHaptics.tap(context)
                         }
-                        onTapCallback?.invoke()
+                        val doubleTap = onDoubleTapCallback
+                        if (doubleTap != null) {
+                            val nowNs = System.nanoTime()
+                            val tapGapMs = (nowNs - lastTapTimeNs) / 1_000_000L
+                            val tapDistPx = hypot(event.rawX - lastTapRawX, event.rawY - lastTapRawY)
+                            val doubleTapSlopPx = 56f * resources.displayMetrics.density
+                            if (lastTapTimeNs != 0L && tapGapMs <= 300L && tapDistPx <= doubleTapSlopPx) {
+                                pendingSingleTapRunnable?.let { removeCallbacks(it) }
+                                pendingSingleTapRunnable = null
+                                lastTapTimeNs = 0L
+                                doubleTap.invoke()
+                            } else {
+                                lastTapTimeNs = nowNs
+                                lastTapRawX = event.rawX
+                                lastTapRawY = event.rawY
+                                pendingSingleTapRunnable?.let { removeCallbacks(it) }
+                                val singleTap = onTapCallback
+                                if (singleTap != null) {
+                                    val r = Runnable {
+                                        pendingSingleTapRunnable = null
+                                        singleTap.invoke()
+                                    }
+                                    pendingSingleTapRunnable = r
+                                    postDelayed(r, 270L)
+                                }
+                            }
+                        } else {
+                            onTapCallback?.invoke()
+                        }
                     } else if (finishedMode == DragMode.GRAB) {
                         renderer.releaseTouchDrag(flingYawVel = 0f, flingPitchVel = 0f)
                     } else {

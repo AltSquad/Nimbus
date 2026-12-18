@@ -47,8 +47,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -985,103 +983,65 @@ fun AssistantOverlayContent(
     val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
 
     if (isMinimizedToStar) {
+        val touchInsetPx = with(density) { 14.dp.toPx() }
         Box(modifier = Modifier.fillMaxSize()) {
-            val activeStatusLabel = when {
-                isListening -> partialTranscript.ifBlank { "Слушаю..." }
-                isAnyStreaming -> "Думаю..."
-                isSpeaking -> "Говорю..."
-                else -> null
-            }
-            Column(
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 18.dp, bottom = 120.dp)
+                    .padding(end = 8.dp, bottom = 104.dp)
                     .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
+                    .size(144.dp)
                     .onGloballyPositioned { coords ->
                         val b = coords.boundsInWindow()
                         onMinimizedTouchBoundsChanged(
                             android.graphics.Rect(
-                                (b.left - 12f).roundToInt().coerceAtLeast(0),
-                                (b.top - 12f).roundToInt().coerceAtLeast(0),
-                                (b.right + 12f).roundToInt(),
-                                (b.bottom + 12f).roundToInt()
+                                (b.left + touchInsetPx).roundToInt().coerceAtLeast(0),
+                                (b.top + touchInsetPx).roundToInt().coerceAtLeast(0),
+                                (b.right - touchInsetPx).roundToInt().coerceAtLeast(1),
+                                (b.bottom - touchInsetPx).roundToInt().coerceAtLeast(1)
                             )
                         )
                     },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier.size(92.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Hero3DBadge(
-                        modifier = Modifier.fillMaxSize(),
-                        modelAssetPath = "models/gemini_star.binobj",
-                        isActiveSpin = isListening || isAnyStreaming || isSpeaking,
-                        canvasScale = 1.65f
-                    )
-                    // Transparent touch overlay ABOVE AndroidView so tap, long-press & drag always fire
-                    Box(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .pointerInput(Unit) {
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    starOffsetX += dragAmount.x
-                                    starOffsetY += dragAmount.y
+                Hero3DBadge(
+                    modifier = Modifier.fillMaxSize(),
+                    modelAssetPath = "models/gemini_star.binobj",
+                    isActiveSpin = isListening || isAnyStreaming || isSpeaking,
+                    canvasScale = 1.90f,
+                    onTap = {
+                        when {
+                            isListening -> voiceController.stopListening()
+                            isSpeaking -> ttsController.stop()
+                            else -> {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    startOverlayVoice(speakReply = true)
+                                } else if (onRequestMicPermission != null) {
+                                    onRequestMicPermission()
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        "Разреши доступ к микрофону в настройках Nimbus",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
                             }
-                            .pointerInput(Unit) {
-                                detectTapGestures(
-                                    onTap = {
-                                        NimbusHaptics.tap(context)
-                                        when {
-                                            isListening -> voiceController.stopListening()
-                                            isSpeaking -> ttsController.stop()
-                                            else -> {
-                                                val granted = ContextCompat.checkSelfPermission(
-                                                    context,
-                                                    Manifest.permission.RECORD_AUDIO
-                                                ) == PackageManager.PERMISSION_GRANTED
-                                                if (granted) {
-                                                    startOverlayVoice(speakReply = true)
-                                                } else if (onRequestMicPermission != null) {
-                                                    onRequestMicPermission()
-                                                } else {
-                                                    Toast.makeText(
-                                                        context,
-                                                        "Разреши доступ к микрофону в настройках Nimbus",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onLongPress = {
-                                        NimbusHaptics.confirm(context)
-                                        onMinimizedTouchBoundsChanged(null)
-                                        isMinimizedToStar = false
-                                    }
-                                )
-                            }
-                    )
-                }
-                if (activeStatusLabel != null) {
-                    Surface(
-                        shape = CircleShape,
-                        color = coreSurfaceColor.copy(alpha = 0.90f)
-                    ) {
-                        Text(
-                            text = activeStatusLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
+                        }
+                    },
+                    onDoubleTap = {
+                        NimbusHaptics.confirm(context)
+                        onMinimizedTouchBoundsChanged(null)
+                        isMinimizedToStar = false
+                    },
+                    onDragMove = { dx, dy ->
+                        starOffsetX += dx
+                        starOffsetY += dy
                     }
-                }
+                )
             }
         }
         return
