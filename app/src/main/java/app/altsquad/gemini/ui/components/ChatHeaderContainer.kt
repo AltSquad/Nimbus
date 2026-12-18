@@ -109,42 +109,51 @@ fun ChatHeaderContainer(
         ChatHeaderStyle.PROGRESSIVE_BLUR -> {
             Box(modifier = modifier.fillMaxWidth().clipToBounds()) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null && !backdropLayer.isReleased) {
-                    // Single lightweight GPU Gaussian blur layer with smooth vertical alpha feather (zero RenderThread OOM)
-                    Box(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .graphicsLayer {
-                                compositingStrategy = CompositingStrategy.Offscreen
-                                val rPx = 18.dp.toPx().coerceAtLeast(1f)
-                                renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
-                            }
-                            .drawWithContent {
-                                if (!backdropLayer.isReleased &&
-                                    size.width > 1f && size.height > 1f &&
-                                    backdropLayer.size.width > 0 && backdropLayer.size.height > 0
-                                ) {
-                                    runCatching { drawLayer(backdropLayer) }
-                                    drawRect(
-                                        brush = Brush.verticalGradient(
-                                            0.0f to Color.White,
-                                            0.55f to Color.White,
-                                            0.88f to Color.White.copy(alpha = 0.25f),
-                                            1.0f to Color.Transparent
-                                        ),
-                                        blendMode = BlendMode.DstIn
-                                    )
-                                }
-                            }
+                    // True 4-stage graduated GPU progressive blur (light -> medium -> heavy -> deep)
+                    // Uses TileMode.Decal + overlapping DstIn feathering so scrolling text never clamps or jitters at edges.
+                    val blurStages = listOf(
+                        Triple(6.dp, 0.72f, 0.98f),
+                        Triple(14.dp, 0.50f, 0.84f),
+                        Triple(24.dp, 0.28f, 0.66f),
+                        Triple(36.dp, 0.00f, 0.46f)
                     )
-                    // Subtle frosted tint so header icons/titles stay crisp while real blur shows through
+                    blurStages.forEach { (radiusDp, solidStop, fadeEnd) ->
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer {
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                    val rPx = radiusDp.toPx().coerceAtLeast(1f)
+                                    renderEffect = BlurEffect(rPx, rPx, TileMode.Decal)
+                                }
+                                .drawWithContent {
+                                    if (!backdropLayer.isReleased &&
+                                        size.width > 1f && size.height > 1f &&
+                                        backdropLayer.size.width > 0 && backdropLayer.size.height > 0
+                                    ) {
+                                        runCatching { drawLayer(backdropLayer) }
+                                        drawRect(
+                                            brush = Brush.verticalGradient(
+                                                0.0f to Color.White,
+                                                solidStop to Color.White,
+                                                fadeEnd to Color.Transparent,
+                                                1.0f to Color.Transparent
+                                            ),
+                                            blendMode = BlendMode.DstIn
+                                        )
+                                    }
+                                }
+                        )
+                    }
+                    // Minimal translucent edge veil so status bar & header icons stay readable without masking the blur
                     Box(
                         modifier = Modifier
                             .matchParentSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0.0f to surfaceColor.copy(alpha = 0.58f),
-                                    0.55f to surfaceColor.copy(alpha = 0.28f),
-                                    0.85f to surfaceColor.copy(alpha = 0.08f),
+                                    0.0f to surfaceColor.copy(alpha = 0.34f),
+                                    0.42f to surfaceColor.copy(alpha = 0.14f),
+                                    0.78f to Color.Transparent,
                                     1.0f to Color.Transparent
                                 )
                             )
@@ -223,47 +232,55 @@ fun ChatBottomBackdropContainer(
         ChatHeaderStyle.PROGRESSIVE_BLUR -> {
             Box(modifier = modifier.fillMaxWidth().clipToBounds()) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropLayer != null && !backdropLayer.isReleased && backdropHeightPx > 0) {
-                    // Single lightweight inverted GPU blur layer with safe bounds/release guards
-                    Box(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .graphicsLayer {
-                                compositingStrategy = CompositingStrategy.Offscreen
-                                val rPx = 18.dp.toPx().coerceAtLeast(1f)
-                                renderEffect = BlurEffect(rPx, rPx, TileMode.Clamp)
-                            }
-                            .drawWithContent {
-                                if (!backdropLayer.isReleased &&
-                                    size.width > 1f && size.height > 1f &&
-                                    backdropLayer.size.width > 0 && backdropLayer.size.height > 0
-                                ) {
-                                    val shiftY = -(backdropHeightPx.toFloat() - size.height)
-                                    runCatching {
-                                        withTransform({ translate(top = shiftY) }) {
-                                            drawLayer(backdropLayer)
-                                        }
-                                    }
-                                    drawRect(
-                                        brush = Brush.verticalGradient(
-                                            0.0f to Color.Transparent,
-                                            0.12f to Color.White.copy(alpha = 0.25f),
-                                            0.45f to Color.White,
-                                            1.0f to Color.White
-                                        ),
-                                        blendMode = BlendMode.DstIn
-                                    )
-                                }
-                            }
+                    // True 4-stage inverted graduated GPU progressive blur (light at top -> deep at bottom)
+                    val blurStages = listOf(
+                        Triple(6.dp, 0.02f, 0.28f),
+                        Triple(14.dp, 0.16f, 0.50f),
+                        Triple(24.dp, 0.34f, 0.72f),
+                        Triple(36.dp, 0.54f, 1.00f)
                     )
+                    blurStages.forEach { (radiusDp, fadeStart, solidStart) ->
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer {
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                    val rPx = radiusDp.toPx().coerceAtLeast(1f)
+                                    renderEffect = BlurEffect(rPx, rPx, TileMode.Decal)
+                                }
+                                .drawWithContent {
+                                    if (!backdropLayer.isReleased &&
+                                        size.width > 1f && size.height > 1f &&
+                                        backdropLayer.size.width > 0 && backdropLayer.size.height > 0
+                                    ) {
+                                        val shiftY = -(backdropHeightPx.toFloat() - size.height)
+                                        runCatching {
+                                            withTransform({ translate(top = shiftY) }) {
+                                                drawLayer(backdropLayer)
+                                            }
+                                        }
+                                        drawRect(
+                                            brush = Brush.verticalGradient(
+                                                0.0f to Color.Transparent,
+                                                fadeStart to Color.Transparent,
+                                                solidStart to Color.White,
+                                                1.0f to Color.White
+                                            ),
+                                            blendMode = BlendMode.DstIn
+                                        )
+                                    }
+                                }
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .matchParentSize()
                             .background(
                                 Brush.verticalGradient(
                                     0.0f to Color.Transparent,
-                                    0.18f to surfaceColor.copy(alpha = 0.08f),
-                                    0.50f to surfaceColor.copy(alpha = 0.30f),
-                                    1.0f to surfaceColor.copy(alpha = 0.62f)
+                                    0.22f to Color.Transparent,
+                                    0.58f to surfaceColor.copy(alpha = 0.14f),
+                                    1.0f to surfaceColor.copy(alpha = 0.36f)
                                 )
                             )
                     )

@@ -183,7 +183,7 @@ fun CanvasViewerSheet(
         trimmedClean.startsWith("<!DOCTYPE", ignoreCase = true) ||
         trimmedClean.startsWith("<html", ignoreCase = true) ||
         trimmedClean.startsWith("<svg", ignoreCase = true)
-    val hasPreview = isWebRenderable || lang == "markdown" || lang == "md"
+    val hasPreview = isWebRenderable || lang == "markdown" || lang == "md" || lang == "txt" || lang == "text" || lang == "plaintext"
 
     var selectedTab by remember(artifact) { mutableIntStateOf(0) }
     var reloadNonce by remember(artifact) { mutableIntStateOf(0) }
@@ -460,6 +460,21 @@ private fun CanvasPreviewTab(
                     .padding(16.dp)
             ) {
                 MarkdownRenderer(content = content)
+            }
+        } else if (lang == "txt" || lang == "text" || lang == "plaintext") {
+            SelectionContainer {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp)
+                ) {
+                    Text(
+                        text = content,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
     }

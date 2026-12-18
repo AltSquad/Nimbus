@@ -123,6 +123,7 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
@@ -1176,12 +1177,18 @@ fun ChatScreen(
                                                             showModelMenu = !latestShowModelMenu
                                                             return@awaitEachGesture
                                                         }
-                                                        // Single-hold gesture -> open anchored menu and track vertical slide without restarting pointerInput
+                                                        // Single-hold gesture -> open anchored menu; keep open on release in place,
+                                                        // close only if an item is selected or finger dragged outside all items.
+                                                        val triggerSlopPx = with(density) { 28.dp.toPx() }
+                                                        val menuMinXPx = with(density) { -24.dp.toPx() }
+                                                        val menuMaxXPx = with(density) { 260.dp.toPx() }
                                                         NimbusHaptics.confirm(context)
                                                         isHoldingModelMenu = true
                                                         showModelMenu = true
                                                         hoveredModelIndex = null
                                                         var lastHover: Int? = null
+                                                        var draggedOutside = false
+                                                        var shouldClose = false
                                                         try {
                                                             while (true) {
                                                                 val event = awaitPointerEvent()
@@ -1190,12 +1197,17 @@ fun ChatScreen(
                                                                 if (!change.pressed) break
                                                                 val models = latestModels
                                                                 val relY = change.position.y - topOffsetPx
-                                                                val nextIdx = if (relY >= 0f && models.isNotEmpty()) {
+                                                                val inHorizontalMenu = change.position.x in menuMinXPx..menuMaxXPx
+                                                                val nextIdx = if (relY >= 0f && inHorizontalMenu && models.isNotEmpty()) {
                                                                     val idx = (relY / rowHeightPx).toInt()
                                                                     if (idx in models.indices) idx else null
                                                                 } else {
                                                                     null
                                                                 }
+                                                                val inTrigger = change.position.y >= -triggerSlopPx &&
+                                                                    change.position.y < topOffsetPx &&
+                                                                    kotlin.math.abs(change.position.x - down.position.x) <= triggerSlopPx * 2.6f
+                                                                draggedOutside = !inTrigger && nextIdx == null
                                                                 if (nextIdx != lastHover) {
                                                                     lastHover = nextIdx
                                                                     hoveredModelIndex = nextIdx
@@ -1209,11 +1221,17 @@ fun ChatScreen(
                                                             if (chosenIdx != null && chosenIdx in models.indices) {
                                                                 NimbusHaptics.confirm(context)
                                                                 latestOnSelectModel(models[chosenIdx])
+                                                                shouldClose = true
+                                                            } else if (draggedOutside) {
+                                                                shouldClose = true
                                                             }
                                                         } finally {
-                                                            isHoldingModelMenu = false
                                                             hoveredModelIndex = null
-                                                            showModelMenu = false
+                                                            if (shouldClose) {
+                                                                showModelMenu = false
+                                                            } else {
+                                                                isHoldingModelMenu = false
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1244,6 +1262,9 @@ fun ChatScreen(
 
                                         val modelMenuTransition = remember { MutableTransitionState(false) }
                                         modelMenuTransition.targetState = showModelMenu
+                                        if (!modelMenuTransition.currentState && !modelMenuTransition.targetState && isHoldingModelMenu) {
+                                            isHoldingModelMenu = false
+                                        }
                                         if (modelMenuTransition.currentState || modelMenuTransition.targetState) {
                                             val popupY = with(density) { 46.dp.roundToPx() }
                                             Popup(
@@ -1294,10 +1315,7 @@ fun ChatScreen(
                                 },
                                 actions = {
                                     val hasActiveTaskOrSubagent = remember(activeMessages) {
-                                        activeMessages.any { msg ->
-                                            msg.taskSteps.any { it.isRunning } ||
-                                                (msg.isStreaming && msg.taskSteps.isNotEmpty())
-                                        }
+                                        activeMessages.any { msg -> msg.taskSteps.isNotEmpty() }
                                     }
                                     if (hasActiveTaskOrSubagent) {
                                         IconButton(
@@ -1432,11 +1450,16 @@ fun ChatScreen(
                                                                 showAccountSheet = !latestShowAccSheet
                                                                 return@awaitEachGesture
                                                             }
+                                                            val triggerSlopPx = with(density) { 28.dp.toPx() }
+                                                            val menuMinXPx = with(density) { -248.dp.toPx() }
+                                                            val menuMaxXPx = with(density) { 48.dp.toPx() }
                                                             NimbusHaptics.confirm(context)
                                                             isHoldingAccountMenu = true
                                                             showAccountSheet = true
                                                             hoveredAccountItemIndex = null
                                                             var lastHover: Int? = null
+                                                            var draggedOutside = false
+                                                            var shouldClose = false
                                                             try {
                                                                 while (true) {
                                                                     val event = awaitPointerEvent()
@@ -1448,7 +1471,8 @@ fun ChatScreen(
                                                                     val actionCount = if (isGuest) 2 else 3
                                                                     val accountsBlockPx = accs.size * accountRowPx
                                                                     val relY = change.position.y - topOffsetPx
-                                                                    val nextIdx = if (relY >= 0f) {
+                                                                    val inHorizontalMenu = change.position.x in menuMinXPx..menuMaxXPx
+                                                                    val nextIdx = if (relY >= 0f && inHorizontalMenu) {
                                                                         if (accs.isNotEmpty() && relY < accountsBlockPx) {
                                                                             (relY / accountRowPx).toInt().coerceIn(0, accs.lastIndex)
                                                                         } else {
@@ -1463,6 +1487,10 @@ fun ChatScreen(
                                                                             } else null
                                                                         }
                                                                     } else null
+                                                                    val inTrigger = change.position.y >= -triggerSlopPx &&
+                                                                        change.position.y < topOffsetPx &&
+                                                                        kotlin.math.abs(change.position.x - down.position.x) <= triggerSlopPx * 2.2f
+                                                                    draggedOutside = !inTrigger && nextIdx == null
                                                                     if (nextIdx != lastHover) {
                                                                         lastHover = nextIdx
                                                                         hoveredAccountItemIndex = nextIdx
@@ -1491,11 +1519,17 @@ fun ChatScreen(
                                                                             else -> latestOnOpenSettings()
                                                                         }
                                                                     }
+                                                                    shouldClose = true
+                                                                } else if (draggedOutside) {
+                                                                    shouldClose = true
                                                                 }
                                                             } finally {
-                                                                isHoldingAccountMenu = false
                                                                 hoveredAccountItemIndex = null
-                                                                showAccountSheet = false
+                                                                if (shouldClose) {
+                                                                    showAccountSheet = false
+                                                                } else {
+                                                                    isHoldingAccountMenu = false
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -1512,6 +1546,9 @@ fun ChatScreen(
 
                                         val accMenuTransition = remember { MutableTransitionState(false) }
                                         accMenuTransition.targetState = showAccountSheet
+                                        if (!accMenuTransition.currentState && !accMenuTransition.targetState && isHoldingAccountMenu) {
+                                            isHoldingAccountMenu = false
+                                        }
                                         if (accMenuTransition.currentState || accMenuTransition.targetState) {
                                             val popupY = with(density) { 46.dp.roundToPx() }
                                             Popup(
@@ -6203,8 +6240,25 @@ private fun TaskOverviewSheet(
     onOpenBrowser: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val clipboardManager = LocalClipboardManager.current
     val subagents = remember(steps) { steps.filter { it.isSubagent } }
-    val regular = remember(steps) { steps.filterNot { it.isSubagent } }
+    val scripts = remember(steps) {
+        steps.filter {
+            !it.isSubagent && (
+                it.status.equals("Скрипт", ignoreCase = true) ||
+                    it.status.equals("Код", ignoreCase = true) ||
+                    it.status.contains("python", ignoreCase = true)
+                )
+        }
+    }
+    val regular = remember(steps) {
+        steps.filterNot { step ->
+            step.isSubagent ||
+                step.status.equals("Скрипт", ignoreCase = true) ||
+                step.status.equals("Код", ignoreCase = true) ||
+                step.status.contains("python", ignoreCase = true)
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -6213,6 +6267,7 @@ private fun TaskOverviewSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 20.dp),
@@ -6278,6 +6333,85 @@ private fun TaskOverviewSheet(
                     }
                 }
             }
+            if (scripts.isNotEmpty()) {
+                Text(
+                    text = "Выполненные скрипты (${scripts.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    scripts.forEachIndexed { idx, scriptStep ->
+                        val shape = when {
+                            scripts.size == 1 -> RoundedCornerShape(18.dp)
+                            idx == 0 -> RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                            idx == scripts.lastIndex -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                            else -> RoundedCornerShape(6.dp)
+                        }
+                        Surface(
+                            shape = shape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Terminal,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = scriptStep.title,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (!scriptStep.details.isNullOrBlank()) {
+                                        IconButton(
+                                            onClick = {
+                                                clipboardManager.setText(AnnotatedString(scriptStep.details))
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ContentCopy,
+                                                contentDescription = "Копировать вывод",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (!scriptStep.details.isNullOrBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = scriptStep.details,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (regular.isNotEmpty()) {
                 Text(
                     text = "Шаги (${regular.size})",
@@ -6318,12 +6452,22 @@ private fun TaskOverviewSheet(
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(16.dp)
                                 )
-                                Text(
-                                    text = step.title,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.weight(1f)
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = step.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (!step.details.isNullOrBlank()) {
+                                        Text(
+                                            text = step.details,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 4,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
