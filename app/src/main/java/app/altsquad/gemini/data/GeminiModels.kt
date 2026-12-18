@@ -338,5 +338,6 @@ data class AppSettings(
     val deviceControlEnabled: Boolean = false,
     val contactsAccessEnabled: Boolean = false,
     val mapsEnabled: Boolean = false,
+    val shizukuAiEnabled: Boolean = false,
     val avatarLimitRingMode: AvatarLimitRingMode = AvatarLimitRingMode.CURRENT
 )

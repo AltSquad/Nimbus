@@ -371,6 +371,7 @@ fun ChatScreen(
     onOpenSkills: () -> Unit = {},
     onOpenAgent: () -> Unit = {},
     onToggleSpeakMessage: (String, String) -> Unit = { _, _ -> },
+    onExecuteShizukuCommand: (String) -> Unit = {},
     onSnackbarShown: () -> Unit,
     onTogglePinChat: (String) -> Unit = {},
     onRenameChat: (String, String) -> Unit = { _, _ -> },
@@ -465,7 +466,12 @@ fun ChatScreen(
         if (uiState.settings.autoApproveCommands && !msg.approvalCommand.isNullOrBlank()) {
             if (autoHandledMessageIds.add("approve:${msg.id}")) {
                 NimbusHaptics.confirm(context)
-                onSendMessage("Разрешить")
+                val cmd = msg.approvalCommand
+                if (cmd.startsWith("SHIZUKU: ")) {
+                    onExecuteShizukuCommand(cmd.removePrefix("SHIZUKU: "))
+                } else {
+                    onSendMessage("Разрешить")
+                }
             }
         } else if (uiState.settings.autoSelectOptimalOption &&
             msg.elicitationGroup != null &&
@@ -1089,7 +1095,16 @@ fun ChatScreen(
                                             onOpenBrowser = { url -> activeBrowserUrl = url },
                                             onApprovalDecision = { allow ->
                                                 if (allow) NimbusHaptics.confirm(context) else NimbusHaptics.warning(context)
-                                                onSendMessage(if (allow) "Разрешить" else "Не разрешать")
+                                                val cmd = message.approvalCommand
+                                                if (cmd != null && cmd.startsWith("SHIZUKU: ")) {
+                                                    if (allow) {
+                                                        onExecuteShizukuCommand(cmd.removePrefix("SHIZUKU: "))
+                                                    } else {
+                                                        onSendMessage("Не разрешать выполнение команды Shizuku")
+                                                    }
+                                                } else {
+                                                    onSendMessage(if (allow) "Разрешить" else "Не разрешать")
+                                                }
                                             },
                                             onSelectElicitation = { query ->
                                                 NimbusHaptics.confirm(context)

@@ -177,6 +177,7 @@ class MainActivity : ComponentActivity() {
                                     onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) },
                                     onOpenAgent = viewModel::openAgentChat,
                                     onToggleSpeakMessage = viewModel::toggleSpeakMessage,
+                                    onExecuteShizukuCommand = viewModel::executeShizukuCommandForAi,
                                     onSnackbarShown = viewModel::clearSnackbar,
                                     onTogglePinChat = viewModel::togglePinChat,
                                     onRenameChat = viewModel::renameChat,

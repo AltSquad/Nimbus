@@ -41,6 +41,8 @@ import app.altsquad.gemini.network.GeminiWebClient
 import app.altsquad.gemini.network.SavedInfoItem
 import app.altsquad.gemini.network.RemoteChatSummary
 import app.altsquad.gemini.ui.theme.ThemeMode
+import app.altsquad.gemini.shizuku.ShizukuBridge
+import app.altsquad.gemini.shizuku.ShizukuStatus
 import app.altsquad.gemini.voice.LocalTtsController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +156,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     private val localChatStore = LocalChatStore(appContext)
     private val webClient = GeminiWebClient(cookieVault)
     private val ttsController = LocalTtsController(appContext)
+    private val shizukuBridge = ShizukuBridge(appContext).also { it.attach() }
 
     private val exportJson = Json {
         ignoreUnknownKeys = true
@@ -2181,8 +2184,22 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     ?.count { !it.isUser && it.id != assistantMessageId }
                     ?: 0
 
+                val effectiveApiPrompt = if (
+                    stateSnapshot.settings.shizukuAiEnabled &&
+                    !apiPrompt.startsWith("[Вывод Shizuku ADB]") &&
+                    shizukuBridge.refreshStatus() == ShizukuStatus.READY
+                ) {
+                    buildString {
+                        appendLine("[Система Nimbus: на Android-устройстве пользователя подключён Shizuku (ADB shell). Если нужно выполнить команду на устройстве или получить системные данные, напиши тег [[SHIZUKU:команда]] (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:pm list packages -3]]). Можно указать несколько тегов. После выполнения ты получишь вывод stdout/stderr и сможешь продолжить ответ.]")
+                        appendLine()
+                        append(apiPrompt)
+                    }
+                } else {
+                    apiPrompt
+                }
+
                 webClient.streamGenerate(
-                    prompt = apiPrompt,
+                    prompt = effectiveApiPrompt,
                     cid = currentSession?.cid,
                     rid = currentSession?.rid,
                     rcid = currentSession?.rcid,
@@ -2323,10 +2340,32 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     } else {
                         msg.taskSteps.map { it.copy(isRunning = false) }
                     }
-                    msg.copy(
-                        isStreaming = false,
-                        taskSteps = nextSteps
-                    )
+                    val shizukuRegex = Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE)
+                    val shizukuMatches = if (stateSnapshot.settings.shizukuAiEnabled) {
+                        shizukuRegex.findAll(msg.text).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
+                    } else {
+                        emptyList()
+                    }
+                    if (shizukuMatches.isNotEmpty()) {
+                        val combinedCmd = shizukuMatches.joinToString(" && ")
+                        val cleanedMsgText = msg.text.replace(shizukuRegex, "").replace(Regex("""\n{3,}"""), "\n\n").trim()
+                        val shizukuStep = TaskStep(
+                            title = "Shizuku ADB",
+                            status = "Команда",
+                            details = combinedCmd
+                        )
+                        msg.copy(
+                            text = cleanedMsgText.ifBlank { "Запрос на выполнение ADB-команды через Shizuku:" },
+                            approvalCommand = "SHIZUKU: $combinedCmd",
+                            isStreaming = false,
+                            taskSteps = nextSteps + shizukuStep
+                        )
+                    } else {
+                        msg.copy(
+                            isStreaming = false,
+                            taskSteps = nextSteps
+                        )
+                    }
                 }
 
                 if (shouldPollBackgroundTask) {
@@ -3049,7 +3088,34 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    fun executeShizukuCommandForAi(command: String) {
+        val cleanCmd = command.removePrefix("SHIZUKU:").trim()
+        if (cleanCmd.isEmpty()) return
+        viewModelScope.launch {
+            showSnackbar("Shizuku: выполняю команду...")
+            val result = shizukuBridge.runShell(cleanCmd, timeoutSeconds = 20L)
+            val outputText = result.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }
+            val trimmedOut = if (outputText.length > 6000) {
+                outputText.take(6000) + "\n...(вывод обрезан)"
+            } else {
+                outputText
+            }
+            sendMessage(
+                rawPrompt = buildString {
+                    appendLine("[Вывод Shizuku ADB]")
+                    appendLine("Команда: `$cleanCmd`")
+                    appendLine("Результат:")
+                    appendLine("```")
+                    appendLine(trimmedOut)
+                    appendLine("```")
+                    append("Продолжи ответ пользователю с учётом этого результата.")
+                }
+            )
+        }
+    }
+
     override fun onCleared() {
+        shizukuBridge.detach()
         ttsController.destroy()
         super.onCleared()
     }
