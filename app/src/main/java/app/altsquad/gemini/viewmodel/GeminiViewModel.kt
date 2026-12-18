@@ -2184,22 +2184,12 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     ?.count { !it.isUser && it.id != assistantMessageId }
                     ?: 0
 
-                val effectiveApiPrompt = if (
-                    stateSnapshot.settings.shizukuAiEnabled &&
-                    !apiPrompt.startsWith("[Вывод Shizuku ADB]") &&
-                    shizukuBridge.refreshStatus() == ShizukuStatus.READY
-                ) {
-                    buildString {
-                        appendLine("[Система Nimbus: на Android-устройстве пользователя подключён Shizuku (ADB shell). Если нужно выполнить команду на устройстве или получить системные данные, напиши тег [[SHIZUKU:команда]] (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:pm list packages -3]]). Можно указать несколько тегов. После выполнения ты получишь вывод stdout/stderr и сможешь продолжить ответ.]")
-                        appendLine()
-                        append(apiPrompt)
-                    }
-                } else {
-                    apiPrompt
+                if (stateSnapshot.settings.shizukuAiEnabled && !shizukuInstructionSynced) {
+                    syncShizukuSavedInstruction(enabled = true)
                 }
 
                 webClient.streamGenerate(
-                    prompt = effectiveApiPrompt,
+                    prompt = apiPrompt,
                     cid = currentSession?.cid,
                     rid = currentSession?.rid,
                     rcid = currentSession?.rcid,
@@ -2809,6 +2799,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         if (updated.autoRotateCookies != previous.autoRotateCookies) {
             startAutoCookieRotationIfNeeded()
         }
+        if (updated.shizukuAiEnabled != previous.shizukuAiEnabled) {
+            syncShizukuSavedInstruction(enabled = updated.shizukuAiEnabled)
+        }
         viewModelScope.launch {
             localChatStore.saveSettings(updated)
         }
@@ -2958,8 +2951,36 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    @Volatile
+    private var shizukuInstructionSynced: Boolean = false
+
+    fun syncShizukuSavedInstruction(enabled: Boolean) {
+        viewModelScope.launch {
+            val existing = webClient.fetchSavedInfo().getOrNull() ?: return@launch
+            val matching = existing.filter {
+                it.text.contains("[[SHIZUKU:", ignoreCase = true) ||
+                    it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
+            }
+            if (enabled) {
+                if (matching.isEmpty()) {
+                    webClient.addSavedInfo(SHIZUKU_SAVED_INSTRUCTION)
+                }
+            } else {
+                matching.forEach { item ->
+                    webClient.deleteSavedInfo(item.id)
+                }
+            }
+            shizukuInstructionSynced = true
+        }
+    }
+
     companion object {
         private const val ROTATE_INTERVAL_MS = 10L * 60L * 1000L
+        private const val SHIZUKU_SAVED_INSTRUCTION =
+            "На Android-устройстве пользователя в клиенте Nimbus подключён Shizuku (ADB shell). " +
+                "Если пользователь просит выполнить действие на телефоне или получить системные данные через ADB/shell, " +
+                "напиши в ответе тег [[SHIZUKU:команда]] (например [[SHIZUKU:dumpsys battery]] или [[SHIZUKU:am start -a android.settings.SETTINGS]]). " +
+                "Можно указать несколько тегов. После выполнения клиент автоматически пришлёт вывод stdout/stderr, чтобы ты продолжил ответ."
     }
 
     fun loadSavedInfo() {
