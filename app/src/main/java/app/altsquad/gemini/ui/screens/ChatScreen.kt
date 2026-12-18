@@ -6666,8 +6666,8 @@ private data class ShizukuOutputParsed(
 )
 
 private val nimbusSystemPrefixRegex = Regex(
-    """^\s*\[Система Nimbus:[^\]]*]\s*""",
-    setOf(RegexOption.DOT_MATCHES_ALL)
+    """^\s*\[Система Nimbus:[\s\S]*?(?:продолжить ответ\.\]|(?<!\])\]\s*\n\s*\n)\s*""",
+    setOf(RegexOption.IGNORE_CASE)
 )
 
 private fun stripNimbusSystemPrefix(raw: String): String {
