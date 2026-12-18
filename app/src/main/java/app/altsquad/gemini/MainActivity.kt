@@ -276,6 +276,8 @@ class MainActivity : ComponentActivity() {
                                 BetaLiveScreen(
                                     webClient = viewModel.liveWebClient,
                                     ttsController = viewModel.liveTtsController,
+                                    availableModels = uiState.availableModels,
+                                    selectedModel = uiState.selectedModel,
                                     ttsVoiceName = uiState.settings.ttsVoiceName,
                                     voiceLanguage = uiState.settings.voiceLanguage,
                                     onNavigateBack = viewModel::navigateBack

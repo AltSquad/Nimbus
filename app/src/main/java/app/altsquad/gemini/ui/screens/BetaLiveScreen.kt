@@ -17,6 +17,7 @@ import android.view.Surface
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
@@ -30,13 +31,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -50,6 +49,7 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -67,13 +67,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -88,9 +86,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import app.altsquad.gemini.live.AgentModelConfig
 import app.altsquad.gemini.live.BetaLiveEngine
 import app.altsquad.gemini.live.HighlightRegion
 import app.altsquad.gemini.live.LiveCaptureMode
+import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.network.GeminiWebClient
 import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.shizuku.ShizukuStatus
@@ -105,6 +105,8 @@ import java.io.File
 fun BetaLiveScreen(
     webClient: GeminiWebClient,
     ttsController: LocalTtsController,
+    availableModels: List<DiscoveredModel>,
+    selectedModel: DiscoveredModel?,
     ttsVoiceName: String,
     voiceLanguage: String,
     onNavigateBack: () -> Unit
@@ -119,6 +121,7 @@ fun BetaLiveScreen(
 
     val liveState by liveEngine.state.collectAsState()
     val shizukuStatus by shizukuBridge.status.collectAsState()
+    val realMouseActive by shizukuBridge.realMouseActive.collectAsState()
     val isListening by voiceController.isListening.collectAsState()
 
     var hasCameraPerm by remember {
@@ -130,6 +133,7 @@ fun BetaLiveScreen(
     var useFrontCamera by remember { mutableStateOf(false) }
     var promptInput by remember { mutableStateOf("") }
     var showLogPanel by remember { mutableStateOf(false) }
+    var showModelsPanel by remember { mutableStateOf(false) }
 
     val cameraRecorderHolder = remember { RollingCameraRecorder(context) }
 
@@ -142,6 +146,10 @@ fun BetaLiveScreen(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
+    LaunchedEffect(availableModels, selectedModel) {
+        liveEngine.syncAvailableModels(availableModels, selectedModel)
+    }
+
     LaunchedEffect(Unit) {
         shizukuBridge.attach()
         if (!hasCameraPerm || !hasMicPerm) {
@@ -149,7 +157,6 @@ fun BetaLiveScreen(
         }
     }
 
-    // Track rolling 60s camera buffer timer
     LaunchedEffect(liveState.mode, hasCameraPerm) {
         if (liveState.mode == LiveCaptureMode.CAMERA && hasCameraPerm) {
             while (true) {
@@ -195,6 +202,16 @@ fun BetaLiveScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        NimbusHaptics.tick(context)
+                        showModelsPanel = !showModelsPanel
+                    }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Модели агентов",
+                            tint = if (showModelsPanel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Surface(
                         onClick = {
                             NimbusHaptics.tick(context)
@@ -229,7 +246,7 @@ fun BetaLiveScreen(
                             )
                             Text(
                                 text = when (shizukuStatus) {
-                                    ShizukuStatus.READY -> "Shizuku"
+                                    ShizukuStatus.READY -> if (realMouseActive) "Мышь OS" else "Shizuku"
                                     ShizukuStatus.PERMISSION_REQUIRED -> "Выдать Shizuku"
                                     ShizukuStatus.BINDER_DEAD -> "Нет Shizuku"
                                 },
@@ -255,7 +272,7 @@ fun BetaLiveScreen(
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Mode & 3-Agent Cursor toggles
+            // Mode & rolling buffer bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -297,7 +314,55 @@ fun BetaLiveScreen(
                 }
             }
 
-            // Live Stage (Camera2 or Screen Share) + Highlight Boxes + Virtual Cursor Overlay
+            // Per-agent model & thinking level selector panel
+            AnimatedVisibility(visible = showModelsPanel) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AgentModelRow(
+                            roleTitle = "Диспетчер (Агент 3)",
+                            config = liveState.coordinatorConfig,
+                            models = availableModels,
+                            onCycleModel = { next ->
+                                liveEngine.updateCoordinatorConfig(next, liveState.coordinatorConfig.thinkingLevel)
+                            },
+                            onCycleThinking = { nextLvl ->
+                                liveEngine.updateCoordinatorConfig(liveState.coordinatorConfig.model, nextLvl)
+                            }
+                        )
+                        AgentModelRow(
+                            roleTitle = "Видео (Агент 1)",
+                            config = liveState.visionConfig,
+                            models = availableModels,
+                            onCycleModel = { next ->
+                                liveEngine.updateVisionConfig(next, liveState.visionConfig.thinkingLevel)
+                            },
+                            onCycleThinking = { nextLvl ->
+                                liveEngine.updateVisionConfig(liveState.visionConfig.model, nextLvl)
+                            }
+                        )
+                        AgentModelRow(
+                            roleTitle = "Курсор (Агент 2)",
+                            config = liveState.cursorConfig,
+                            models = availableModels,
+                            onCycleModel = { next ->
+                                liveEngine.updateCursorConfig(next, liveState.cursorConfig.thinkingLevel)
+                            },
+                            onCycleThinking = { nextLvl ->
+                                liveEngine.updateCursorConfig(liveState.cursorConfig.model, nextLvl)
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Live Stage (Camera2 or Screen Share) + Highlight Boxes + Preview Cursor
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -372,7 +437,7 @@ fun BetaLiveScreen(
                                     text = if (shizukuStatus == ShizukuStatus.READY) {
                                         "Захват экрана через Shizuku..."
                                     } else {
-                                        "Выдай разрешение Shizuku для захвата экрана и курсора"
+                                        "Выдай разрешение Shizuku для захвата экрана и системной мыши"
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -381,7 +446,6 @@ fun BetaLiveScreen(
                         }
                     }
 
-                    // Highlight Regions + Animated Virtual Cursor Overlay
                     LiveStageOverlayCanvas(
                         highlights = liveState.highlights,
                         cursorVisible = liveState.cursorVisible,
@@ -391,7 +455,6 @@ fun BetaLiveScreen(
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    // Floating highlight labels
                     liveState.highlights.forEach { region ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -409,7 +472,6 @@ fun BetaLiveScreen(
                         }
                     }
 
-                    // Status pill at bottom of stage
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = Color.Black.copy(alpha = 0.62f),
@@ -418,7 +480,7 @@ fun BetaLiveScreen(
                             .padding(10.dp)
                     ) {
                         Text(
-                            text = "${liveState.statusText} · Запросов: ${liveState.requestsCount}",
+                            text = "${liveState.statusText} · Шаг ${liveState.stepCount} · Запросов ${liveState.requestsCount}",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White,
                             maxLines = 1,
@@ -429,7 +491,7 @@ fun BetaLiveScreen(
                 }
             }
 
-            // 3-Agent Cursor Mode Control Card
+            // 3-Agent Real OS Mouse Control Card
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -449,13 +511,15 @@ fun BetaLiveScreen(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Режим курсора и ADB (3 агента)",
+                            text = "Реальная мышь и 3 агента (Shizuku)",
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
                         )
                         Text(
-                            text = "Диспетчер + Видео + Курсор · пакетные шаги до ${liveState.maxAutoSteps}",
+                            text = "Исполнитель: ${liveState.cursorConfig.model?.shortName ?: "Hydrogen"} · ${liveState.cursorConfig.thinkingLabel()}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Switch(
@@ -640,6 +704,74 @@ fun BetaLiveScreen(
 }
 
 @Composable
+private fun AgentModelRow(
+    roleTitle: String,
+    config: AgentModelConfig,
+    models: List<DiscoveredModel>,
+    onCycleModel: (DiscoveredModel?) -> Unit,
+    onCycleThinking: (Int?) -> Unit
+) {
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = roleTitle,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Surface(
+            onClick = {
+                NimbusHaptics.tick(context)
+                if (models.isNotEmpty()) {
+                    val idx = models.indexOfFirst { it.id == config.model?.id }
+                    val next = models[(idx + 1) % models.size]
+                    onCycleModel(next)
+                }
+            },
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            Text(
+                text = config.model?.shortName ?: "Авто",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                maxLines = 1
+            )
+        }
+        Surface(
+            onClick = {
+                NimbusHaptics.tick(context)
+                val nextLvl = when (config.thinkingLevel) {
+                    0 -> 1
+                    1 -> 4
+                    4 -> 2
+                    2 -> null
+                    else -> 0
+                }
+                onCycleThinking(nextLvl)
+            },
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer
+        ) {
+            Text(
+                text = config.thinkingLabel(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun LiveStageOverlayCanvas(
     highlights: List<HighlightRegion>,
     cursorVisible: Boolean,
@@ -710,10 +842,6 @@ private fun LiveStageOverlayCanvas(
     }
 }
 
-/**
- * Lightweight Camera2 preview + rolling 60-second MP4 recorder (480p @ 15fps, ~700kbps).
- * Finalizes the active rolling clip on demand and immediately restarts buffering.
- */
 private class RollingCameraRecorder(private val context: Context) {
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
