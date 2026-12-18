@@ -144,6 +144,25 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
         }
     }
 
+    override fun onBackPressed() {
+        if (minimizedTouchRect != null) {
+            // Keep the floating 3D star alive on Back gesture; user drags it onto the X target to dismiss
+            return
+        }
+        super.onBackPressed()
+    }
+
+    private fun updateMinimizedWindowFocusability(isMinimized: Boolean) {
+        val win = window?.window ?: return
+        runCatching {
+            if (isMinimized) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            } else {
+                win.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            }
+        }
+    }
+
     override fun onComputeInsets(outInsets: Insets) {
         super.onComputeInsets(outInsets)
         val rect = minimizedTouchRect
@@ -238,7 +257,12 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         mapsEnabled = settings.mapsEnabled,
                         applyImePadding = true,
                         onMinimizedTouchBoundsChanged = { rect ->
+                            val wasMinimized = minimizedTouchRect != null
                             minimizedTouchRect = rect
+                            val nowMinimized = rect != null
+                            if (wasMinimized != nowMinimized) {
+                                updateMinimizedWindowFocusability(nowMinimized)
+                            }
                             window?.window?.decorView?.requestApplyInsets()
                         },
                         onDismiss = { hide() },
@@ -297,6 +321,8 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        minimizedTouchRect = null
+        updateMinimizedWindowFocusability(false)
         refreshSettingsAsync()
         composeOwner.onResume()
         window?.window?.let { win ->

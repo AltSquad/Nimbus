@@ -35,6 +35,9 @@ class VoiceInputController(context: Context) {
     private var directAudioFile: File? = null
     private var isDirectRecording: Boolean = false
     private var directStartTimestampMs: Long = 0L
+    private var speechDetectedInDirect: Boolean = false
+    private var lastSpeechTimestampMs: Long = 0L
+    private var ambientNoiseFloor: Float = 900f
 
     private var isDestroyed: Boolean = false
     private var sessionHandled: Boolean = false
@@ -73,10 +76,32 @@ class VoiceInputController(context: Context) {
             val normalized = (amp / 18000f).coerceIn(0f, 1f)
             _rmsLevel.value = normalized
 
-            val elapsed = System.currentTimeMillis() - directStartTimestampMs
-            if (elapsed >= MAX_DIRECT_AUDIO_MS) {
-                finishDirectAudioCapture()
-                return
+            val now = System.currentTimeMillis()
+            val elapsed = now - directStartTimestampMs
+
+            // Calibrate ambient room noise during the initial 450ms window
+            if (elapsed < 450L && amp > 0) {
+                ambientNoiseFloor = (ambientNoiseFloor * 0.72f + amp * 0.28f).coerceIn(420f, 2200f)
+            }
+            val speechThreshold = (ambientNoiseFloor * 1.85f).coerceIn(950f, 3600f)
+            if (amp >= speechThreshold) {
+                speechDetectedInDirect = true
+                lastSpeechTimestampMs = now
+            }
+
+            when {
+                elapsed >= MAX_DIRECT_AUDIO_MS -> {
+                    finishDirectAudioCapture()
+                    return
+                }
+                speechDetectedInDirect && elapsed >= 1200L && (now - lastSpeechTimestampMs) >= SILENCE_AUTO_STOP_MS -> {
+                    finishDirectAudioCapture()
+                    return
+                }
+                !speechDetectedInDirect && elapsed >= NO_SPEECH_TIMEOUT_MS -> {
+                    stopListening()
+                    return
+                }
             }
             mainHandler.postDelayed(this, 85L)
         }
@@ -312,6 +337,8 @@ class VoiceInputController(context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeLanguageTag)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, activeLanguageTag)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, SILENCE_AUTO_STOP_MS)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L)
         }
 
         val started = runCatching {
@@ -382,6 +409,9 @@ class VoiceInputController(context: Context) {
         directAudioFile = outFile
         isDirectRecording = true
         directStartTimestampMs = System.currentTimeMillis()
+        speechDetectedInDirect = false
+        lastSpeechTimestampMs = directStartTimestampMs
+        ambientNoiseFloor = 900f
         _isListening.value = true
         _isDirectAudioMode.value = true
         mainHandler.postDelayed(amplitudePoller, 85L)
@@ -557,6 +587,8 @@ class VoiceInputController(context: Context) {
         private const val ERROR_LANGUAGE_NOT_SUPPORTED = 12
         private const val ERROR_LANGUAGE_UNAVAILABLE = 13
         private const val READINESS_TIMEOUT_MS = 2200L
+        private const val SILENCE_AUTO_STOP_MS = 3_000L
+        private const val NO_SPEECH_TIMEOUT_MS = 6_500L
         private const val MAX_DIRECT_AUDIO_MS = 25000L
     }
 }
