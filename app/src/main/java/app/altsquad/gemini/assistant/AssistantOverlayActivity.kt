@@ -942,8 +942,8 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 16L)
-                            val outText = recorded.output.take(4000)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 12L)
+                            val outText = recorded.output.take(3000)
                             val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
                                 withContext(Dispatchers.IO) {
                                     webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
@@ -957,11 +957,13 @@ fun AssistantOverlayContent(
                                     appendLine("```")
                                     appendLine(outText)
                                     appendLine("```")
+                                    if (!recorded.uiSummary.isNullOrBlank()) {
+                                        appendLine("Элементы экрана (точные координаты X,Y): ${recorded.uiSummary}")
+                                    }
                                     if (mediaPair != null) {
-                                        appendLine("К сообщению прикреплена видеозапись экрана (или скриншот), снятая во время выполнения команды.")
-                                        append("Посмотри, получилось ли выполнить задачу: если нужен следующий шаг — выведи следующую команду [[SHIZUKU:...]]. Если всё готово — ответь пользователю кратко и естественно, не повторяя shell-команду и технический вывод.")
+                                        append("К сообщению прикреплён свежий скриншот экрана после команды. Если нужен следующий шаг — выведи [[SHIZUKU:...]] (используй точные X,Y выше). Если готово — ответь кратко, без команд и тегов [cite: ...].")
                                     } else {
-                                        append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                        append("Ответь кратко по результату, без команд и тегов [cite: ...].")
                                     }
                                 },
                                 includeScreenshot = false,
@@ -1067,29 +1069,46 @@ fun AssistantOverlayContent(
 
                 val shizukuReady = shizukuAiEnabled &&
                     shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY
-                if (shizukuReady && !includeScreenshot) {
-                    val liveScreen = shizukuBridge.captureScreenJpeg()
-                    if (liveScreen != null) {
+                var hasScreenAttachment = baseAttachments.any {
+                    it.second.endsWith(".jpg", true) || it.second.endsWith(".png", true)
+                }
+                var screenRes: Pair<Int, Int>? = null
+                var uiSummary: String? = null
+                if (shizukuReady) {
+                    val liveScreenBytes = if (!hasScreenAttachment) {
+                        shizukuBridge.captureScreenJpeg(maxWidth = 720, quality = 72)
+                    } else null
+                    screenRes = shizukuBridge.getScreenResolution()
+                    uiSummary = shizukuBridge.dumpUiElementsSummary()
+                    if (liveScreenBytes != null) {
                         val uploadedScreen = withContext(Dispatchers.IO) {
-                            webClient.uploadFile(liveScreen, "screen_now.jpg", "image/jpeg")
+                            webClient.uploadFile(liveScreenBytes, "screen_now.jpg", "image/jpeg")
                         }.getOrNull()
                         if (uploadedScreen != null) {
                             baseAttachments += (uploadedScreen to "screen_now.jpg")
+                            hasScreenAttachment = true
                         }
                     }
                 }
 
-                val screenRes = if (shizukuReady) shizukuBridge.getScreenResolution() else null
                 val resLine = screenRes?.let { (w, h) ->
-                    " Реальное разрешение экрана: ${w}x${h} (используй координаты именно в этом разрешении для input tap/swipe, т.к. скриншот и видео уменьшены)."
+                    " Экран: ${w}x${h}."
                 }.orEmpty()
+                val visionLine = if (hasScreenAttachment) {
+                    "К сообщению прикреплён скриншот экрана."
+                } else {
+                    "Скриншот экрана сейчас не прикреплён, ориентируйся на список элементов ниже."
+                }
+                val uiLine = if (!uiSummary.isNullOrBlank()) {
+                    " Элементы экрана (точные X,Y): $uiSummary."
+                } else ""
                 val audioPromptText = if (shizukuReady) {
                     buildString {
                         appendLine("<<<NIMBUS_SHIZUKU>>>")
-                        appendLine("Важно: ты видишь текущий экран Android-телефона (прикреплён скриншот), а на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell).$resLine Если пользователь просит выполнить действие на устройстве, не отказывай — выведи на отдельной строке [[SHIZUKU:команда]] без префикса adb shell. Правила: 1) Для поиска сторонних приложений используй pm list packages -3 | grep -i <имя> (НЕ вызывай pm list packages без -3, иначе возможна ошибка Binder-транзакции). 2) Для запуска используй monkey -p <package> -c android.intent.category.LAUNCHER 1. 3) Для точных нажатий при сомнении сначала сделай uiautomator dump /sdcard/ui.xml && grep -oE '(text|content-desc)=\"[^\"]+\"[^>]*bounds=\"\\[[^]]+]\"' /sdcard/ui.xml. 4) Объединяй последовательные действия через && в одну команду, чтобы не тратить лишние ходы. 5) Во время выполнения клиент запишет короткое видео экрана и пришлёт тебе. 6) Никогда не пиши теги [cite: ...] в ответе.")
+                        appendLine("На клиенте Nimbus работает Shizuku (ADB shell). $visionLine$resLine$uiLine Если нужно действие на телефоне — выведи на отдельной строке [[SHIZUKU:команда]] без adb shell. Правила: 1) Для поиска сторонних пакетов: pm list packages -3 | grep -i <имя>. 2) Для запуска: monkey -p <package> -c android.intent.category.LAUNCHER 1. 3) Для нажатий используй точные X,Y из списка элементов выше. 4) Объединяй шаги через &&. 5) Не пиши [cite: ...].")
                         appendLine("<<<END_NIMBUS_SHIZUKU>>>")
                         appendLine()
-                        append("Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке.")
+                        append("Прослушай голосовое сообщение и ответь кратко, естественно и по делу на том же языке.")
                     }
                 } else {
                     "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке (без тегов [cite: ...])."
@@ -1164,8 +1183,8 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 16L)
-                            val outText = recorded.output.take(4000)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 12L)
+                            val outText = recorded.output.take(3000)
                             val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
                                 withContext(Dispatchers.IO) {
                                     webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
@@ -1179,11 +1198,13 @@ fun AssistantOverlayContent(
                                     appendLine("```")
                                     appendLine(outText)
                                     appendLine("```")
+                                    if (!recorded.uiSummary.isNullOrBlank()) {
+                                        appendLine("Элементы экрана (точные координаты X,Y): ${recorded.uiSummary}")
+                                    }
                                     if (mediaPair != null) {
-                                        appendLine("К сообщению прикреплена видеозапись экрана (или скриншот), снятая во время выполнения команды.")
-                                        append("Посмотри, получилось ли выполнить задачу: если нужен следующий шаг — выведи следующую команду [[SHIZUKU:...]]. Если всё готово — ответь пользователю кратко и естественно, не повторяя shell-команду и технический вывод.")
+                                        append("К сообщению прикреплён свежий скриншот экрана после команды. Если нужен следующий шаг — выведи [[SHIZUKU:...]] (используй точные X,Y выше). Если готово — ответь кратко, без команд и тегов [cite: ...].")
                                     } else {
-                                        append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                        append("Ответь кратко по результату, без команд и тегов [cite: ...].")
                                     }
                                 },
                                 includeScreenshot = false,

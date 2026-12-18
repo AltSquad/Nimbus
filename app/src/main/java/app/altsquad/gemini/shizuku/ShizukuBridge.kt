@@ -27,7 +27,8 @@ data class ShizukuRecordedResult(
     val output: String,
     val mediaBytes: ByteArray?,
     val mediaFileName: String?,
-    val mediaMimeType: String?
+    val mediaMimeType: String?,
+    val uiSummary: String? = null
 )
 
 class ShizukuBridge(context: Context) {
@@ -165,39 +166,112 @@ class ShizukuBridge(context: Context) {
         return dir
     }
 
-    suspend fun captureScreenJpeg(maxWidth: Int = 720, quality: Int = 76): ByteArray? = withContext(Dispatchers.IO) {
+    private fun runShellRawBytes(command: String, timeoutSeconds: Long = 6L): ByteArray? {
+        return runCatching {
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            method.isAccessible = true
+            val proc = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+            val bytes = proc.inputStream.readBytes()
+            proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            runCatching { proc.destroy() }
+            bytes.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    suspend fun captureScreenJpeg(maxWidth: Int = 720, quality: Int = 72): ByteArray? = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) return@withContext null
-        val pngFile = File(sharedShellCacheDir(), "screen_${System.currentTimeMillis()}.png")
-        try {
-            val escapedPath = pngFile.absolutePath.replace("'", "'\\''")
-            val res = runShell("screencap -p '$escapedPath'", timeoutSeconds = 8L)
-            if (res.isFailure || !pngFile.exists() || pngFile.length() <= 0L) return@withContext null
-            val bmp = BitmapFactory.decodeFile(pngFile.absolutePath) ?: return@withContext null
+        // Fast path: stream PNG directly over pipe (no FUSE disk I/O, no SELinux denial)
+        val rawPng = runShellRawBytes("screencap -p", timeoutSeconds = 6L)
+        val bmp = if (rawPng != null && rawPng.size > 512) {
+            BitmapFactory.decodeByteArray(rawPng, 0, rawPng.size)
+        } else {
+            val pngFile = File(sharedShellCacheDir(), "screen_${System.currentTimeMillis()}.png")
             try {
-                val scaled = if (bmp.width > maxWidth && maxWidth > 0) {
-                    val targetH = ((bmp.height.toFloat() / bmp.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
-                    Bitmap.createScaledBitmap(bmp, maxWidth, targetH, true)
-                } else {
-                    bmp
-                }
-                val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                if (scaled !== bmp) scaled.recycle()
-                out.toByteArray().takeIf { it.isNotEmpty() }
+                val escapedPath = pngFile.absolutePath.replace("'", "'\\''")
+                val res = runShell("screencap -p '$escapedPath'", timeoutSeconds = 6L)
+                if (res.isSuccess && pngFile.exists() && pngFile.length() > 512L) {
+                    BitmapFactory.decodeFile(pngFile.absolutePath)
+                } else null
             } finally {
-                bmp.recycle()
+                runCatching { pngFile.delete() }
             }
+        } ?: return@withContext null
+
+        try {
+            val scaled = if (bmp.width > maxWidth && maxWidth > 0) {
+                val targetH = ((bmp.height.toFloat() / bmp.width.toFloat()) * maxWidth).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(bmp, maxWidth, targetH, true)
+            } else {
+                bmp
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            if (scaled !== bmp) scaled.recycle()
+            out.toByteArray().takeIf { it.isNotEmpty() }
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { pngFile.delete() }
+            bmp.recycle()
         }
+    }
+
+    suspend fun dumpUiElementsSummary(maxItems: Int = 40): String? = withContext(Dispatchers.IO) {
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val xml = runShell(
+            "uiautomator dump /data/local/tmp/nimbus_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/nimbus_ui.xml && rm -f /data/local/tmp/nimbus_ui.xml",
+            timeoutSeconds = 4L
+        ).getOrNull().orEmpty()
+        if (!xml.contains("<node")) return@withContext null
+
+        val nodeRegex = Regex("<node\\b[^>]*>")
+        val attrText = Regex("\\btext=\"([^\"]+)\"")
+        val attrDesc = Regex("\\bcontent-desc=\"([^\"]+)\"")
+        val attrClickable = Regex("\\bclickable=\"true\"")
+        val attrBounds = Regex("\\bbounds=\"\\[(\\d+),(\\d+)]\\[(\\d+),(\\d+)]\"")
+        val attrClass = Regex("\\bclass=\"[^\"]*\\.([^.\"]+)\"")
+
+        val lines = mutableListOf<String>()
+        val seen = HashSet<String>()
+        for (m in nodeRegex.findAll(xml)) {
+            val node = m.value
+            val label = (attrText.find(node)?.groupValues?.get(1)
+                ?: attrDesc.find(node)?.groupValues?.get(1))
+                ?.replace("&quot;", "\"")
+                ?.replace("&amp;", "&")
+                ?.replace("\n", " ")
+                ?.trim()
+                ?.take(42)
+                .orEmpty()
+            val clickable = attrClickable.containsMatchIn(node)
+            if (label.isEmpty() && !clickable) continue
+            val b = attrBounds.find(node) ?: continue
+            val x1 = b.groupValues[1].toIntOrNull() ?: continue
+            val y1 = b.groupValues[2].toIntOrNull() ?: continue
+            val x2 = b.groupValues[3].toIntOrNull() ?: continue
+            val y2 = b.groupValues[4].toIntOrNull() ?: continue
+            if (x2 <= x1 || y2 <= y1) continue
+            val cx = (x1 + x2) / 2
+            val cy = (y1 + y2) / 2
+            val kind = attrClass.find(node)?.groupValues?.get(1)?.take(14).orEmpty()
+            val tag = if (label.isNotEmpty()) "\"$label\"" else kind.ifEmpty { "btn" }
+            val line = "$tag ($cx,$cy)"
+            if (seen.add(line)) {
+                lines.add(line)
+                if (lines.size >= maxItems) break
+            }
+        }
+        if (lines.isEmpty()) null else lines.joinToString("; ")
     }
 
     suspend fun runShellWithScreenRecord(
         command: String,
-        timeoutSeconds: Long = 16L,
-        postSettleMs: Long = 650L
+        timeoutSeconds: Long = 12L,
+        postSettleMs: Long = 450L
     ): ShizukuRecordedResult = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) {
             return@withContext ShizukuRecordedResult(
@@ -207,54 +281,26 @@ class ShizukuBridge(context: Context) {
                 mediaMimeType = null
             )
         }
-        val sizeArg = buildRecordSizeArg(getScreenResolution())
-        val stamp = System.currentTimeMillis()
-        val dir = sharedShellCacheDir()
-        val mp4File = File(dir, "action_$stamp.mp4")
-        val mp4Path = mp4File.absolutePath.replace("'", "'\\''")
-        val settleSec = (postSettleMs.coerceIn(350L, 2000L) / 1000.0)
         // IMPORTANT: never redirect $command stdout/stderr directly to a FUSE/app_data file!
-        // Android cmd services (input, pm, am, package, activity) pass stdout/stderr FDs to
-        // system_server over Binder, and SELinux rejects FUSE FDs with Failed transaction.
-        // Piping through `| cat` keeps the FD as shell:fifo_file (pipefs), which system_server accepts.
-        val wrapped = buildString {
-            append("screenrecord ${sizeArg}--bit-rate 500000 --time-limit 4 '$mp4Path' </dev/null >/dev/null 2>&1 & ")
-            append("REC_PID=$!; ")
-            append("sleep 0.15; ")
-            append("( $command ) </dev/null 2>&1 | cat; ")
-            append("sleep $settleSec; ")
-            append("kill -INT \$REC_PID 2>/dev/null; ")
-            append("wait \$REC_PID 2>/dev/null")
-        }
-        try {
-            val res = runShell(wrapped, timeoutSeconds = timeoutSeconds)
-            val textOut = res.getOrElse { err ->
-                "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}"
-            }.ifBlank { "(пустой вывод)" }
-            val mp4Bytes = if (mp4File.exists() && mp4File.length() in 2048L..(2L * 1024L * 1024L)) {
-                runCatching { mp4File.readBytes() }.getOrNull()
-            } else {
-                null
-            }
-            if (mp4Bytes != null && mp4Bytes.isNotEmpty()) {
-                ShizukuRecordedResult(
-                    output = textOut,
-                    mediaBytes = mp4Bytes,
-                    mediaFileName = "shizuku_action.mp4",
-                    mediaMimeType = "video/mp4"
-                )
-            } else {
-                val fallbackShot = captureScreenJpeg()
-                ShizukuRecordedResult(
-                    output = textOut,
-                    mediaBytes = fallbackShot,
-                    mediaFileName = if (fallbackShot != null) "shizuku_after.jpg" else null,
-                    mediaMimeType = if (fallbackShot != null) "image/jpeg" else null
-                )
-            }
-        } finally {
-            runCatching { mp4File.delete() }
-        }
+        // Piping through `</dev/null 2>&1 | cat` keeps stdout as shell:fifo_file (pipefs),
+        // preventing SELinux Binder Failed transaction errors on input/pm/am/cmd.
+        val settleSec = (postSettleMs.coerceIn(250L, 1500L) / 1000.0)
+        val wrapped = "( $command ) </dev/null 2>&1 | cat; sleep $settleSec"
+        val res = runShell(wrapped, timeoutSeconds = timeoutSeconds)
+        val textOut = res.getOrElse { err ->
+            "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}"
+        }.ifBlank { "(пустой вывод)" }
+
+        // Instant post-action JPEG + exact UI center coordinates (much faster & more reliable than MP4 transcoding)
+        val afterShot = captureScreenJpeg(maxWidth = 720, quality = 72)
+        val uiSummary = dumpUiElementsSummary()
+        ShizukuRecordedResult(
+            output = textOut,
+            mediaBytes = afterShot,
+            mediaFileName = if (afterShot != null) "screen_after.jpg" else null,
+            mediaMimeType = if (afterShot != null) "image/jpeg" else null,
+            uiSummary = uiSummary
+        )
     }
 
     companion object {

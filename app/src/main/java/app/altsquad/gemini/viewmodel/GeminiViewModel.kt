@@ -3300,11 +3300,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             .trim()
         if (cleanCmd.isEmpty()) return
         viewModelScope.launch {
-            showSnackbar("Shizuku: выполняю команду и записываю экран...")
-            val recorded = shizukuBridge.runShellWithScreenRecord(cleanCmd, timeoutSeconds = 16L)
+            showSnackbar("Shizuku: выполняю команду...")
+            val recorded = shizukuBridge.runShellWithScreenRecord(cleanCmd, timeoutSeconds = 12L)
             val outputText = recorded.output
-            val trimmedOut = if (outputText.length > 6000) {
-                outputText.take(6000) + "\n...(вывод обрезан)"
+            val trimmedOut = if (outputText.length > 4000) {
+                outputText.take(4000) + "\n...(вывод обрезан)"
             } else {
                 outputText
             }
@@ -3337,11 +3337,13 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     appendLine("```")
                     appendLine(trimmedOut)
                     appendLine("```")
+                    if (!recorded.uiSummary.isNullOrBlank()) {
+                        appendLine("Элементы экрана (точные координаты X,Y): ${recorded.uiSummary}")
+                    }
                     if (attachedVisual) {
-                        appendLine("К сообщению прикреплена видеозапись экрана (или скриншот), снятая во время выполнения команды.")
-                        append("Проверь по ней, получилось ли выполнить задачу: если нужен следующий шаг — выведи следующую команду [[SHIZUKU:...]], иначе кратко ответь пользователю.")
+                        append("К сообщению прикреплён свежий скриншот экрана после команды. Если нужен следующий шаг — выведи [[SHIZUKU:...]] (используй точные X,Y выше). Если готово — кратко ответь пользователю без тегов [cite: ...].")
                     } else {
-                        append("Продолжи ответ пользователю с учётом этого результата.")
+                        append("Продолжи ответ пользователю с учётом этого результата (без тегов [cite: ...]).")
                     }
                 }
             )
