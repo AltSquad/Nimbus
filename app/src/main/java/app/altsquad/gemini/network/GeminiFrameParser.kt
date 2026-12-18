@@ -331,8 +331,9 @@ internal object GeminiFrameParser {
         val mergedTaskSteps = if (isExecutedScriptArtifact && rawCanvasArtifact != null) {
             val scriptDetail = rawCanvasArtifact.content.trim()
             val alreadyInTasks = taskExtraction.steps.any { step ->
-                step.detail.trim() == scriptDetail ||
-                    (scriptDetail.length >= 32 && step.detail.contains(scriptDetail.take(48)))
+                val d = step.details.orEmpty().trim()
+                d == scriptDetail ||
+                    (scriptDetail.length >= 32 && d.contains(scriptDetail.take(48)))
             }
             if (alreadyInTasks) {
                 taskExtraction.steps
@@ -340,7 +341,7 @@ internal object GeminiFrameParser {
                 taskExtraction.steps + TaskStep(
                     title = rawCanvasArtifact.title.ifBlank { "Скрипт ${rawCanvasArtifact.language.uppercase()}" },
                     status = "Скрипт",
-                    detail = scriptDetail
+                    details = scriptDetail
                 )
             }
         } else {
