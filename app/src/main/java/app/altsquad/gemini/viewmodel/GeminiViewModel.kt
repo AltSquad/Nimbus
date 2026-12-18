@@ -3296,13 +3296,34 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             .trim()
         if (cleanCmd.isEmpty()) return
         viewModelScope.launch {
-            showSnackbar("Shizuku: выполняю команду...")
-            val result = shizukuBridge.runShell(cleanCmd, timeoutSeconds = 20L)
-            val outputText = result.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }
+            showSnackbar("Shizuku: выполняю команду и записываю экран...")
+            val recorded = shizukuBridge.runShellWithScreenRecord(cleanCmd, timeoutSeconds = 26L)
+            val outputText = recorded.output
             val trimmedOut = if (outputText.length > 6000) {
                 outputText.take(6000) + "\n...(вывод обрезан)"
             } else {
                 outputText
+            }
+            var attachedVisual = false
+            if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
+                val savedFile = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dir = java.io.File(getApplication<android.app.Application>().cacheDir, "shizuku_uploads").apply { mkdirs() }
+                        val f = java.io.File(dir, "${System.currentTimeMillis()}_${recorded.mediaFileName}")
+                        f.writeBytes(recorded.mediaBytes)
+                        f
+                    }.getOrNull()
+                }
+                if (savedFile != null) {
+                    val att = ChatAttachment(
+                        id = "shizuku_${System.currentTimeMillis()}",
+                        localUri = android.net.Uri.fromFile(savedFile).toString(),
+                        fileName = recorded.mediaFileName,
+                        mimeType = recorded.mediaMimeType
+                    )
+                    _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + att) }
+                    attachedVisual = true
+                }
             }
             sendMessage(
                 rawPrompt = buildString {
@@ -3312,7 +3333,12 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     appendLine("```")
                     appendLine(trimmedOut)
                     appendLine("```")
-                    append("Продолжи ответ пользователю с учётом этого результата.")
+                    if (attachedVisual) {
+                        appendLine("К сообщению прикреплена видеозапись экрана (или скриншот), снятая во время выполнения команды.")
+                        append("Проверь по ней, получилось ли выполнить задачу: если нужен следующий шаг — выведи следующую команду [[SHIZUKU:...]], иначе кратко ответь пользователю.")
+                    } else {
+                        append("Продолжи ответ пользователю с учётом этого результата.")
+                    }
                 }
             )
         }

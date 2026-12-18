@@ -43,6 +43,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -1173,11 +1175,8 @@ fun ChatScreen(
                     val headerStyle = ChatHeaderStyle.fromString(uiState.settings.chatHeaderStyle)
                     val useHeaderIconPills = headerStyle == ChatHeaderStyle.PROGRESSIVE_BLUR ||
                         headerStyle == ChatHeaderStyle.GRADIENT
-                    val headerPillColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f)
-                    val headerPillBorder = BorderStroke(
-                        0.5.dp,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
-                    )
+                    val headerPillColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    val headerPillBorder: BorderStroke? = null
 
                     ChatHeaderContainer(
                         style = headerStyle,
@@ -1828,7 +1827,7 @@ fun ChatScreen(
                             .align(Alignment.BottomCenter)
                             .zIndex(12f)
                             .fillMaxWidth()
-                            .padding(bottom = bottomBarClearanceDp + 8.dp, start = 20.dp, end = 20.dp),
+                            .padding(bottom = bottomBarClearanceDp + 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         val currentSnackbar = snackbarHostState.currentSnackbarData
@@ -1836,34 +1835,113 @@ fun ChatScreen(
                             targetState = currentSnackbar,
                             contentAlignment = Alignment.Center,
                             transitionSpec = {
-                                (fadeIn(tween(140)) +
-                                    slideInVertically(tween(180)) { it / 3 } +
-                                    scaleIn(tween(160), initialScale = 0.95f)) togetherWith
-                                    fadeOut(tween(75))
+                                (fadeIn(tween(160)) +
+                                    slideInVertically(tween(220)) { it / 2 } +
+                                    scaleIn(
+                                        spring(dampingRatio = 0.72f, stiffness = 460f),
+                                        initialScale = 0.90f
+                                    )) togetherWith
+                                    (fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.94f))
                             },
                             label = "nimbus_snackbar_anim"
                         ) { data ->
                             if (data != null) {
-                                val dismissState = rememberSwipeToDismissBoxState(
-                                    confirmValueChange = { value ->
-                                        if (value != SwipeToDismissBoxValue.Settled) {
-                                            data.dismiss()
-                                            true
-                                        } else {
-                                            false
-                                        }
+                                val offsetX = remember(data) { androidx.compose.animation.core.Animatable(0f) }
+                                var isDraggingToast by remember(data) { mutableStateOf(false) }
+                                var crossedThreshold by remember(data) { mutableStateOf(false) }
+                                var lastDragVelocity by remember(data) { mutableFloatStateOf(0f) }
+                                val thresholdPx = with(density) { 84.dp.toPx() }
+                                val exitDistancePx = with(density) { 440.dp.toPx() }
+
+                                // Auto-dismiss after 3.2s (paused while user is dragging)
+                                LaunchedEffect(data, isDraggingToast) {
+                                    if (!isDraggingToast) {
+                                        kotlinx.coroutines.delay(3200L)
+                                        data.dismiss()
                                     }
-                                )
-                                SwipeToDismissBox(
-                                    state = dismissState,
-                                    backgroundContent = {},
-                                    modifier = Modifier.wrapContentWidth()
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp),
+                                    contentAlignment = Alignment.Center
                                 ) {
+                                    val progress = (kotlin.math.abs(offsetX.value) / thresholdPx).coerceIn(0f, 1.8f)
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHighest,
                                         contentColor = MaterialTheme.colorScheme.onSurface,
-                                        shadowElevation = 6.dp
+                                        shadowElevation = 6.dp,
+                                        modifier = Modifier
+                                            .graphicsLayer {
+                                                translationX = offsetX.value
+                                                rotationZ = (offsetX.value / 42f).coerceIn(-6f, 6f)
+                                                val scale = (1f - (progress * 0.04f)).coerceIn(0.92f, 1f)
+                                                scaleX = scale
+                                                scaleY = scale
+                                                alpha = (1f - (kotlin.math.abs(offsetX.value) / (exitDistancePx * 0.85f))).coerceIn(0f, 1f)
+                                            }
+                                            .pointerInput(data) {
+                                                detectHorizontalDragGestures(
+                                                    onDragStart = {
+                                                        isDraggingToast = true
+                                                        crossedThreshold = false
+                                                        lastDragVelocity = 0f
+                                                        NimbusHaptics.tick(context)
+                                                    },
+                                                    onHorizontalDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        lastDragVelocity = dragAmount
+                                                        val next = offsetX.value + dragAmount
+                                                        scope.launch { offsetX.snapTo(next) }
+                                                        val nowCrossed = kotlin.math.abs(next) >= thresholdPx
+                                                        if (nowCrossed != crossedThreshold) {
+                                                            crossedThreshold = nowCrossed
+                                                            NimbusHaptics.tick(context)
+                                                        }
+                                                    },
+                                                    onDragEnd = {
+                                                        isDraggingToast = false
+                                                        val current = offsetX.value
+                                                        val shouldDismiss = kotlin.math.abs(current) >= thresholdPx ||
+                                                            kotlin.math.abs(lastDragVelocity) >= 24f
+                                                        if (shouldDismiss) {
+                                                            NimbusHaptics.confirm(context)
+                                                            val dir = if (current >= 0f) 1f else -1f
+                                                            scope.launch {
+                                                                offsetX.animateTo(
+                                                                    targetValue = dir * exitDistancePx,
+                                                                    animationSpec = tween(durationMillis = 190)
+                                                                )
+                                                                data.dismiss()
+                                                            }
+                                                        } else {
+                                                            scope.launch {
+                                                                offsetX.animateTo(
+                                                                    targetValue = 0f,
+                                                                    animationSpec = spring(
+                                                                        dampingRatio = 0.58f,
+                                                                        stiffness = 460f
+                                                                    )
+                                                                )
+                                                            }
+                                                        }
+                                                    },
+                                                    onDragCancel = {
+                                                        isDraggingToast = false
+                                                        scope.launch {
+                                                            offsetX.animateTo(
+                                                                targetValue = 0f,
+                                                                animationSpec = spring(
+                                                                    dampingRatio = 0.58f,
+                                                                    stiffness = 460f
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                )
+                                            }
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
@@ -6528,7 +6606,10 @@ private fun TaskOverviewSheet(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val sheetContext = LocalContext.current
                     scripts.forEachIndexed { idx, scriptStep ->
+                        var expanded by remember(scriptStep.title, idx) { mutableStateOf(false) }
+                        val hasDetails = !scriptStep.details.isNullOrBlank()
                         val shape = when {
                             scripts.size == 1 -> RoundedCornerShape(18.dp)
                             idx == 0 -> RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
@@ -6538,7 +6619,19 @@ private fun TaskOverviewSheet(
                         Surface(
                             shape = shape,
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .then(
+                                    if (hasDetails) {
+                                        Modifier.clickable {
+                                            NimbusHaptics.tick(sheetContext)
+                                            expanded = !expanded
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                         ) {
                             Column(
                                 modifier = Modifier
@@ -6561,32 +6654,43 @@ private fun TaskOverviewSheet(
                                         text = scriptStep.title,
                                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                         color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = if (expanded) Int.MAX_VALUE else 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    if (!scriptStep.details.isNullOrBlank()) {
-                                        IconButton(
-                                            onClick = {
-                                                clipboardManager.setText(AnnotatedString(scriptStep.details))
-                                            },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.ContentCopy,
-                                                contentDescription = "Копировать вывод",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
+                                    if (hasDetails) {
+                                        if (expanded) {
+                                            IconButton(
+                                                onClick = {
+                                                    NimbusHaptics.tick(sheetContext)
+                                                    clipboardManager.setText(AnnotatedString(scriptStep.details.orEmpty()))
+                                                },
+                                                modifier = Modifier.size(26.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ContentCopy,
+                                                    contentDescription = "Копировать вывод",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            }
                                         }
+                                        Icon(
+                                            imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
                                     }
                                 }
-                                if (!scriptStep.details.isNullOrBlank()) {
+                                AnimatedVisibility(visible = expanded && hasDetails) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerLowest,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = scriptStep.details,
+                                            text = scriptStep.details.orEmpty(),
                                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                                             color = MaterialTheme.colorScheme.onSurface,
                                             modifier = Modifier

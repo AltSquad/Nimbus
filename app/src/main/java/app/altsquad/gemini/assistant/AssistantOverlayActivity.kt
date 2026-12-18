@@ -821,7 +821,14 @@ fun AssistantOverlayContent(
         }
     }
 
-    fun submitInlinePrompt(rawPrompt: String, includeScreenshot: Boolean, mediaUrisSnapshot: List<Uri> = attachedMediaUris, speakReply: Boolean = false) {
+    fun submitInlinePrompt(
+        rawPrompt: String,
+        includeScreenshot: Boolean,
+        mediaUrisSnapshot: List<Uri> = attachedMediaUris,
+        speakReply: Boolean = false,
+        extraUploadedAttachments: List<Pair<String, String>> = emptyList(),
+        shizukuStepCount: Int = 0
+    ) {
         val prompt = rawPrompt.trim().ifEmpty {
             when {
                 includeScreenshot -> "Кратко объясни, что на этом экране."
@@ -863,7 +870,7 @@ fun AssistantOverlayContent(
                         } else t
                     }
                     return@launch
-                }
+                } + extraUploadedAttachments
 
                 var receivedText = false
                 var finalResponseText = ""
@@ -926,7 +933,7 @@ fun AssistantOverlayContent(
                             }
                             .toList()
                     } else emptyList()
-                    if (shizukuCmds.isNotEmpty()) {
+                    if (shizukuCmds.isNotEmpty() && shizukuStepCount < 6) {
                         val combinedCmd = shizukuCmds.joinToString(" && ")
                             .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
                             .trim()
@@ -935,8 +942,13 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
-                            val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
-                            val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 26L)
+                            val outText = recorded.output.take(4000)
+                            val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
+                                withContext(Dispatchers.IO) {
+                                    webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
+                                }.getOrNull()?.let { url -> url to recorded.mediaFileName }
+                            } else null
                             submitInlinePrompt(
                                 rawPrompt = buildString {
                                     appendLine("[Вывод Shizuku ADB]")
@@ -945,11 +957,18 @@ fun AssistantOverlayContent(
                                     appendLine("```")
                                     appendLine(outText)
                                     appendLine("```")
-                                    append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                    if (mediaPair != null) {
+                                        appendLine("К сообщению прикреплена видеозапись экрана (или скриншот), снятая во время выполнения команды.")
+                                        append("Посмотри, получилось ли выполнить задачу: если нужен следующий шаг — выведи следующую команду [[SHIZUKU:...]]. Если всё готово — ответь пользователю кратко и естественно, не повторяя shell-команду и технический вывод.")
+                                    } else {
+                                        append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                    }
                                 },
                                 includeScreenshot = false,
                                 mediaUrisSnapshot = emptyList(),
-                                speakReply = shouldSpeak
+                                speakReply = shouldSpeak,
+                                extraUploadedAttachments = listOfNotNull(mediaPair),
+                                shizukuStepCount = shizukuStepCount + 1
                             )
                         }
                     } else if (shouldSpeak) {
@@ -1046,10 +1065,24 @@ fun AssistantOverlayContent(
 
                 baseAttachments += (uploadedAudioUrl to audioFile.name)
 
-                val audioPromptText = if (shizukuAiEnabled && shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY) {
+                val shizukuReady = shizukuAiEnabled &&
+                    shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY
+                if (shizukuReady && !includeScreenshot) {
+                    val liveScreen = shizukuBridge.captureScreenJpeg()
+                    if (liveScreen != null) {
+                        val uploadedScreen = withContext(Dispatchers.IO) {
+                            webClient.uploadFile(liveScreen, "screen_now.jpg", "image/jpeg")
+                        }.getOrNull()
+                        if (uploadedScreen != null) {
+                            baseAttachments += (uploadedScreen to "screen_now.jpg")
+                        }
+                    }
+                }
+
+                val audioPromptText = if (shizukuReady) {
                     buildString {
                         appendLine("<<<NIMBUS_SHIZUKU>>>")
-                        appendLine("Важно: ты сам ничего не запускаешь — на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell). Если пользователь в голосовом сообщении просит выполнить действие на Android-телефоне (открыть приложение вроде TikTok/Telegram/Настроек, изменить яркость/громкость/Wi-Fi/Bluetooth, проверить батарею и т.д.), не отказывай и не пиши про отсутствие доступа — выведи на отдельной строке текстовый тег [[SHIZUKU:команда]] без префикса adb shell (для запуска приложения используй monkey -p <package> -c android.intent.category.LAUNCHER 1). Парсер Nimbus сам выполнит команду и пришлёт stdout/stderr.")
+                        appendLine("Важно: ты видишь текущий экран Android-телефона (прикреплён скриншот), а на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell). Если пользователь просит выполнить действие на устройстве (открыть приложение, нажать на элемент, пролистать, изменить яркость/громкость/Wi-Fi/Bluetooth, проверить экран и т.д.), не отказывай — выведи на отдельной строке текстовый тег [[SHIZUKU:команда]] без префикса adb shell (например monkey -p <package> -c android.intent.category.LAUNCHER 1, input tap X Y, input swipe, settings put ...). Во время выполнения команды клиент запишет видео с экрана и отправит его тебе вместе с выводом, чтобы ты увидел результат и при необходимости выполнил следующий шаг.")
                         appendLine("<<<END_NIMBUS_SHIZUKU>>>")
                         appendLine()
                         append("Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке.")
@@ -1127,8 +1160,13 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
-                            val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
-                            val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 26L)
+                            val outText = recorded.output.take(4000)
+                            val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
+                                withContext(Dispatchers.IO) {
+                                    webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
+                                }.getOrNull()?.let { url -> url to recorded.mediaFileName }
+                            } else null
                             submitInlinePrompt(
                                 rawPrompt = buildString {
                                     appendLine("[Вывод Shizuku ADB]")
@@ -1137,11 +1175,18 @@ fun AssistantOverlayContent(
                                     appendLine("```")
                                     appendLine(outText)
                                     appendLine("```")
-                                    append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                    if (mediaPair != null) {
+                                        appendLine("К сообщению прикреплена видеозапись экрана (или скриншот), снятая во время выполнения команды.")
+                                        append("Посмотри, получилось ли выполнить задачу: если нужен следующий шаг — выведи следующую команду [[SHIZUKU:...]]. Если всё готово — ответь пользователю кратко и естественно, не повторяя shell-команду и технический вывод.")
+                                    } else {
+                                        append("Ответь пользователю кратко и естественно по результату, не повторяя shell-команду и технический вывод.")
+                                    }
                                 },
                                 includeScreenshot = false,
                                 mediaUrisSnapshot = emptyList(),
-                                speakReply = shouldSpeak
+                                speakReply = shouldSpeak,
+                                extraUploadedAttachments = listOfNotNull(mediaPair),
+                                shizukuStepCount = 1
                             )
                         }
                     } else if (shouldSpeak) {
