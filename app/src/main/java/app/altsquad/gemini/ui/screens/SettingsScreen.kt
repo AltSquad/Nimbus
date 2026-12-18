@@ -509,7 +509,16 @@ fun SettingsScreen(
                     onClearAllChats = { viewModel.clearAllChats() }
                 )
 
-                SettingsPage.SHIZUKU -> ShizukuSubPage()
+                SettingsPage.SHIZUKU -> ShizukuSubPage(
+                    shizukuAiEnabled = uiState.settings.shizukuAiEnabled,
+                    autoApproveCommands = uiState.settings.autoApproveCommands,
+                    onShizukuAiEnabledChange = { enabled ->
+                        viewModel.updateSettings { it.copy(shizukuAiEnabled = enabled) }
+                    },
+                    onAutoApproveChange = { enabled ->
+                        viewModel.updateSettings { it.copy(autoApproveCommands = enabled) }
+                    }
+                )
 
                 SettingsPage.NETWORK_DIAGNOSTICS -> NetworkDiagnosticsSubPage(
                     settings = uiState.settings,
@@ -2690,7 +2699,12 @@ private fun SettingsToggleCard(
 
 
 @Composable
-private fun ShizukuSubPage() {
+private fun ShizukuSubPage(
+    shizukuAiEnabled: Boolean,
+    autoApproveCommands: Boolean,
+    onShizukuAiEnabledChange: (Boolean) -> Unit,
+    onAutoApproveChange: (Boolean) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val bridge = remember(context) { ShizukuBridge(context) }
@@ -2731,7 +2745,31 @@ private fun ShizukuSubPage() {
             )
         }
 
-        SettingsGroup(title = "Выполнение ADB-команды") {
+        SettingsGroup(title = "Доступ для ИИ в чате") {
+            SettingsToggleCard(
+                position = SegmentedPosition.FIRST,
+                icon = Icons.Rounded.Terminal,
+                title = "Разрешить ИИ команды Shizuku",
+                subtitle = "Gemini сможет выполнять ADB/shell-команды на устройстве и получать их вывод прямо в чате",
+                checked = shizukuAiEnabled,
+                onCheckedChange = { enabled ->
+                    if (enabled && status == ShizukuStatus.PERMISSION_REQUIRED) {
+                        bridge.requestPermission()
+                    }
+                    onShizukuAiEnabledChange(enabled)
+                }
+            )
+            SettingsToggleCard(
+                position = SegmentedPosition.LAST,
+                icon = Icons.Rounded.Check,
+                title = "Выполнять без подтверждения",
+                subtitle = "Автоматически запускать предложенные ИИ команды без нажатия «Разрешить»",
+                checked = autoApproveCommands,
+                onCheckedChange = onAutoApproveChange
+            )
+        }
+
+        SettingsGroup(title = "Проверка ADB-команды вручную") {
             SegmentedCard(position = SegmentedPosition.SINGLE) {
                 Column(
                     modifier = Modifier
