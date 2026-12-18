@@ -6690,6 +6690,9 @@ private fun stripNimbusSystemPrefix(raw: String): String {
     if (out.contains("[Система Nimbus:")) {
         out = out.replace(nimbusSystemPrefixRegex, "").trimStart()
     }
+    if (out.trim().startsWith("Прослушай голосовое сообщение пользователя и ответь")) {
+        return "Голосовое сообщение"
+    }
     return out
 }
 

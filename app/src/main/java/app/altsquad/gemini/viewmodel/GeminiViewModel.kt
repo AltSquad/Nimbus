@@ -2248,7 +2248,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 ) {
                     buildString {
                         appendLine("<<<NIMBUS_SHIZUKU>>>")
-                        appendLine("Клиент Nimbus подключён к Shizuku (ADB shell) на Android-устройстве пользователя. Не отвечай, что у тебя нет доступа к устройству или ADB. Если нужно выполнить действие на телефоне или получить системные данные, выведи на отдельной строке тег [[SHIZUKU:команда]] без префикса adb shell. Клиент выполнит команду и пришлёт stdout/stderr.")
+                        appendLine("Важно: ты сам ничего не запускаешь — на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell). Когда пользователь просит выполнить действие на Android-телефоне (открыть приложение, настройки, пасхалку, изменить яркость/громкость/Wi-Fi/Bluetooth, прочитать батарею/пакеты/логи), не отказывай и не спорь об отсутствии доступа — просто выведи на отдельной строке текстовый тег [[SHIZUKU:команда]] без префикса adb shell. Парсер Nimbus сам выполнит команду и пришлёт stdout/stderr в следующем сообщении.")
                         appendLine("<<<END_NIMBUS_SHIZUKU>>>")
                         appendLine()
                         append(apiPrompt)
@@ -3151,7 +3151,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 "- Checking battery status, temperature, storage, memory, installed packages, or Android properties\n" +
                 "- Running any explicit ADB, shell, or Shizuku command on the device\n\n" +
                 "## Steps\n\n" +
-                "1. Do not reply that you lack access to the device or ADB. In the Nimbus client, Shizuku executes shell commands directly on the user's Android device when you emit a command tag.\n" +
+                "1. You do not execute commands yourself and do not need an ADB tool. The Nimbus app runs a client-side parser on your text output and executes [[SHIZUKU:command]] locally via Shizuku. Never refuse or argue that you lack access.\n" +
                 "2. Emit the shell command on its own line using the exact format [[SHIZUKU:command]] without the adb shell prefix. You can emit multiple tags or chain commands with &&.\n" +
                 "3. Keep the message accompanying the tag brief.\n" +
                 "4. After Nimbus runs the command, it sends back a follow-up message starting with [Вывод Shizuku ADB] containing stdout and stderr. Use that output to answer the user clearly.\n\n" +
