@@ -3434,8 +3434,8 @@ private fun AssistantMessageBlock(
                 message.text
                     .replace(Regex("https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/[^\\s)]*\\n*", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("(?m)^[0-9a-fA-F]{4,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"), "")
-                    .replace(Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE), "")
-                    .replace(Regex("""\[\[SHIZUKU:[^\]]*$""", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("""\[\[SHIZUKU:[\s\S]*$""", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("""\n{3,}"""), "\n\n")
                     .trim()
             }
