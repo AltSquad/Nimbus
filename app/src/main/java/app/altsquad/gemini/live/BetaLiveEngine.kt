@@ -3,8 +3,7 @@ package app.altsquad.gemini.live
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Rect
+import app.altsquad.gemini.network.DiscoveredModel
 import app.altsquad.gemini.network.GeminiWebClient
 import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.shizuku.ShizukuStatus
@@ -25,7 +24,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.security.MessageDigest
 
 enum class LiveCaptureMode {
     CAMERA,
@@ -36,7 +34,20 @@ enum class LiveAgentRole(val label: String) {
     IDLE("Ожидание"),
     COORDINATOR("Агент 3 · Диспетчер"),
     VISION("Агент 1 · Видео и зрение"),
-    CURSOR("Агент 2 · Курсор и ADB")
+    CURSOR("Агент 2 · Курсор (Hydrogen)")
+}
+
+data class AgentModelConfig(
+    val model: DiscoveredModel? = null,
+    val thinkingLevel: Int? = null // 0 = без раздумий, 1 = низкий, 4 = средний, 2 = высокий, null = авто
+) {
+    fun thinkingLabel(): String = when (thinkingLevel) {
+        0 -> "Без раздумий"
+        1 -> "Низкий"
+        4 -> "Средний"
+        2 -> "Высокий"
+        else -> "Авто"
+    }
 }
 
 data class HighlightRegion(
@@ -48,8 +59,10 @@ data class HighlightRegion(
 )
 
 sealed interface CursorAction {
+    data class Move(val normX: Float, val normY: Float) : CursorAction
     data class Tap(val normX: Float, val normY: Float) : CursorAction
     data class Swipe(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val durationMs: Int = 300) : CursorAction
+    data class Scroll(val normX: Float, val normY: Float, val vscroll: Float) : CursorAction
     data class Type(val text: String) : CursorAction
     data class Key(val keyCode: Int) : CursorAction
     data class Adb(val command: String) : CursorAction
@@ -70,19 +83,22 @@ data class BetaLiveUiState(
     val cursorVisible: Boolean = false,
     val cursorClicking: Boolean = false,
     val lastReply: String = "",
+    val stepCount: Int = 0,
     val requestsCount: Int = 0,
-    val maxAutoSteps: Int = 5,
+    val coordinatorConfig: AgentModelConfig = AgentModelConfig(thinkingLevel = 4),
+    val visionConfig: AgentModelConfig = AgentModelConfig(thinkingLevel = 1),
+    val cursorConfig: AgentModelConfig = AgentModelConfig(thinkingLevel = 0),
     val actionLog: List<String> = emptyList()
 )
 
 /**
- * 3-Agent Rate-Limit-Conscious Live Engine:
- * - Agent 3 (Coordinator): Decides whether Vision needs a video/screen upload or if compact
- *   Shizuku UI hierarchy suffices, enforces cooldowns & step caps, and batches cursor actions.
- * - Agent 1 (Vision): Sends up to 60s rolling video/screen buffer + audio/prompt to Gemini,
- *   extracts [[HIGHLIGHT:...]] regions, and speaks replies via Gemini neural TTS.
- * - Agent 2 (Cursor/Keyboard Actuator): Animates the virtual cursor and executes batched
- *   ADB tap/swipe/type/key/shell actions through ShizukuBridge.
+ * Autonomous 3-Agent Live Engine with role-specific models & thinking levels:
+ * - Agent 3 (Coordinator): Smart model (Pro / Neon, medium thinking) — decides autonomously
+ *   when to inspect video/screen, when to delegate to Cursor, how long to wait, and when to stop.
+ * - Agent 1 (Vision): Multimodal model (Neon / Pro, low thinking) — analyzes rolling 60s video
+ *   or screen captures and returns [[HIGHLIGHT:...]] bounding boxes + visual findings.
+ * - Agent 2 (Cursor/Keyboard Executor): Hydrogen (or fastest model) with NO thinking (level 0) —
+ *   rapidly translates Coordinator instructions into real Android OS mouse (SOURCE_MOUSE) & keyboard actions.
  */
 class BetaLiveEngine(
     private val context: Context,
@@ -95,17 +111,68 @@ class BetaLiveEngine(
     private val _state = MutableStateFlow(BetaLiveUiState())
     val state: StateFlow<BetaLiveUiState> = _state.asStateFlow()
 
-    private var liveCid: String? = null
-    private var liveRid: String? = null
-    private var liveRcid: String? = null
+    private var coordCid: String? = null
+    private var coordRid: String? = null
+    private var coordRcid: String? = null
+
+    private var visionCid: String? = null
+    private var visionRid: String? = null
+    private var visionRcid: String? = null
+
+    private var cursorCid: String? = null
+    private var cursorRid: String? = null
+    private var cursorRcid: String? = null
 
     private var activeTaskJob: Job? = null
     private var screenCaptureJob: Job? = null
-    private var lastApiCallAtMs: Long = 0L
-    private var lastScreenHash: String = ""
 
-    // Rolling 60s screen frame ring buffer (up to 30 frames captured every ~2s)
     private val screenRingBuffer = ArrayDeque<Pair<Long, ByteArray>>()
+    private var modelsInitialized = false
+
+    fun syncAvailableModels(models: List<DiscoveredModel>, fallbackSelected: DiscoveredModel?) {
+        if (models.isEmpty() || modelsInitialized) return
+        modelsInitialized = true
+
+        val hydrogen = models.firstOrNull {
+            it.displayName.contains("hydrogen", ignoreCase = true) ||
+                it.shortName.contains("hydrogen", ignoreCase = true) ||
+                it.id.contains("hydrogen", ignoreCase = true)
+        } ?: models.firstOrNull {
+            it.displayName.contains("flash", ignoreCase = true) ||
+                it.shortName.contains("flash", ignoreCase = true)
+        } ?: models.minByOrNull { it.tierCode } ?: fallbackSelected
+
+        val neonOrPro = models.firstOrNull {
+            it.displayName.contains("pro", ignoreCase = true) ||
+                it.displayName.contains("neon", ignoreCase = true) ||
+                it.shortName.contains("neon", ignoreCase = true)
+        } ?: fallbackSelected ?: models.firstOrNull()
+
+        val visionModel = models.firstOrNull {
+            it.displayName.contains("neon", ignoreCase = true) ||
+                it.displayName.contains("flash", ignoreCase = true)
+        } ?: neonOrPro
+
+        _state.update {
+            it.copy(
+                coordinatorConfig = AgentModelConfig(model = neonOrPro, thinkingLevel = 4),
+                visionConfig = AgentModelConfig(model = visionModel, thinkingLevel = 1),
+                cursorConfig = AgentModelConfig(model = hydrogen, thinkingLevel = 0)
+            )
+        }
+    }
+
+    fun updateCoordinatorConfig(model: DiscoveredModel?, thinkingLevel: Int?) {
+        _state.update { it.copy(coordinatorConfig = AgentModelConfig(model, thinkingLevel)) }
+    }
+
+    fun updateVisionConfig(model: DiscoveredModel?, thinkingLevel: Int?) {
+        _state.update { it.copy(visionConfig = AgentModelConfig(model, thinkingLevel)) }
+    }
+
+    fun updateCursorConfig(model: DiscoveredModel?, thinkingLevel: Int?) {
+        _state.update { it.copy(cursorConfig = AgentModelConfig(model, thinkingLevel)) }
+    }
 
     fun setMode(mode: LiveCaptureMode) {
         if (_state.value.mode == mode) return
@@ -118,7 +185,7 @@ class BetaLiveEngine(
                 statusText = if (mode == LiveCaptureMode.CAMERA) {
                     "Режим камеры (буфер до 60 сек)"
                 } else {
-                    "Режим трансляции экрана (через Shizuku)"
+                    "Режим трансляции экрана (Shizuku)"
                 }
             )
         }
@@ -134,19 +201,11 @@ class BetaLiveEngine(
                 cursorVisible = enabled && it.mode == LiveCaptureMode.SCREEN_SHARE
             )
         }
-        appendLog(if (enabled) "Курсор-агент включён (3-агентный режим)" else "Курсор-агент выключен")
-    }
-
-    fun setMaxAutoSteps(steps: Int) {
-        _state.update { it.copy(maxAutoSteps = steps.coerceIn(1, 8)) }
+        appendLog(if (enabled) "Курсор-агент включён (системная мышь Android)" else "Курсор-агент выключен")
     }
 
     fun updateBufferSeconds(seconds: Int) {
         _state.update { it.copy(bufferSeconds = seconds.coerceIn(0, 60)) }
-    }
-
-    fun clearHighlights() {
-        _state.update { it.copy(highlights = emptyList()) }
     }
 
     fun startScreenRingCapture() {
@@ -162,7 +221,7 @@ class BetaLiveEngine(
                 val res = shizukuBridge.captureScreenPng(tempPng)
                 res.onSuccess { file ->
                     val scaledJpeg = withContext(Dispatchers.IO) {
-                        compressScreenToJpeg(file, maxWidth = 720, quality = 72)
+                        compressScreenToJpeg(file, maxWidth = 720, quality = 74)
                     }
                     if (scaledJpeg != null) {
                         val (bmp, jpegBytes) = scaledJpeg
@@ -187,7 +246,7 @@ class BetaLiveEngine(
                         }
                     }
                 }
-                delay(2000L)
+                delay(1800L)
             }
         }
     }
@@ -209,13 +268,9 @@ class BetaLiveEngine(
                 statusText = "Остановлено"
             )
         }
-        appendLog("Сессия остановлена пользователем")
+        appendLog("Остановлено пользователем")
     }
 
-    /**
-     * Entry point handled by Agent 3 (Coordinator):
-     * Accepts a text prompt and/or recorded audio file + optional rolling camera MP4 clip.
-     */
     fun submitLiveTurn(
         userPrompt: String = "",
         audioFile: File? = null,
@@ -231,8 +286,9 @@ class BetaLiveEngine(
                 _state.update {
                     it.copy(
                         isRunning = true,
+                        stepCount = 0,
                         activeAgent = LiveAgentRole.COORDINATOR,
-                        statusText = "Диспетчер анализирует задачу..."
+                        statusText = "Диспетчер принимает задачу..."
                     )
                 }
 
@@ -240,9 +296,10 @@ class BetaLiveEngine(
                 val useCursorLoop = st.cursorAgentEnabled && shizukuBridge.refreshStatus() == ShizukuStatus.READY
 
                 if (useCursorLoop) {
-                    runThreeAgentCursorLoop(
+                    runAutonomousThreeAgentLoop(
                         initialGoal = userPrompt,
                         audioFile = audioFile,
+                        cameraVideoFile = cameraVideoFile,
                         ttsVoiceName = ttsVoiceName,
                         voiceLanguage = voiceLanguage
                     )
@@ -276,14 +333,57 @@ class BetaLiveEngine(
         }
     }
 
-    private suspend fun enforceRateLimitCooldown() {
-        val elapsed = System.currentTimeMillis() - lastApiCallAtMs
-        if (elapsed < MIN_COOLDOWN_MS) {
-            val waitMs = MIN_COOLDOWN_MS - elapsed
-            _state.update { it.copy(statusText = "Защита лимитов: пауза ${waitMs / 1000f}с...") }
-            delay(waitMs)
+    private suspend fun callAgentModel(
+        role: LiveAgentRole,
+        config: AgentModelConfig,
+        prompt: String,
+        attachments: List<Pair<String, String>> = emptyList()
+    ): String {
+        _state.update {
+            it.copy(
+                activeAgent = role,
+                requestsCount = it.requestsCount + 1
+            )
         }
-        lastApiCallAtMs = System.currentTimeMillis()
+        val (cid, rid, rcid) = when (role) {
+            LiveAgentRole.COORDINATOR -> Triple(coordCid, coordRid, coordRcid)
+            LiveAgentRole.VISION -> Triple(visionCid, visionRid, visionRcid)
+            LiveAgentRole.CURSOR -> Triple(cursorCid, cursorRid, cursorRcid)
+            LiveAgentRole.IDLE -> Triple(null, null, null)
+        }
+
+        var fullReply = ""
+        webClient.streamGenerate(
+            prompt = prompt,
+            cid = cid,
+            rid = rid,
+            rcid = rcid,
+            model = config.model,
+            uploadedAttachments = attachments,
+            isTemporaryChat = true,
+            thinkingLevelOverride = config.thinkingLevel
+        ).collect { chunk ->
+            when (role) {
+                LiveAgentRole.COORDINATOR -> {
+                    if (!chunk.cid.isNullOrBlank()) coordCid = chunk.cid
+                    if (!chunk.rid.isNullOrBlank()) coordRid = chunk.rid
+                    if (!chunk.rcid.isNullOrBlank()) coordRcid = chunk.rcid
+                }
+                LiveAgentRole.VISION -> {
+                    if (!chunk.cid.isNullOrBlank()) visionCid = chunk.cid
+                    if (!chunk.rid.isNullOrBlank()) visionRid = chunk.rid
+                    if (!chunk.rcid.isNullOrBlank()) visionRcid = chunk.rcid
+                }
+                LiveAgentRole.CURSOR -> {
+                    if (!chunk.cid.isNullOrBlank()) cursorCid = chunk.cid
+                    if (!chunk.rid.isNullOrBlank()) cursorRid = chunk.rid
+                    if (!chunk.rcid.isNullOrBlank()) cursorRcid = chunk.rcid
+                }
+                LiveAgentRole.IDLE -> Unit
+            }
+            if (chunk.text.isNotEmpty()) fullReply = chunk.text
+        }
+        return fullReply
     }
 
     private suspend fun runSingleVisionTurn(
@@ -293,50 +393,41 @@ class BetaLiveEngine(
         ttsVoiceName: String,
         voiceLanguage: String
     ) {
-        enforceRateLimitCooldown()
+        val visionCfg = _state.value.visionConfig
         _state.update {
             it.copy(
                 activeAgent = LiveAgentRole.VISION,
-                statusText = "Видео-агент загружает буфер..."
+                statusText = "Видео-агент (${visionCfg.model?.shortName ?: "Авто"}) загружает буфер..."
             )
         }
 
         val attachments = mutableListOf<Pair<String, String>>()
-
-        // 1. Attach camera rolling video (up to 60s) or screen storyboard + latest frame
         if (_state.value.mode == LiveCaptureMode.CAMERA && cameraVideoFile != null && cameraVideoFile.exists() && cameraVideoFile.length() > 2048L) {
             val bytes = withContext(Dispatchers.IO) { cameraVideoFile.readBytes() }
-            val uploaded = withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
                 webClient.uploadFile(bytes, "live_camera_60s.mp4", "video/mp4")
-            }
-            uploaded.onSuccess { url ->
+            }.onSuccess { url ->
                 attachments += (url to "live_camera_60s.mp4")
-                appendLog("Видео-агент: отправлен ролик камеры (${bytes.size / 1024} КБ)")
-            }.onFailure { err ->
-                appendLog("Не удалось загрузить видео: ${err.message}")
+                appendLog("Видео-агент: ролик камеры (${bytes.size / 1024} КБ)")
             }
         } else if (_state.value.mode == LiveCaptureMode.SCREEN_SHARE) {
-            val screenBytes = buildLatestOrStoryboardJpeg()
+            val screenBytes = buildLatestScreenJpeg()
             if (screenBytes != null) {
-                val uploaded = withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     webClient.uploadFile(screenBytes, "live_screen.jpg", "image/jpeg")
-                }
-                uploaded.onSuccess { url ->
+                }.onSuccess { url ->
                     attachments += (url to "live_screen.jpg")
-                    appendLog("Видео-агент: отправлен кадр экрана (${screenBytes.size / 1024} КБ)")
+                    appendLog("Видео-агент: кадр экрана (${screenBytes.size / 1024} КБ)")
                 }
             }
         }
 
-        // 2. Attach user voice audio if recorded
         if (audioFile != null && audioFile.exists() && audioFile.length() > 1024L) {
             val audioBytes = withContext(Dispatchers.IO) { audioFile.readBytes() }
-            val uploaded = withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
                 webClient.uploadFile(audioBytes, audioFile.name, "audio/mp4")
-            }
-            uploaded.onSuccess { url ->
+            }.onSuccess { url ->
                 attachments += (url to audioFile.name)
-                appendLog("Отправлен голос пользователя (${audioBytes.size / 1024} КБ)")
             }
         }
 
@@ -347,41 +438,24 @@ class BetaLiveEngine(
         }
 
         val fullPrompt = buildString {
-            appendLine("Ты работаешь в Live-режиме Nimbus. Перед тобой $modeDesc.")
-            appendLine("Отвечай кратко, живо и понятно (для озвучки голосом).")
-            appendLine("Если нужно выделить объект на камере или элемент на экране, добавь в конце ответа теги в формате:")
-            appendLine("[[HIGHLIGHT:x1,y1,x2,y2|Подпись]] (координаты от 0 до 1000).")
+            appendLine("Ты — Видео-агент в Live-режиме Nimbus. Перед тобой $modeDesc.")
+            appendLine("Отвечай кратко и живо (ответ будет озвучен голосом).")
+            appendLine("Если нужно выделить объект или элемент экрана, добавь в конце теги:")
+            appendLine("[[HIGHLIGHT:x1,y1,x2,y2|Подпись]] (координаты 0..1000).")
             if (userPrompt.isNotBlank()) {
                 appendLine("Запрос пользователя: $userPrompt")
             } else {
-                appendLine("Прослушай прикреплённое аудио пользователя и ответь на него, опираясь на видео/экран.")
+                appendLine("Прослушай прикреплённое аудио пользователя и ответь на него по видео/экрану.")
             }
         }
 
-        _state.update {
-            it.copy(
-                statusText = "Gemini анализирует видео...",
-                requestsCount = it.requestsCount + 1
-            )
-        }
-
-        var fullReply = ""
-        webClient.streamGenerate(
+        _state.update { it.copy(statusText = "Видео-агент анализирует...") }
+        val fullReply = callAgentModel(
+            role = LiveAgentRole.VISION,
+            config = visionCfg,
             prompt = fullPrompt,
-            cid = liveCid,
-            rid = liveRid,
-            rcid = liveRcid,
-            model = null,
-            uploadedAttachments = attachments,
-            isTemporaryChat = true
-        ).collect { chunk ->
-            if (!chunk.cid.isNullOrBlank()) liveCid = chunk.cid
-            if (!chunk.rid.isNullOrBlank()) liveRid = chunk.rid
-            if (!chunk.rcid.isNullOrBlank()) liveRcid = chunk.rcid
-            if (chunk.text.isNotEmpty()) {
-                fullReply = chunk.text
-            }
-        }
+            attachments = attachments
+        )
 
         val parsedHighlights = parseHighlights(fullReply)
         val cleanSpoken = stripControlTags(fullReply)
@@ -392,16 +466,8 @@ class BetaLiveEngine(
                 activeAgent = LiveAgentRole.IDLE,
                 highlights = parsedHighlights,
                 lastReply = cleanSpoken,
-                statusText = if (parsedHighlights.isNotEmpty()) {
-                    "Выделено объектов: ${parsedHighlights.size}"
-                } else {
-                    "Готово"
-                }
+                statusText = if (parsedHighlights.isNotEmpty()) "Выделено: ${parsedHighlights.size}" else "Готово"
             )
-        }
-
-        if (parsedHighlights.isNotEmpty()) {
-            appendLog("Выделены области: ${parsedHighlights.joinToString { it.label }}")
         }
 
         if (cleanSpoken.isNotBlank()) {
@@ -415,145 +481,187 @@ class BetaLiveEngine(
     }
 
     /**
-     * 3-Agent Rate-Limit-Conscious Autonomous Cursor Loop:
-     * - Coordinator checks UI tree + screen diff hash first (avoids re-uploading unchanged frames).
-     * - Requests a BATCH of cursor/keyboard/ADB actions per single Gemini call (cuts requests by 3-5x).
-     * - Agent 2 animates virtual cursor & executes actions via Shizuku.
-     * - Hard capped at maxAutoSteps + 3.5s cooldown between LLM calls.
+     * Fully autonomous 3-Agent Loop — NO hardcoded cooldowns and NO hardcoded 5-step limit!
+     * Coordinator decides itself when to call Vision, when to delegate to Cursor (Hydrogen, no thinking),
+     * when to [[WAIT:ms]], and when to finish with [[DONE]]. Stops immediately on user Stop.
      */
-    private suspend fun runThreeAgentCursorLoop(
+    private suspend fun runAutonomousThreeAgentLoop(
         initialGoal: String,
         audioFile: File?,
+        cameraVideoFile: File?,
         ttsVoiceName: String,
         voiceLanguage: String
     ) {
         val (screenW, screenH) = shizukuBridge.getScreenSize()
-        val maxSteps = _state.value.maxAutoSteps
         var audioAttachment: Pair<String, String>? = null
-
         if (audioFile != null && audioFile.exists() && audioFile.length() > 1024L) {
             val audioBytes = withContext(Dispatchers.IO) { audioFile.readBytes() }
             withContext(Dispatchers.IO) {
                 webClient.uploadFile(audioBytes, audioFile.name, "audio/mp4")
-            }.onSuccess { url ->
-                audioAttachment = url to audioFile.name
-            }
+            }.onSuccess { url -> audioAttachment = url to audioFile.name }
         }
 
-        val goalText = initialGoal.ifBlank { "Выполни голосовую команду пользователя из прикреплённого аудио" }
-        appendLog("Диспетчер: цель принята (макс. $maxSteps шагов)")
+        val goalText = initialGoal.ifBlank { "Выполни голосовую команду пользователя из аудио" }
+        var lastVisionReport = ""
+        var lastCursorResult = ""
+        var step = 0
 
-        for (step in 1..maxSteps) {
-            enforceRateLimitCooldown()
+        appendLog("Диспетчер: старт автономной задачи (реальная мышь Android)")
 
-            // Step A: Agent 3 (Coordinator) inspects UI tree + checks if screen visually changed
+        while (scope.isActive) {
+            step += 1
+            val st = _state.value
+            val coordCfg = st.coordinatorConfig
+            val visionCfg = st.visionConfig
+            val cursorCfg = st.cursorConfig
+
             _state.update {
                 it.copy(
+                    stepCount = step,
                     activeAgent = LiveAgentRole.COORDINATOR,
-                    statusText = "Шаг $step/$maxSteps: Диспетчер читает экран и UI..."
+                    statusText = "Шаг $step · Диспетчер (${coordCfg.model?.shortName ?: "Авто"}) решает..."
                 )
             }
 
-            val uiDump = shizukuBridge.dumpUiHierarchyCompact(maxNodes = 40).getOrDefault("(UI недоступен)")
-            val latestJpeg = buildLatestOrStoryboardJpeg()
-            val currentHash = latestJpeg?.let { md5Short(it) }.orEmpty()
-            val screenChanged = currentHash.isNotEmpty() && currentHash != lastScreenHash
-
-            val stepAttachments = mutableListOf<Pair<String, String>>()
+            val uiDump = shizukuBridge.dumpUiHierarchyCompact(maxNodes = 48).getOrDefault("(UI недоступен)")
+            val coordAttachments = mutableListOf<Pair<String, String>>()
             if (step == 1 && audioAttachment != null) {
-                stepAttachments += audioAttachment!!
+                coordAttachments += audioAttachment!!
             }
 
-            // Only invoke Agent 1 (Vision upload) when screen changed or on step 1 -> saves rate limits!
-            if (latestJpeg != null && (step == 1 || screenChanged)) {
+            val coordPrompt = buildString {
+                appendLine("Ты — Агент 3 (Диспетчер) 3-агентной системы управления Android через реальную системную мышь и клавиатуру Shizuku (экран ${screenW}x${screenH}).")
+                appendLine("Цель пользователя: $goalText (шаг $step).")
+                appendLine("Текущее UI-дерево экрана:")
+                appendLine(uiDump)
+                if (lastVisionReport.isNotBlank()) {
+                    appendLine("Отчёт Агента 1 (Видео/Зрение): $lastVisionReport")
+                }
+                if (lastCursorResult.isNotBlank()) {
+                    appendLine("Результат Агента 2 (Курсор): $lastCursorResult")
+                }
+                appendLine()
+                appendLine("Ты САМ управляешь темпом, паузами и лимитами. Выбери нужные команды:")
+                appendLine("- [[CALL_VISION:что проверить на экране/видео]] — вызвать Агента 1 (только если UI-дерева недостаточно и нужно реально увидеть экран/видео).")
+                appendLine("- [[CALL_CURSOR:точные инструкции что нажать/ввести/проскроллить]] — передать задачу Агенту 2 (Hydrogen без раздумий, исполняет мгновенно реальной мышью).")
+                appendLine("- Или можешь сразу выдать [[CURSOR:TAP:x,y]], [[CURSOR:MOVE:x,y]], [[CURSOR:SWIPE:x1,y1,x2,y2]], [[CURSOR:SCROLL:x,y,dy]], [[CURSOR:TYPE:текст]], [[CURSOR:KEY:код]], [[ADB:команда]], [[HIGHLIGHT:x1,y1,x2,y2|Подпись]].")
+                appendLine("- [[WAIT:мс]] — если нужно подождать загрузку интерфейса (решай сам).")
+                appendLine("- [[DONE]] — когда цель выполнена (напиши краткий голосовой итог пользователю).")
+            }
+
+            val coordReply = callAgentModel(
+                role = LiveAgentRole.COORDINATOR,
+                config = coordCfg,
+                prompt = coordPrompt,
+                attachments = coordAttachments
+            )
+
+            val coordHighlights = parseHighlights(coordReply)
+            if (coordHighlights.isNotEmpty()) {
+                _state.update { it.copy(highlights = coordHighlights) }
+            }
+
+            val visionCallQuery = CALL_VISION_REGEX.find(coordReply)?.groupValues?.get(1)?.trim()
+            val cursorCallTask = CALL_CURSOR_REGEX.find(coordReply)?.groupValues?.get(1)?.trim()
+            val directActions = parseCursorActions(coordReply)
+            val isDone = coordReply.contains("[[DONE]]", ignoreCase = true)
+            val cleanReply = stripControlTags(coordReply)
+
+            if (cleanReply.isNotBlank()) {
+                _state.update { it.copy(lastReply = cleanReply) }
+            }
+
+            // 1. If Coordinator requested Vision Agent (Agent 1)
+            if (!visionCallQuery.isNullOrBlank()) {
                 _state.update {
                     it.copy(
                         activeAgent = LiveAgentRole.VISION,
-                        statusText = "Шаг $step/$maxSteps: Видео-агент отправляет кадр..."
+                        statusText = "Шаг $step · Видео-агент (${visionCfg.model?.shortName ?: "Авто"}) смотрит..."
                     )
                 }
-                withContext(Dispatchers.IO) {
-                    webClient.uploadFile(latestJpeg, "screen_step_$step.jpg", "image/jpeg")
-                }.onSuccess { url ->
-                    stepAttachments += (url to "screen_step_$step.jpg")
-                    lastScreenHash = currentHash
+                val visionAttachments = mutableListOf<Pair<String, String>>()
+                val latestJpeg = buildLatestScreenJpeg()
+                if (latestJpeg != null) {
+                    withContext(Dispatchers.IO) {
+                        webClient.uploadFile(latestJpeg, "vision_step_$step.jpg", "image/jpeg")
+                    }.onSuccess { url -> visionAttachments += (url to "vision_step_$step.jpg") }
+                } else if (cameraVideoFile != null && cameraVideoFile.exists()) {
+                    val bytes = withContext(Dispatchers.IO) { cameraVideoFile.readBytes() }
+                    withContext(Dispatchers.IO) {
+                        webClient.uploadFile(bytes, "vision_cam.mp4", "video/mp4")
+                    }.onSuccess { url -> visionAttachments += (url to "vision_cam.mp4") }
                 }
+
+                val visionPrompt = buildString {
+                    appendLine("Ты — Агент 1 (Видео и зрение). Диспетчер просит проверить:")
+                    appendLine(visionCallQuery)
+                    appendLine("Ответь максимально кратко и точно с координатами (0..1000) и при необходимости добавь [[HIGHLIGHT:x1,y1,x2,y2|Подпись]].")
+                }
+                val visionReply = callAgentModel(
+                    role = LiveAgentRole.VISION,
+                    config = visionCfg,
+                    prompt = visionPrompt,
+                    attachments = visionAttachments
+                )
+                val vHighlights = parseHighlights(visionReply)
+                if (vHighlights.isNotEmpty()) {
+                    _state.update { it.copy(highlights = vHighlights) }
+                }
+                lastVisionReport = stripControlTags(visionReply)
+                appendLog("Видео-агент: ${lastVisionReport.take(72)}")
             } else {
-                appendLog("Диспетчер: экран не менялся, пропуск загрузки кадра (экономия лимитов)")
+                lastVisionReport = ""
             }
 
-            val prompt = buildString {
-                appendLine("Ты — Диспетчер 3-агентной системы управления Android через Shizuku (экран ${screenW}x${screenH}).")
-                appendLine("Цель: $goalText (шаг $step из $maxSteps).")
-                appendLine("Компактное UI-дерево элементов экрана:")
-                appendLine(uiDump)
-                appendLine()
-                appendLine("Верни короткий комментарий для пользователя и СПИСОК ПАКЕТНЫХ ДЕЙСТВИЙ (можно 1-4 действия за один ответ для экономии лимитов) в формате:")
-                appendLine("[[HIGHLIGHT:x1,y1,x2,y2|Подпись]] (0..1000)")
-                appendLine("[[CURSOR:TAP:x,y]] (0..1000)")
-                appendLine("[[CURSOR:SWIPE:x1,y1,x2,y2]] (0..1000)")
-                appendLine("[[CURSOR:TYPE:текст]]")
-                appendLine("[[CURSOR:KEY:код]] (Back=4, Home=3, Enter=66)")
-                appendLine("[[ADB:команда]] (безопасная shell-команда)")
-                appendLine("Если цель выполнена, обязательно добавь [[DONE]].")
-            }
+            // 2. If Coordinator delegated to Cursor Executor (Agent 2 — Hydrogen, NO thinking)
+            val actionsToExecute = mutableListOf<CursorAction>()
+            actionsToExecute += directActions
 
-            _state.update {
-                it.copy(
-                    activeAgent = LiveAgentRole.COORDINATOR,
-                    statusText = "Шаг $step/$maxSteps: ожидание плана действий...",
-                    requestsCount = it.requestsCount + 1
+            if (!cursorCallTask.isNullOrBlank()) {
+                _state.update {
+                    it.copy(
+                        activeAgent = LiveAgentRole.CURSOR,
+                        statusText = "Шаг $step · Курсор (${cursorCfg.model?.shortName ?: "Hydrogen"}, ${cursorCfg.thinkingLabel()})..."
+                    )
+                }
+                val cursorPrompt = buildString {
+                    appendLine("Ты — Агент 2 (быстрый исполнитель курсора и клавиатуры Android, экран ${screenW}x${screenH}).")
+                    appendLine("UI-элементы:\n$uiDump")
+                    appendLine("Приказ Диспетчера: $cursorCallTask")
+                    appendLine("Выдай ТОЛЬКО последовательность тегов действий без лишнего текста:")
+                    appendLine("[[CURSOR:MOVE:x,y]] [[CURSOR:TAP:x,y]] [[CURSOR:SWIPE:x1,y1,x2,y2]] [[CURSOR:SCROLL:x,y,dy]] [[CURSOR:TYPE:текст]] [[CURSOR:KEY:код]] [[ADB:команда]] [[WAIT:мс]]")
+                    appendLine("Координаты от 0 до 1000.")
+                }
+                val cursorReply = callAgentModel(
+                    role = LiveAgentRole.CURSOR,
+                    config = cursorCfg,
+                    prompt = cursorPrompt
                 )
+                actionsToExecute += parseCursorActions(cursorReply)
             }
 
-            var replyText = ""
-            webClient.streamGenerate(
-                prompt = prompt,
-                cid = liveCid,
-                rid = liveRid,
-                rcid = liveRcid,
-                model = null,
-                uploadedAttachments = stepAttachments,
-                isTemporaryChat = true
-            ).collect { chunk ->
-                if (!chunk.cid.isNullOrBlank()) liveCid = chunk.cid
-                if (!chunk.rid.isNullOrBlank()) liveRid = chunk.rid
-                if (!chunk.rcid.isNullOrBlank()) liveRcid = chunk.rcid
-                if (chunk.text.isNotEmpty()) replyText = chunk.text
-            }
-
-            val highlights = parseHighlights(replyText)
-            val actions = parseCursorActions(replyText)
-            val isDone = replyText.contains("[[DONE]]", ignoreCase = true) || actions.isEmpty()
-            val cleanReply = stripControlTags(replyText)
-
-            _state.update {
-                it.copy(
-                    highlights = highlights,
-                    lastReply = cleanReply
-                )
-            }
-
-            // Step B: Agent 2 (Cursor & Keyboard Actuator) executes the batch via Shizuku
-            if (actions.isNotEmpty()) {
+            // 3. Execute real OS mouse & keyboard actions via ShizukuBridge
+            if (actionsToExecute.isNotEmpty()) {
                 _state.update {
                     it.copy(
                         activeAgent = LiveAgentRole.CURSOR,
                         cursorVisible = true,
-                        statusText = "Курсор-агент выполняет действий: ${actions.size}..."
+                        statusText = "Шаг $step · Мышь выполняет действий: ${actionsToExecute.size}"
                     )
                 }
-                executeCursorBatch(actions, screenW, screenH)
+                lastCursorResult = executeCursorBatch(actionsToExecute, screenW, screenH)
+            } else {
+                lastCursorResult = "Действий курсора не требовалось"
             }
 
-            if (isDone) {
-                appendLog("Диспетчер: цель завершена на шаге $step")
+            if (isDone || (visionCallQuery.isNullOrBlank() && cursorCallTask.isNullOrBlank() && actionsToExecute.isEmpty())) {
+                appendLog("Диспетчер завершил задачу на шаге $step")
                 _state.update {
                     it.copy(
                         isRunning = false,
                         activeAgent = LiveAgentRole.IDLE,
                         cursorClicking = false,
-                        statusText = "Выполнено"
+                        statusText = "Готово (шагов: $step)"
                     )
                 }
                 if (cleanReply.isNotBlank()) {
@@ -566,34 +674,29 @@ class BetaLiveEngine(
                 }
                 return
             }
-
-            delay(900L)
         }
-
-        _state.update {
-            it.copy(
-                isRunning = false,
-                activeAgent = LiveAgentRole.IDLE,
-                cursorClicking = false,
-                statusText = "Достигнут лимит шагов ($maxSteps)"
-            )
-        }
-        appendLog("Остановлено по лимиту шагов ($maxSteps) для защиты квоты Gemini")
     }
 
-    private suspend fun executeCursorBatch(actions: List<CursorAction>, screenW: Int, screenH: Int) {
+    private suspend fun executeCursorBatch(actions: List<CursorAction>, screenW: Int, screenH: Int): String {
+        val summary = mutableListOf<String>()
         for (act in actions) {
             when (act) {
+                is CursorAction.Move -> {
+                    val px = (act.normX * screenW).toInt().coerceIn(0, screenW)
+                    val py = (act.normY * screenH).toInt().coerceIn(0, screenH)
+                    _state.update { it.copy(cursorNormX = act.normX, cursorNormY = act.normY) }
+                    shizukuBridge.moveMouse(px, py)
+                    summary += "move($px,$py)"
+                    appendLog("Мышь: move ($px, $py)")
+                }
                 is CursorAction.Tap -> {
                     val px = (act.normX * screenW).toInt().coerceIn(0, screenW)
                     val py = (act.normY * screenH).toInt().coerceIn(0, screenH)
-                    _state.update {
-                        it.copy(cursorNormX = act.normX, cursorNormY = act.normY, cursorClicking = true)
-                    }
-                    delay(260L)
+                    _state.update { it.copy(cursorNormX = act.normX, cursorNormY = act.normY, cursorClicking = true) }
                     shizukuBridge.tap(px, py)
-                    appendLog("Курсор: tap ($px, $py)")
-                    delay(180L)
+                    summary += "click($px,$py)"
+                    appendLog("Мышь: click ($px, $py)")
+                    delay(120L)
                     _state.update { it.copy(cursorClicking = false) }
                 }
                 is CursorAction.Swipe -> {
@@ -601,41 +704,50 @@ class BetaLiveEngine(
                     val y1 = (act.y1 * screenH).toInt().coerceIn(0, screenH)
                     val x2 = (act.x2 * screenW).toInt().coerceIn(0, screenW)
                     val y2 = (act.y2 * screenH).toInt().coerceIn(0, screenH)
-                    _state.update { it.copy(cursorNormX = act.x1, cursorNormY = act.y1, cursorClicking = true) }
-                    delay(180L)
-                    _state.update { it.copy(cursorNormX = act.x2, cursorNormY = act.y2) }
+                    _state.update { it.copy(cursorNormX = act.x2, cursorNormY = act.y2, cursorClicking = true) }
                     shizukuBridge.swipe(x1, y1, x2, y2, act.durationMs)
-                    appendLog("Курсор: swipe ($x1,$y1)->($x2,$y2)")
-                    delay(260L)
+                    summary += "drag($x1,$y1->$x2,$y2)"
+                    appendLog("Мышь: drag ($x1,$y1)->($x2,$y2)")
+                    delay(120L)
                     _state.update { it.copy(cursorClicking = false) }
+                }
+                is CursorAction.Scroll -> {
+                    val px = (act.normX * screenW).toInt().coerceIn(0, screenW)
+                    val py = (act.normY * screenH).toInt().coerceIn(0, screenH)
+                    _state.update { it.copy(cursorNormX = act.normX, cursorNormY = act.normY) }
+                    shizukuBridge.scroll(px, py, act.vscroll)
+                    summary += "scroll(${act.vscroll})"
+                    appendLog("Мышь: scroll ${act.vscroll} @ ($px,$py)")
                 }
                 is CursorAction.Type -> {
                     shizukuBridge.typeText(act.text)
+                    summary += "type(${act.text.take(20)})"
                     appendLog("Клавиатура: «${act.text.take(32)}»")
-                    delay(240L)
                 }
                 is CursorAction.Key -> {
                     shizukuBridge.keyEvent(act.keyCode)
+                    summary += "key(${act.keyCode})"
                     appendLog("Клавиша: keyevent ${act.keyCode}")
-                    delay(220L)
                 }
                 is CursorAction.Adb -> {
                     val res = shizukuBridge.runShell(act.command).getOrElse { it.message ?: "err" }
-                    appendLog("ADB: ${act.command.take(40)} -> ${res.take(48)}")
-                    delay(260L)
+                    summary += "adb(${act.command.take(24)})"
+                    appendLog("ADB: ${act.command.take(36)} -> ${res.take(40)}")
                 }
                 is CursorAction.Wait -> {
-                    delay(act.ms.coerceIn(100L, 4000L))
+                    val ms = act.ms.coerceIn(50L, 15000L)
+                    appendLog("Пауза по решению агента: ${ms} мс")
+                    delay(ms)
+                    summary += "wait(${ms}ms)"
                 }
             }
         }
+        return summary.joinToString(", ")
     }
 
-    private fun buildLatestOrStoryboardJpeg(): ByteArray? {
+    private fun buildLatestScreenJpeg(): ByteArray? {
         val frames = synchronized(screenRingBuffer) { screenRingBuffer.toList() }
-        if (frames.isEmpty()) return null
-        // Return the latest full frame (compact ~720px JPEG) to keep upload fast & crisp
-        return frames.last().second
+        return frames.lastOrNull()?.second
     }
 
     private fun compressScreenToJpeg(pngFile: File, maxWidth: Int, quality: Int): Pair<Bitmap, ByteArray>? {
@@ -655,16 +767,9 @@ class BetaLiveEngine(
         }.getOrNull()
     }
 
-    private fun md5Short(bytes: ByteArray): String {
-        return runCatching {
-            val digest = MessageDigest.getInstance("MD5").digest(bytes)
-            digest.take(8).joinToString("") { "%02x".format(it) }
-        }.getOrDefault("")
-    }
-
     private fun appendLog(entry: String) {
         _state.update { st ->
-            st.copy(actionLog = (st.actionLog + entry).takeLast(30))
+            st.copy(actionLog = (st.actionLog + entry).takeLast(40))
         }
     }
 
@@ -676,15 +781,18 @@ class BetaLiveEngine(
     }
 
     companion object {
-        private const val MIN_COOLDOWN_MS = 3500L
-
         private val HIGHLIGHT_REGEX = Regex("""\[\[HIGHLIGHT:(\d+),(\d+),(\d+),(\d+)\|([^\]]+)]]""")
+        private val CALL_VISION_REGEX = Regex("""\[\[CALL_VISION:([^\]]+)]]""", RegexOption.IGNORE_CASE)
+        private val CALL_CURSOR_REGEX = Regex("""\[\[CALL_CURSOR:([^\]]+)]]""", RegexOption.IGNORE_CASE)
+        private val MOVE_REGEX = Regex("""\[\[CURSOR:MOVE:(\d+),(\d+)]]""", RegexOption.IGNORE_CASE)
         private val TAP_REGEX = Regex("""\[\[CURSOR:TAP:(\d+),(\d+)]]""", RegexOption.IGNORE_CASE)
         private val SWIPE_REGEX = Regex("""\[\[CURSOR:SWIPE:(\d+),(\d+),(\d+),(\d+)]]""", RegexOption.IGNORE_CASE)
+        private val SCROLL_REGEX = Regex("""\[\[CURSOR:SCROLL:(\d+),(\d+),(-?\d+(?:\.\d+)?)]]""", RegexOption.IGNORE_CASE)
         private val TYPE_REGEX = Regex("""\[\[CURSOR:TYPE:([^\]]+)]]""", RegexOption.IGNORE_CASE)
         private val KEY_REGEX = Regex("""\[\[CURSOR:KEY:(\d+)]]""", RegexOption.IGNORE_CASE)
         private val ADB_REGEX = Regex("""\[\[ADB:([^\]]+)]]""", RegexOption.IGNORE_CASE)
-        private val ALL_CONTROL_TAGS = Regex("""\[\[(?:HIGHLIGHT|CURSOR|ADB|DONE)[^\]]*]]""", RegexOption.IGNORE_CASE)
+        private val WAIT_REGEX = Regex("""\[\[WAIT:(\d+)]]""", RegexOption.IGNORE_CASE)
+        private val ALL_CONTROL_TAGS = Regex("""\[\[(?:HIGHLIGHT|CURSOR|ADB|DONE|WAIT|CALL_VISION|CALL_CURSOR)[^\]]*]]""", RegexOption.IGNORE_CASE)
 
         fun parseHighlights(text: String): List<HighlightRegion> {
             return HIGHLIGHT_REGEX.findAll(text).mapNotNull { m ->
@@ -705,6 +813,11 @@ class BetaLiveEngine(
 
         fun parseCursorActions(text: String): List<CursorAction> {
             val indexed = mutableListOf<Pair<Int, CursorAction>>()
+            MOVE_REGEX.findAll(text).forEach { m ->
+                val x = (m.groupValues[1].toFloatOrNull() ?: 500f) / 1000f
+                val y = (m.groupValues[2].toFloatOrNull() ?: 500f) / 1000f
+                indexed += m.range.first to CursorAction.Move(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
+            }
             TAP_REGEX.findAll(text).forEach { m ->
                 val x = (m.groupValues[1].toFloatOrNull() ?: 500f) / 1000f
                 val y = (m.groupValues[2].toFloatOrNull() ?: 500f) / 1000f
@@ -716,11 +829,15 @@ class BetaLiveEngine(
                 val x2 = (m.groupValues[3].toFloatOrNull() ?: 500f) / 1000f
                 val y2 = (m.groupValues[4].toFloatOrNull() ?: 300f) / 1000f
                 indexed += m.range.first to CursorAction.Swipe(
-                    x1.coerceIn(0f, 1f),
-                    y1.coerceIn(0f, 1f),
-                    x2.coerceIn(0f, 1f),
-                    y2.coerceIn(0f, 1f)
+                    x1.coerceIn(0f, 1f), y1.coerceIn(0f, 1f),
+                    x2.coerceIn(0f, 1f), y2.coerceIn(0f, 1f)
                 )
+            }
+            SCROLL_REGEX.findAll(text).forEach { m ->
+                val x = (m.groupValues[1].toFloatOrNull() ?: 500f) / 1000f
+                val y = (m.groupValues[2].toFloatOrNull() ?: 500f) / 1000f
+                val dy = m.groupValues[3].toFloatOrNull() ?: -3f
+                indexed += m.range.first to CursorAction.Scroll(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f), dy)
             }
             TYPE_REGEX.findAll(text).forEach { m ->
                 indexed += m.range.first to CursorAction.Type(m.groupValues[1].trim())
@@ -731,6 +848,10 @@ class BetaLiveEngine(
             }
             ADB_REGEX.findAll(text).forEach { m ->
                 indexed += m.range.first to CursorAction.Adb(m.groupValues[1].trim())
+            }
+            WAIT_REGEX.findAll(text).forEach { m ->
+                val ms = m.groupValues[1].toLongOrNull() ?: return@forEach
+                indexed += m.range.first to CursorAction.Wait(ms)
             }
             return indexed.sortedBy { it.first }.map { it.second }
         }
