@@ -43,6 +43,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -1881,7 +1883,7 @@ fun ChatScreen(
                                                 alpha = (1f - (kotlin.math.abs(offsetX.value) / (exitDistancePx * 0.85f))).coerceIn(0f, 1f)
                                             }
                                             .pointerInput(data) {
-                                                androidx.compose.foundation.gestures.detectHorizontalDragGestures(
+                                                detectHorizontalDragGestures(
                                                     onDragStart = {
                                                         isDraggingToast = true
                                                         crossedThreshold = false

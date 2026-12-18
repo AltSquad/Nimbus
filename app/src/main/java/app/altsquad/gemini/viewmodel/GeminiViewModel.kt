@@ -3315,7 +3315,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     }.getOrNull()
                 }
                 if (savedFile != null) {
-                    val att = PendingAttachment(
+                    val att = ChatAttachment(
                         id = "shizuku_${System.currentTimeMillis()}",
                         localUri = android.net.Uri.fromFile(savedFile).toString(),
                         fileName = recorded.mediaFileName,
