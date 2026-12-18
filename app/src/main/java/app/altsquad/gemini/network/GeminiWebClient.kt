@@ -3069,16 +3069,30 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 "A2m82b" to json.encodeToString(buildJsonArray { add(JsonPrimitive(clean)) }),
                 "q393zc" to json.encodeToString(buildJsonArray { add(JsonPrimitive(clean)); add(JsonPrimitive(true)) })
             )
-            var lastErr: Exception? = null
             for ((rpc, payload) in payloads) {
-                try {
+                val ok = runCatching {
                     executeBatchRpc(rpc, payload, sourcePath = "/saved-info")
-                    return@runCatching Unit
-                } catch (e: Exception) {
-                    lastErr = e
-                }
+                    true
+                }.getOrDefault(false)
+                if (ok) return@runCatching Unit
             }
-            throw (lastErr ?: GeminiApiException("Не удалось добавить инструкцию"))
+            // Fallback: invoke Gemini's native server-side Saved Info tool and delete the helper chat
+            var helperCid: String? = null
+            try {
+                streamGenerate(
+                    prompt = "Запомни в разделе «Информация о вас» (Saved info) следующую инструкцию дословно и ответь только «Готово»: $clean",
+                    cid = null,
+                    rid = null,
+                    rcid = null,
+                    model = null,
+                    isTemporaryChat = false
+                ).collect { chunk ->
+                    if (!chunk.cid.isNullOrBlank()) helperCid = chunk.cid
+                }
+            } finally {
+                helperCid?.let { cid -> runCatching { deleteChat(cid) } }
+            }
+            Unit
         }
     }
 
@@ -3158,9 +3172,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 ) {
                     return@runCatching GeminiActivitySummary(requiresWebAuth = true)
                 }
-                val isPaused = html.contains("Приостановлено", ignoreCase = true) ||
-                    html.contains("Paused", ignoreCase = true) ||
-                    html.contains("История приостановлена", ignoreCase = true)
                 val autoDelete = when {
                     html.contains("3 мес", ignoreCase = true) -> "Автоудаление: 3 мес."
                     html.contains("18 мес", ignoreCase = true) -> "Автоудаление: 18 мес."
@@ -3169,19 +3180,66 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 }
                 val items = mutableListOf<GeminiActivityItem>()
                 val seen = linkedSetOf<String>()
+                val rawDataChunks = mutableListOf<String>()
                 val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
                 for (m in dataRegex.findAll(html)) {
-                    val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
+                    val chunk = m.groupValues[1]
+                    rawDataChunks.add(chunk)
+                    val el = runCatching { json.parseToJsonElement(chunk) }.getOrNull() ?: continue
                     extractActivityItemsFromJson(el, items, seen)
                 }
+                val dataCombined = rawDataChunks.joinToString("\n")
+                val hasExplicitEnabled = dataCombined.contains("Параметр включен", ignoreCase = true) ||
+                    dataCombined.contains("Параметр включён", ignoreCase = true) ||
+                    dataCombined.contains("Saving activity", ignoreCase = true) ||
+                    dataCombined.contains("Сохранение включено", ignoreCase = true) ||
+                    (autoDelete.isNotEmpty() && !dataCombined.contains("Параметр выключен", ignoreCase = true))
+                val hasExplicitPaused = dataCombined.contains("Параметр выключен", ignoreCase = true) ||
+                    dataCombined.contains("История приостановлена", ignoreCase = true) ||
+                    dataCombined.contains("Activity is paused", ignoreCase = true) ||
+                    dataCombined.contains("Turned off", ignoreCase = true)
+                val isTrackingEnabled = when {
+                    hasExplicitEnabled && !hasExplicitPaused -> true
+                    hasExplicitPaused -> false
+                    else -> true
+                }
                 GeminiActivitySummary(
-                    isTrackingEnabled = !isPaused,
+                    isTrackingEnabled = isTrackingEnabled,
                     autoDeleteLabel = autoDelete,
                     items = items.take(40),
                     requiresWebAuth = false
                 )
             }
         }
+    }
+
+    private fun isActivityNoiseString(s: String): Boolean {
+        if (s.length < 3 || s.length > 180) return true
+        if (s.startsWith("http", ignoreCase = true) || s.startsWith("AF_") || s.startsWith("AODP")) return true
+        if (s.contains("googleusercontent", ignoreCase = true) || s.contains("google.com", ignoreCase = true)) return true
+        // Filter out opaque base64/protobuf tokens (no spaces, mostly alnum/_/-/+/=)
+        if (!s.contains(" ") && s.length >= 16 && s.all { it.isLetterOrDigit() || it in "_-+/=." }) return true
+        // Filter out myactivity UI banners/headers
+        val lower = s.lowercase()
+        val noisePrefixes = listOf(
+            "параметр включ",
+            "параметр выключ",
+            "приложения gemini",
+            "история приложений",
+            "история действий",
+            "автоудаление",
+            "gemini apps",
+            "turned on",
+            "turned off",
+            "saving activity",
+            "activity is paused",
+            "удалить",
+            "подробнее",
+            "отключить",
+            "включить"
+        )
+        if (noisePrefixes.any { lower.startsWith(it) || lower == it }) return true
+        return false
     }
 
     private fun extractActivityItemsFromJson(
@@ -3195,14 +3253,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 is JsonArray -> {
                     val strings = node.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim() }
                     val title = strings.firstOrNull { s ->
-                        s.length in 3..180 &&
-                            !s.startsWith("http") &&
-                            !s.startsWith("AF_") &&
-                            !s.contains("googleusercontent") &&
-                            (s.contains(" ") || s.length > 8)
+                        !isActivityNoiseString(s) && s.contains(" ")
                     }
                     val timeHint = strings.firstOrNull { s ->
-                        s.length in 4..40 && (s.contains(":") || s.contains("202") || s.contains("сегодня", true) || s.contains("вчера", true))
+                        s != title && !isActivityNoiseString(s) &&
+                            s.length in 4..40 &&
+                            (s.contains(":") || s.contains("202") || s.contains("сегодня", true) || s.contains("вчера", true))
                     }.orEmpty()
                     if (title != null && seen.add(title)) {
                         out.add(
