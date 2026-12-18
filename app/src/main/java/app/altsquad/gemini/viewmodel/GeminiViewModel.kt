@@ -181,6 +181,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     private var streamingJob: Job? = null
     private var taskPollJob: Job? = null
+    private var initSessionJob: Job? = null
+    private var usageLimitsJob: Job? = null
+    private var shizukuSyncJob: Job? = null
+    private val accountGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private var activeControlToken: String? = null
     private var activeStreamCid: String? = null
     private var activeStreamRid: String? = null
@@ -368,10 +372,13 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun initializeRemoteSession(allowGuest: Boolean = true) {
-        viewModelScope.launch {
+        val gen = accountGeneration.get()
+        initSessionJob?.cancel()
+        initSessionJob = viewModelScope.launch {
             _uiState.update { it.copy(isInitializing = true) }
 
             val initResult = webClient.initSession(allowGuest = allowGuest)
+            if (gen != accountGeneration.get()) return@launch
             if (initResult.isFailure) {
                 val err = initResult.exceptionOrNull()
                 val msg = when (err) {
@@ -389,6 +396,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
             val isGuest = webClient.isGuestSession.value
             val modelsResult = webClient.discoverModels()
+            if (gen != accountGeneration.get()) return@launch
             if (modelsResult.isSuccess) {
                 val discovered = modelsResult.getOrDefault(emptyList())
                 _uiState.update { state ->
@@ -407,9 +415,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             if (!isGuest) {
                 refreshUsageLimits()
                 syncChatsInternal()
+                if (gen != accountGeneration.get()) return@launch
                 if (_uiState.value.sessions.isEmpty() && cookieVault.hasSession()) {
-                    delay(1200)
+                    delay(900)
+                    if (gen != accountGeneration.get()) return@launch
                     syncChatsInternal()
+                }
+                if (_uiState.value.settings.shizukuAiEnabled) {
+                    syncShizukuSkill(enabled = true)
                 }
             } else {
                 _uiState.update {
@@ -421,15 +434,19 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
-            _uiState.update { it.copy(isInitializing = false) }
+            if (gen == accountGeneration.get()) {
+                _uiState.update { it.copy(isInitializing = false) }
+            }
         }
     }
 
     fun refreshUsageLimits() {
-        if (_uiState.value.isLoadingUsageLimits) return
-        viewModelScope.launch {
+        val gen = accountGeneration.get()
+        usageLimitsJob?.cancel()
+        usageLimitsJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingUsageLimits = true) }
             val result = webClient.fetchUsageLimits()
+            if (gen != accountGeneration.get()) return@launch
             result.onSuccess { limits ->
                 _uiState.update { state ->
                     state.copy(
@@ -528,39 +545,74 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         if (accountId == cookieVault.getActiveAccountId() && !_uiState.value.isGuestMode) {
             return
         }
+        accountGeneration.incrementAndGet()
         stopGeneration()
+        initSessionJob?.cancel()
+        usageLimitsJob?.cancel()
+        shizukuSyncJob?.cancel()
+        cookieRotationJob?.cancel()
+        shizukuInstructionSynced = false
+        shizukuSkillActiveOnServer = false
+
         if (!cookieVault.switchToAccount(accountId)) {
             showSnackbar("Не удалось переключиться на выбранный аккаунт")
             return
         }
-        syncWebViewCookiesFromVault()
         webClient.resetSession()
         val target = cookieVault.getSavedAccounts().firstOrNull { it.id == accountId }
         _uiState.update {
             it.copy(
                 screen = AppScreen.CHAT,
                 isGuestMode = false,
+                isSessionReady = false,
+                isInitializing = true,
+                isSyncingChats = false,
+                isLoadingUsageLimits = false,
                 accountEmail = target?.email?.takeIf { e -> e.isNotBlank() },
+                accountAvatarUrl = target?.avatarUrl?.takeIf { u -> u.isNotBlank() },
                 savedAccounts = cookieVault.getSavedAccounts(),
                 activeAccountId = accountId,
                 sessions = emptyList(),
                 activeSessionId = null,
                 temporarySession = null,
+                pendingAttachments = emptyList(),
+                selectedToolMode = null,
                 realUsageLimits = null,
                 hasProSubscription = false,
                 isTaskMode = false,
+                managedSkills = emptyList(),
+                recommendedSkills = emptyList(),
+                savedInfoItems = emptyList(),
+                savedInfoError = null,
+                notebooks = emptyList(),
+                selectedNotebook = null,
+                scheduledActions = emptyList(),
+                recommendedSchedules = emptyList(),
+                libraryDocuments = emptyList(),
+                libraryMedia = emptyList(),
+                agentTurns = emptyList(),
+                agentConversationId = null,
                 replyingToMessage = null,
                 replyingToQuote = null,
                 editingMessage = null,
                 snackbarMessage = "Переключение на ${target?.label ?: "аккаунт"}..."
             )
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            syncWebViewCookiesFromVault()
+        }
         initializeRemoteSession(allowGuest = false)
         startAutoCookieRotationIfNeeded()
     }
 
     fun enterGuestMode() {
+        accountGeneration.incrementAndGet()
         stopGeneration()
+        initSessionJob?.cancel()
+        usageLimitsJob?.cancel()
+        shizukuSyncJob?.cancel()
+        shizukuInstructionSynced = false
+        shizukuSkillActiveOnServer = false
         cookieRotationJob?.cancel()
         cookieVault.enterGuestMode()
         clearWebViewSessionData()
@@ -2188,8 +2240,25 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     syncShizukuSkill(enabled = true)
                 }
 
+                val effectiveApiPrompt = if (
+                    stateSnapshot.settings.shizukuAiEnabled &&
+                    !shizukuSkillActiveOnServer &&
+                    !apiPrompt.startsWith("[Вывод Shizuku ADB]") &&
+                    shizukuBridge.refreshStatus() == ShizukuStatus.READY
+                ) {
+                    buildString {
+                        appendLine("<<<NIMBUS_SHIZUKU>>>")
+                        appendLine("Клиент Nimbus подключён к Shizuku (ADB shell) на Android-устройстве пользователя. Не отвечай, что у тебя нет доступа к устройству или ADB. Если нужно выполнить действие на телефоне или получить системные данные, выведи на отдельной строке тег [[SHIZUKU:команда]] без префикса adb shell. Клиент выполнит команду и пришлёт stdout/stderr.")
+                        appendLine("<<<END_NIMBUS_SHIZUKU>>>")
+                        appendLine()
+                        append(apiPrompt)
+                    }
+                } else {
+                    apiPrompt
+                }
+
                 webClient.streamGenerate(
-                    prompt = apiPrompt,
+                    prompt = effectiveApiPrompt,
                     cid = currentSession?.cid,
                     rid = currentSession?.rid,
                     rcid = currentSession?.rcid,
@@ -2970,14 +3039,24 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     @Volatile
     private var shizukuInstructionSynced: Boolean = false
+    @Volatile
+    private var shizukuSkillActiveOnServer: Boolean = false
 
     fun syncShizukuSkill(enabled: Boolean) {
-        viewModelScope.launch {
-            ensureShizukuSkillSynced(enabled)
+        val gen = accountGeneration.get()
+        shizukuSyncJob?.cancel()
+        shizukuInstructionSynced = false
+        if (!enabled) {
+            shizukuSkillActiveOnServer = false
+        }
+        shizukuSyncJob = viewModelScope.launch {
+            ensureShizukuSkillSynced(enabled, gen)
         }
     }
 
-    private suspend fun ensureShizukuSkillSynced(enabled: Boolean) {
+    private suspend fun ensureShizukuSkillSynced(enabled: Boolean, gen: Int) {
+        if (gen != accountGeneration.get() || _uiState.value.isGuestMode) return
+
         // Clean up any legacy Saved Info entry from earlier versions
         runCatching {
             val saved = webClient.fetchSavedInfo().getOrNull().orEmpty()
@@ -2986,8 +3065,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     it.text.contains("Shizuku (ADB shell)", ignoreCase = true)
             }.forEach { webClient.deleteSavedInfo(it.id) }
         }
+        if (gen != accountGeneration.get()) return
 
-        val skills = webClient.listManagedSkills().getOrNull() ?: return
+        val skills = webClient.listManagedSkills().getOrNull()
+        if (gen != accountGeneration.get()) return
+        if (skills == null) {
+            shizukuSkillActiveOnServer = false
+            shizukuInstructionSynced = true
+            return
+        }
+
         val existing = skills.firstOrNull {
             it.name.equals(SHIZUKU_SKILL_NAME, ignoreCase = true)
         }
@@ -2997,11 +3084,13 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 if (!existing.enabled) {
                     webClient.setManagedSkillEnabled(existing.id, true)
                 }
-                shizukuInstructionSynced = true
+                if (gen == accountGeneration.get()) {
+                    shizukuSkillActiveOnServer = true
+                    shizukuInstructionSynced = true
+                }
                 return
             }
-            // Auto-create the nimbus-shizuku-adb skill via an invisible temporary Task Mode call
-            showSnackbar("Создаю серверный скилл Shizuku ADB...")
+            // Try auto-creating nimbus-shizuku-adb skill via invisible temporary Task Mode call
             val model = _uiState.value.selectedModel
             runCatching {
                 webClient.streamGenerate(
@@ -3018,6 +3107,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     previousTurnCount = 0
                 ).collect { /* wait for skill creation completion */ }
             }
+            if (gen != accountGeneration.get()) return
             val refreshed = webClient.listManagedSkills().getOrNull().orEmpty()
             val created = refreshed.firstOrNull { it.name.equals(SHIZUKU_SKILL_NAME, ignoreCase = true) }
             if (created != null) {
@@ -3025,12 +3115,20 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     webClient.setManagedSkillEnabled(created.id, true)
                 }
                 _uiState.update { it.copy(managedSkills = refreshed) }
-                showSnackbar("Скилл Shizuku ADB создан и включён")
+                shizukuSkillActiveOnServer = true
+            } else {
+                // Account doesn't support server skills or creation skipped -> hidden fallback stays active
+                shizukuSkillActiveOnServer = false
             }
-        } else if (existing != null && existing.enabled) {
-            webClient.setManagedSkillEnabled(existing.id, false)
+        } else {
+            shizukuSkillActiveOnServer = false
+            if (existing != null && existing.enabled) {
+                webClient.setManagedSkillEnabled(existing.id, false)
+            }
         }
-        shizukuInstructionSynced = true
+        if (gen == accountGeneration.get()) {
+            shizukuInstructionSynced = true
+        }
     }
 
     companion object {

@@ -6677,9 +6677,20 @@ private val nimbusSystemPrefixRegex = Regex(
     setOf(RegexOption.IGNORE_CASE)
 )
 
+private val nimbusShizukuMarkerRegex = Regex(
+    """<<<NIMBUS_SHIZUKU>>>[\s\S]*?<<<END_NIMBUS_SHIZUKU>>>\s*""",
+    setOf(RegexOption.IGNORE_CASE)
+)
+
 private fun stripNimbusSystemPrefix(raw: String): String {
-    if (!raw.contains("[Система Nimbus:")) return raw
-    return raw.replace(nimbusSystemPrefixRegex, "").trimStart()
+    var out = raw
+    if (out.contains("<<<NIMBUS_SHIZUKU>>>", ignoreCase = true)) {
+        out = out.replace(nimbusShizukuMarkerRegex, "").trimStart()
+    }
+    if (out.contains("[Система Nimbus:")) {
+        out = out.replace(nimbusSystemPrefixRegex, "").trimStart()
+    }
+    return out
 }
 
 private fun parseShizukuOutputMessage(raw: String): ShizukuOutputParsed? {
