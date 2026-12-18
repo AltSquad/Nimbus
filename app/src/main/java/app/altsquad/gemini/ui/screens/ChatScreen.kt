@@ -101,6 +101,10 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1074,17 +1078,40 @@ fun ChatScreen(
                                     }
                                 }
                             }
-                            items(displayedMessages, key = { it.id }) { message ->
+                            itemsIndexed(displayedMessages, key = { _, it -> it.id }) { index, message ->
                                 Box(modifier = Modifier.fillMaxWidth()) {
                                     if (message.isUser) {
-                                        UserMessageBubble(
-                                            message = message,
-                                            onEdit = { onEditUserMessage(message) },
-                                            onImageClick = { previewImage = it }
-                                        )
+                                        val shizukuOutput = remember(message.text) { parseShizukuOutputMessage(message.text) }
+                                        if (shizukuOutput != null) {
+                                            ShizukuExecutionCard(
+                                                result = shizukuOutput,
+                                                onCopied = {
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("Вывод Shizuku скопирован")
+                                                    }
+                                                }
+                                            )
+                                        } else {
+                                            UserMessageBubble(
+                                                message = message,
+                                                onEdit = { onEditUserMessage(message) },
+                                                onImageClick = { previewImage = it }
+                                            )
+                                        }
                                     } else {
+                                        val nextMessage = displayedMessages.getOrNull(index + 1)
+                                        val hideExecutedShizukuApproval =
+                                            message.approvalCommand?.startsWith("SHIZUKU: ") == true &&
+                                                nextMessage != null &&
+                                                nextMessage.isUser &&
+                                                parseShizukuOutputMessage(nextMessage.text) != null
+                                        val displayMessage = if (hideExecutedShizukuApproval) {
+                                            message.copy(approvalCommand = null)
+                                        } else {
+                                            message
+                                        }
                                         AssistantMessageBlock(
-                                            message = message,
+                                            message = displayMessage,
                                             sessionCid = activeSessionCid,
                                             isLastAssistant = message.id == lastAssistantId,
                                             showThoughtsByDefault = uiState.settings.showThoughtsByDefault,
@@ -3105,7 +3132,8 @@ private fun UserMessageBubble(
             }
         }
 
-        if (message.text.isNotBlank()) {
+        val cleanedUserText = remember(message.text) { stripNimbusSystemPrefix(message.text) }
+        if (cleanedUserText.isNotBlank()) {
             val bubbleShape = RoundedCornerShape(
                 topStart = 24.dp,
                 topEnd = 24.dp,
@@ -3167,7 +3195,7 @@ private fun UserMessageBubble(
                     var isExpanded by remember(message.id) { mutableStateOf(false) }
                     var canCollapse by remember(message.id) { mutableStateOf(false) }
                     Text(
-                        text = message.text,
+                        text = cleanedUserText,
                         style = MaterialTheme.typography.bodyLarge,
                         maxLines = if (isExpanded) Int.MAX_VALUE else 5,
                         overflow = TextOverflow.Ellipsis,
@@ -3399,6 +3427,9 @@ private fun AssistantMessageBlock(
                 message.text
                     .replace(Regex("https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/[^\\s)]*\\n*", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("(?m)^[0-9a-fA-F]{4,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"), "")
+                    .replace(Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("""\[\[SHIZUKU:[^\]]*$""", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("""\n{3,}"""), "\n\n")
                     .trim()
             }
             if (displayText.isNotBlank()) {
@@ -3621,8 +3652,10 @@ private fun CommandApprovalCard(
     onDeny: () -> Unit,
     onAllow: () -> Unit
 ) {
-    val isGenericPlaceholder = command.isBlank() ||
-        command.equals("Подтвердите выполнение команды в терминале", ignoreCase = true)
+    val isShizuku = command.startsWith("SHIZUKU: ")
+    val displayCommand = if (isShizuku) command.removePrefix("SHIZUKU: ").trim() else command
+    val isGenericPlaceholder = displayCommand.isBlank() ||
+        displayCommand.equals("Подтвердите выполнение команды в терминале", ignoreCase = true)
 
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -3635,16 +3668,41 @@ private fun CommandApprovalCard(
                 .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text(
-                text = "Выполнить команду",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (isShizuku) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Terminal,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = if (isShizuku) "Запрос Shizuku ADB" else "Выполнить команду",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
 
             Text(
-                text = "Это действие помечено как потенциально небезопасное.",
+                text = if (isShizuku) {
+                    "Gemini запрашивает выполнение ADB-команды на вашем устройстве."
+                } else {
+                    "Это действие помечено как потенциально небезопасное."
+                },
                 style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp),
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             if (!isGenericPlaceholder) {
@@ -3662,12 +3720,12 @@ private fun CommandApprovalCard(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Команда",
+                            text = if (isShizuku) "ADB / Shell" else "Команда",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = command,
+                            text = displayCommand,
                             style = MaterialTheme.typography.bodySmall.copy(
                                 fontFamily = FontFamily.Monospace,
                                 lineHeight = 19.sp
@@ -6591,6 +6649,246 @@ private fun TaskOverviewSheet(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+private data class ShizukuOutputParsed(
+    val command: String,
+    val output: String,
+    val isError: Boolean
+)
+
+private val nimbusSystemPrefixRegex = Regex(
+    """^\s*\[Система Nimbus:[^\]]*]\s*""",
+    setOf(RegexOption.DOT_MATCHES_ALL)
+)
+
+private fun stripNimbusSystemPrefix(raw: String): String {
+    if (!raw.contains("[Система Nimbus:")) return raw
+    return raw.replace(nimbusSystemPrefixRegex, "").trimStart()
+}
+
+private fun parseShizukuOutputMessage(raw: String): ShizukuOutputParsed? {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("[Вывод Shizuku ADB]")) return null
+
+    val cmdMatch = Regex("""Команда:\s*`([^`]+)`""").find(trimmed)
+        ?: Regex("""Команда:\s*(.+)""").find(trimmed)
+    val command = cmdMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+
+    val codeBlockMatch = Regex("""```\s*\n?([\s\S]*?)\n?```""").find(trimmed)
+    val output = if (codeBlockMatch != null) {
+        codeBlockMatch.groupValues[1].trim()
+    } else {
+        trimmed
+            .substringAfter("Результат:", "")
+            .substringBefore("Продолжи ответ пользователю")
+            .trim()
+    }
+
+    val isError = output.startsWith("Ошибка выполнения:", ignoreCase = true) ||
+        output.contains("нет доступа Shizuku", ignoreCase = true) ||
+        output.contains("exit code", ignoreCase = true)
+
+    return ShizukuOutputParsed(
+        command = command.ifBlank { "ADB shell" },
+        output = output,
+        isError = isError
+    )
+}
+
+@Composable
+private fun ShizukuExecutionCard(
+    result: ShizukuOutputParsed,
+    onCopied: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    var expanded by remember(result.command, result.output) { mutableStateOf(false) }
+
+    val badgeContainer = if (result.isError) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val badgeContent = if (result.isError) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    val statusLabel = if (result.isError) "Ошибка" else "Выполнено"
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .clickable {
+                NimbusHaptics.tap(context)
+                expanded = !expanded
+            }
+            .animateContentSize()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = badgeContainer,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (result.isError) Icons.Rounded.ErrorOutline else Icons.Rounded.Terminal,
+                            contentDescription = null,
+                            tint = badgeContent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Shizuku ADB",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = badgeContainer.copy(alpha = 0.72f)
+                        ) {
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = badgeContent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = result.command,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            if (expanded) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Команда",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Копировать",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        NimbusHaptics.tap(context)
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val textToCopy = if (result.output.isNotBlank()) {
+                                            "$ ${result.command}\n${result.output}"
+                                        } else {
+                                            result.command
+                                        }
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Shizuku ADB", textToCopy))
+                                        onCopied()
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        Text(
+                            text = result.command,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 18.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (result.output.isNotBlank()) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                            Text(
+                                text = "Вывод",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                Text(
+                                    text = result.output,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        lineHeight = 18.sp
+                                    ),
+                                    color = if (result.isError) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
                             }
                         }
                     }
