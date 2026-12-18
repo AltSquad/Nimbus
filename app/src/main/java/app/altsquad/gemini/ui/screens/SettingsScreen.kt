@@ -143,6 +143,11 @@ import app.altsquad.gemini.viewmodel.GeminiViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import coil.ImageLoader
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.material.icons.rounded.Videocam
 
 private enum class SettingsPage(val title: String) {
     MAIN("Настройки"),
@@ -350,18 +355,29 @@ fun SettingsScreen(
                     uiState = uiState,
                     onNavigate = { currentPage = it },
                     onOpenScheduled = { viewModel.navigateTo(AppScreen.SCHEDULED) },
-                    onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) }
+                    onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) },
+                    onOpenLiveBeta = { viewModel.navigateTo(AppScreen.LIVE_BETA) }
                 )
 
-                SettingsPage.ACCOUNT -> AccountSubPage(
-                    uiState = uiState,
-                    onRotateCookies = { viewModel.rotateCookiesNow() },
-                    onAddAccount = { viewModel.openAuthForAccountSwitch() },
-                    onSwitchToAccount = { accountId -> viewModel.switchToAccount(accountId) },
-                    onRemoveAccount = { accountId -> viewModel.removeAccount(accountId) },
-                    onEnterGuestMode = { viewModel.enterGuestMode() },
-                    onSignOut = { viewModel.signOut() }
-                )
+                SettingsPage.ACCOUNT -> {
+                    val settingsContext = LocalContext.current
+                    val accountImageLoader = remember(settingsContext) {
+                        ImageLoader.Builder(settingsContext)
+                            .okHttpClient(viewModel.getAuthenticatedImageClient())
+                            .crossfade(true)
+                            .build()
+                    }
+                    AccountSubPage(
+                        uiState = uiState,
+                        imageLoader = accountImageLoader,
+                        onRotateCookies = { viewModel.rotateCookiesNow() },
+                        onAddAccount = { viewModel.openAuthForAccountSwitch() },
+                        onSwitchToAccount = { accountId -> viewModel.switchToAccount(accountId) },
+                        onRemoveAccount = { accountId -> viewModel.removeAccount(accountId) },
+                        onEnterGuestMode = { viewModel.enterGuestMode() },
+                        onSignOut = { viewModel.signOut() }
+                    )
+                }
 
                 SettingsPage.USAGE_LIMITS -> UsageLimitsSubPage(
                     hasProSubscription = uiState.hasProSubscription,
@@ -508,7 +524,8 @@ private fun MainSettingsList(
     uiState: GeminiUiState,
     onNavigate: (SettingsPage) -> Unit,
     onOpenScheduled: () -> Unit,
-    onOpenSkills: () -> Unit
+    onOpenSkills: () -> Unit,
+    onOpenLiveBeta: () -> Unit = {}
 ) {
     val settings = uiState.settings
     val themeLabel = when (ThemeMode.fromString(settings.themeMode)) {
@@ -550,13 +567,22 @@ private fun MainSettingsList(
                 onClick = { onNavigate(SettingsPage.ACCOUNT) }
             )
             PastelSettingsRow(
-                position = SegmentedPosition.LAST,
+                position = SegmentedPosition.MIDDLE,
                 icon = Icons.Rounded.DataUsage,
                 badgeBg = PastelBadges.UsageBg,
                 badgeFg = PastelBadges.UsageFg,
                 title = "Лимиты на использование",
                 subtitle = usageSubtitle,
                 onClick = { onNavigate(SettingsPage.USAGE_LIMITS) }
+            )
+            PastelSettingsRow(
+                position = SegmentedPosition.LAST,
+                icon = Icons.Rounded.Videocam,
+                badgeBg = PastelBadges.AppearanceBg,
+                badgeFg = PastelBadges.AppearanceFg,
+                title = "Live Beta и Shizuku",
+                subtitle = "Камера, экран, выделение объектов и курсор-агент",
+                onClick = onOpenLiveBeta
             )
         }
 
@@ -647,6 +673,7 @@ private fun MainSettingsList(
 @Composable
 private fun AccountSubPage(
     uiState: GeminiUiState,
+    imageLoader: ImageLoader? = null,
     onRotateCookies: () -> Unit,
     onAddAccount: () -> Unit,
     onSwitchToAccount: (String) -> Unit,
@@ -846,6 +873,10 @@ private fun AccountSubPage(
                                 },
                                 modifier = Modifier.size(38.dp)
                             ) {
+                                val accCtx = LocalContext.current
+                                val resolvedAvatarUrl = acc.avatarUrl.ifBlank {
+                                    if (isActive) uiState.accountAvatarUrl.orEmpty() else ""
+                                }
                                 Box(contentAlignment = Alignment.Center) {
                                     val letter = acc.label.trim().firstOrNull()?.uppercaseChar()
                                     if (letter != null) {
@@ -864,6 +895,18 @@ private fun AccountSubPage(
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    if (resolvedAvatarUrl.isNotBlank() && imageLoader != null) {
+                                        AsyncImage(
+                                            model = ImageRequest.Builder(accCtx)
+                                                .data(resolvedAvatarUrl)
+                                                .crossfade(true)
+                                                .build(),
+                                            imageLoader = imageLoader,
+                                            contentDescription = acc.label,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     }
                                 }

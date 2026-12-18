@@ -20,7 +20,8 @@ private data class StoredAccountRecord(
     val id: String,
     val email: String = "",
     val cookies: Map<String, String> = emptyMap(),
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+    val avatarUrl: String = ""
 )
 
 class CookieVault(context: Context) {
@@ -88,7 +89,7 @@ class CookieVault(context: Context) {
 
     fun getSavedAccounts(): List<SavedAccount> = synchronized(lock) {
         loadAccountRecordsLocked().map {
-            SavedAccount(id = it.id, email = it.email, addedAt = it.addedAt)
+            SavedAccount(id = it.id, email = it.email, addedAt = it.addedAt, avatarUrl = it.avatarUrl)
         }
     }
 
@@ -184,7 +185,7 @@ class CookieVault(context: Context) {
             .putBoolean(KEY_GUEST_MODE, false)
             .apply()
 
-        SavedAccount(id = targetRecord.id, email = targetRecord.email, addedAt = targetRecord.addedAt)
+        SavedAccount(id = targetRecord.id, email = targetRecord.email, addedAt = targetRecord.addedAt, avatarUrl = targetRecord.avatarUrl)
     }
 
     fun updateActiveAccountEmail(email: String) = synchronized(lock) {
@@ -203,6 +204,18 @@ class CookieVault(context: Context) {
             rec.id == activeId || !rec.email.equals(cleanEmail, ignoreCase = true)
         }
         persistAccountRecordsLocked(deduplicated)
+    }
+
+    fun updateActiveAccountAvatar(avatarUrl: String) = synchronized(lock) {
+        val cleanUrl = avatarUrl.trim()
+        if (cleanUrl.isEmpty()) return
+        val activeId = getActiveAccountIdLocked() ?: return
+        val records = loadAccountRecordsLocked().toMutableList()
+        val activeIdx = records.indexOfFirst { it.id == activeId }
+        if (activeIdx < 0) return
+        if (records[activeIdx].avatarUrl == cleanUrl) return
+        records[activeIdx] = records[activeIdx].copy(avatarUrl = cleanUrl)
+        persistAccountRecordsLocked(records)
     }
 
     fun switchToAccount(accountId: String): Boolean = synchronized(lock) {

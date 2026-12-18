@@ -321,9 +321,40 @@ internal object GeminiFrameParser {
                 thoughts = thoughts
             )
         }
-        val canvasArtifact = rawCanvasArtifact?.takeUnless { art ->
-            art.title.startsWith("terminal_", ignoreCase = true) ||
-                art.content.trim().matches(Regex("^[0-9a-fA-F]{7,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+        val hasImmersiveMarker = IMMERSIVE_TAG_REGEX.containsMatchIn(rawText) ||
+            IMMERSIVE_CHIP_REGEX.containsMatchIn(rawText)
+        val scriptLangs = setOf("python", "py", "bash", "sh", "shell", "zsh")
+        val isExecutedScriptArtifact = rawCanvasArtifact != null &&
+            !hasImmersiveMarker &&
+            rawCanvasArtifact.language.lowercase() in scriptLangs
+
+        val mergedTaskSteps = if (isExecutedScriptArtifact && rawCanvasArtifact != null) {
+            val scriptDetail = rawCanvasArtifact.content.trim()
+            val alreadyInTasks = taskExtraction.steps.any { step ->
+                val d = step.details.orEmpty().trim()
+                d == scriptDetail ||
+                    (scriptDetail.length >= 32 && d.contains(scriptDetail.take(48)))
+            }
+            if (alreadyInTasks) {
+                taskExtraction.steps
+            } else {
+                taskExtraction.steps + TaskStep(
+                    title = rawCanvasArtifact.title.ifBlank { "Скрипт ${rawCanvasArtifact.language.uppercase()}" },
+                    status = "Скрипт",
+                    details = scriptDetail
+                )
+            }
+        } else {
+            taskExtraction.steps
+        }
+
+        val canvasArtifact = if (isExecutedScriptArtifact) {
+            null
+        } else {
+            rawCanvasArtifact?.takeUnless { art ->
+                art.title.startsWith("terminal_", ignoreCase = true) ||
+                    art.content.trim().matches(Regex("^[0-9a-fA-F]{7,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+            }
         }
 
         val audioCovers = videos.filter { it.isAudio }.mapNotNull { it.coverUrl }.toSet()
@@ -340,7 +371,7 @@ internal object GeminiFrameParser {
             generatedVideos = videos,
             canvasArtifact = canvasArtifact,
             taskStatus = taskExtraction.status,
-            taskSteps = taskExtraction.steps,
+            taskSteps = mergedTaskSteps,
             browserUrl = taskExtraction.browserUrl,
             browserScreenshotUrl = browserScreenshotUrl,
             approvalCommand = approvalCommand,

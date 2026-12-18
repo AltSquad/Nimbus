@@ -922,6 +922,130 @@ fun AssistantOverlayContent(
     val partialTranscript by voiceController.partialText.collectAsState()
     val rmsLevel by voiceController.rmsLevel.collectAsState()
 
+    fun submitAudioPrompt(audioFile: File, includeScreenshot: Boolean, speakReply: Boolean = true) {
+        activeStreamJob?.cancel()
+        showAttachSheet = false
+        attachScreenToNext = false
+        speakNextReply = speakReply
+        ttsController.stop()
+        NimbusHaptics.send(context)
+
+        val turnId = System.currentTimeMillis()
+        turns = turns + OverlayTurn(
+            id = turnId,
+            userPrompt = "Голосовое сообщение",
+            attachedScreen = includeScreenshot,
+            attachedMediaCount = 1,
+            isStreaming = true
+        )
+
+        activeStreamJob = scope.launch {
+            try {
+                val baseAttachments = uploadOverlayAttachments(
+                    context = context,
+                    webClient = webClient,
+                    includeScreenshot = includeScreenshot,
+                    mediaUrisSnapshot = emptyList()
+                ).getOrDefault(emptyList()).toMutableList()
+
+                val audioBytes = withContext(Dispatchers.IO) {
+                    runCatching { audioFile.readBytes() }.getOrNull()
+                }
+                withContext(Dispatchers.IO) { runCatching { audioFile.delete() } }
+
+                if (audioBytes == null || audioBytes.isEmpty()) {
+                    turns = turns.map { t ->
+                        if (t.id == turnId) t.copy(isStreaming = false, errorMessage = "Пустая аудиозапись") else t
+                    }
+                    return@launch
+                }
+
+                val uploadedAudioUrl = withContext(Dispatchers.IO) {
+                    webClient.uploadFile(audioBytes, audioFile.name, "audio/mp4")
+                }.getOrElse { err ->
+                    val msg = err.message ?: "Не удалось отправить голос"
+                    if (isMinimizedToStar) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    turns = turns.map { t ->
+                        if (t.id == turnId) t.copy(isStreaming = false, errorMessage = msg) else t
+                    }
+                    return@launch
+                }
+
+                baseAttachments += (uploadedAudioUrl to audioFile.name)
+
+                var receivedText = false
+                webClient.streamGenerate(
+                    prompt = "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке.",
+                    cid = sessionCid,
+                    rid = sessionRid,
+                    rcid = sessionRcid,
+                    model = null,
+                    uploadedAttachments = baseAttachments,
+                    isTemporaryChat = false,
+                    featureMode = selectedToolMode,
+                    personalIntelligenceEnabled = personalAiEnabled
+                ).collect { chunk ->
+                    if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
+                    if (!chunk.rid.isNullOrBlank()) sessionRid = chunk.rid
+                    if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
+
+                    if (chunk.text.isNotEmpty()) {
+                        if (!receivedText) {
+                            receivedText = true
+                            NimbusHaptics.tap(context)
+                        } else if (!chunk.isComplete) {
+                            NimbusHaptics.streamTick(context)
+                        }
+                    }
+
+                    turns = turns.map { t ->
+                        if (t.id == turnId) {
+                            t.copy(
+                                responseText = chunk.text.ifEmpty { t.responseText },
+                                thoughts = chunk.thoughts?.takeIf { it.isNotEmpty() } ?: t.thoughts,
+                                taskStatus = chunk.taskStatus ?: t.taskStatus,
+                                taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else t.taskSteps,
+                                isStreaming = !chunk.isComplete
+                            )
+                        } else t
+                    }
+
+                    if (chunk.isComplete) {
+                        NimbusHaptics.responseComplete(context)
+                        if (speakNextReply && chunk.text.isNotBlank()) {
+                            speakNextReply = false
+                            ttsController.speakWithGeminiOrLocal(
+                                chunk.text,
+                                preferredVoiceName = ttsVoiceName,
+                                languageTag = voiceLanguage,
+                                webClient = webClient
+                            )
+                        }
+                    }
+                }
+
+                turns = turns.map { t ->
+                    if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
+                }
+            } catch (ce: CancellationException) {
+                turns = turns.map { t ->
+                    if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
+                }
+                throw ce
+            } catch (e: Throwable) {
+                NimbusHaptics.warning(context)
+                val errText = e.message?.takeIf { it.isNotBlank() }
+                    ?: "Не удалось обработать голос."
+                if (isMinimizedToStar) {
+                    Toast.makeText(context, errText, Toast.LENGTH_SHORT).show()
+                }
+                turns = turns.map { t ->
+                    if (t.id == turnId) t.copy(isStreaming = false, errorMessage = errText) else t
+                }
+            }
+        }
+    }
+
     fun startOverlayVoice(speakReply: Boolean = false) {
         ttsController.stop()
         voiceController.startListening(
@@ -937,7 +1061,12 @@ fun AssistantOverlayContent(
                     Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
                 }
             },
-            languageTag = voiceLanguage
+            languageTag = voiceLanguage,
+            onAudioCaptured = { audioFile ->
+                NimbusHaptics.confirm(context)
+                submitAudioPrompt(audioFile, includeScreenshot = attachScreenToNext, speakReply = speakReply)
+            },
+            preferDirectAudio = isMinimizedToStar
         )
     }
 

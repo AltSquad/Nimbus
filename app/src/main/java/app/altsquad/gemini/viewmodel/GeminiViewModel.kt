@@ -41,6 +41,7 @@ import app.altsquad.gemini.network.GeminiWebClient
 import app.altsquad.gemini.network.SavedInfoItem
 import app.altsquad.gemini.network.RemoteChatSummary
 import app.altsquad.gemini.ui.theme.ThemeMode
+import app.altsquad.gemini.voice.LocalTtsController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,6 +71,7 @@ enum class AppScreen {
     SCHEDULED,
     NOTEBOOKS,
     SKILLS,
+    LIVE_BETA,
     SETTINGS,
     DEBUG
 }
@@ -92,6 +94,7 @@ data class GeminiUiState(
     val pendingAttachments: List<ChatAttachment> = emptyList(),
     val draftText: String = "",
     val isStreaming: Boolean = false,
+    val speakingMessageId: String? = null,
     val hasProSubscription: Boolean = false,
     val isTaskMode: Boolean = false,
     val isTemporaryChat: Boolean = false,
@@ -151,6 +154,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     private val cookieVault = CookieVault(appContext)
     private val localChatStore = LocalChatStore(appContext)
     private val webClient = GeminiWebClient(cookieVault)
+    private val ttsController = LocalTtsController(appContext)
+    val liveWebClient: GeminiWebClient get() = webClient
+    val liveTtsController: LocalTtsController get() = ttsController
 
     private val exportJson = Json {
         ignoreUnknownKeys = true
@@ -247,7 +253,24 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             webClient.accountAvatarUrl.collect { avatarUrl ->
-                _uiState.update { it.copy(accountAvatarUrl = avatarUrl) }
+                if (!avatarUrl.isNullOrBlank() && !cookieVault.isGuestMode()) {
+                    cookieVault.updateActiveAccountAvatar(avatarUrl)
+                }
+                _uiState.update {
+                    it.copy(
+                        accountAvatarUrl = avatarUrl,
+                        savedAccounts = cookieVault.getSavedAccounts()
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            ttsController.isSpeaking.collect { speaking ->
+                if (!speaking) {
+                    _uiState.update { state ->
+                        if (state.speakingMessageId != null) state.copy(speakingMessageId = null) else state
+                    }
+                }
             }
         }
         viewModelScope.launch {
@@ -2688,7 +2711,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         when (current) {
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
             AppScreen.SCHEDULED, AppScreen.SKILLS -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
-            AppScreen.SETTINGS, AppScreen.AGENT -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.SETTINGS, AppScreen.AGENT, AppScreen.LIVE_BETA -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
             AppScreen.NOTEBOOKS -> {
                 if (_uiState.value.selectedNotebook != null) {
                     closeNotebookDetail()
@@ -3010,4 +3033,27 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+
+    fun toggleSpeakMessage(messageId: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (_uiState.value.speakingMessageId == messageId && ttsController.isSpeaking.value) {
+            ttsController.stop()
+            _uiState.update { it.copy(speakingMessageId = null) }
+            return
+        }
+        val settings = _uiState.value.settings
+        _uiState.update { it.copy(speakingMessageId = messageId) }
+        ttsController.speakWithGeminiOrLocal(
+            text = clean,
+            preferredVoiceName = settings.ttsVoiceName,
+            languageTag = settings.voiceLanguage,
+            webClient = webClient
+        )
+    }
+
+    override fun onCleared() {
+        ttsController.destroy()
+        super.onCleared()
+    }
 }
