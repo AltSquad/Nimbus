@@ -1560,7 +1560,7 @@ fun AssistantOverlayContent(
                                     cid = null,
                                     rid = null,
                                     rcid = null,
-                                    model = app.altsquad.gemini.data.DiscoveredModel.DEFAULT_MODELS.first(),
+                                    model = null,
                                     uploadedAttachments = emptyList(),
                                     isTemporaryChat = true,
                                     featureMode = 40
