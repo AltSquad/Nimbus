@@ -801,9 +801,97 @@ internal object GeminiFrameParser {
             }
         }
 
+        // 4. Executed scripts & code-execution outputs (shown in "Задачи и субагенты")
+        fun extractExecutedScriptsFromNode(node: JsonElement?, depth: Int) {
+            if (node == null || node is JsonNull || depth > 9) return
+            when (node) {
+                is JsonArray -> {
+                    var foundCode: String? = null
+                    var foundOutput: String? = null
+                    var foundLang: String? = null
+                    for (child in node) {
+                        val str = (child as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
+                        val low = str.lowercase()
+                        if (foundLang == null && low in setOf("python", "py", "bash", "sh", "javascript", "js", "sql", "text/x-python")) {
+                            foundLang = normalizeMimeOrLanguageTag(low)
+                        } else if (foundCode == null && str.length >= 20 && (
+                                str.contains("import ") || str.contains("def ") || str.contains("print(") ||
+                                    str.startsWith("#!") || str.contains("for ") && str.contains(" in ")
+                                )
+                        ) {
+                            foundCode = str
+                        } else if (foundOutput == null && foundCode != null && str != foundCode &&
+                            str.length in 1..4000 &&
+                            !str.startsWith("http://") && !str.startsWith("https://") &&
+                            !str.startsWith("rc_") && !str.startsWith("c_") && !str.startsWith("r_")
+                        ) {
+                            foundOutput = str
+                        }
+                    }
+                    if (foundCode != null && foundOutput != null) {
+                        val langLabel = (foundLang ?: "python").uppercase()
+                        val combined = buildString {
+                            append(foundOutput.trim().take(2400))
+                        }
+                        addStep(
+                            title = "Выполнен скрипт ($langLabel)",
+                            status = "Скрипт",
+                            isRunning = false,
+                            details = combined
+                        )
+                    } else {
+                        node.forEach { extractExecutedScriptsFromNode(it, depth + 1) }
+                    }
+                }
+                is JsonObject -> {
+                    val codeVal = node.entries.firstOrNull { (k, _) ->
+                        val lk = k.lowercase()
+                        lk.contains("executable_code") || lk == "code" || lk == "script"
+                    }?.value?.let { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+                    val outVal = node.entries.firstOrNull { (k, _) ->
+                        val lk = k.lowercase()
+                        lk.contains("execution_result") || lk.contains("stdout") || lk == "output" || lk == "result"
+                    }?.value?.let { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+                    if (!outVal.isNullOrBlank() && !codeVal.isNullOrBlank()) {
+                        addStep(
+                            title = "Выполнен скрипт",
+                            status = "Скрипт",
+                            isRunning = false,
+                            details = outVal.take(2400)
+                        )
+                    }
+                    node.values.forEach { extractExecutedScriptsFromNode(it, depth + 1) }
+                }
+                else -> Unit
+            }
+        }
+        extractExecutedScriptsFromNode(richContent, 0)
+        for (cIdx in candidate.indices) {
+            if (cIdx == 0 || cIdx == 1 || cIdx == 12 || cIdx == 37) continue
+            extractExecutedScriptsFromNode(candidate[cIdx], 0)
+        }
+        // Also capture explicit fenced ```output / ```stdout / ```console / ```result blocks paired with code in response text
+        if (cleanedText.contains("```")) {
+            val fenceMatches = CODE_FENCE_REGEX.findAll(cleanedText).toList()
+            for (i in fenceMatches.indices) {
+                val lang = fenceMatches[i].groupValues.getOrNull(1)?.trim()?.lowercase().orEmpty()
+                val body = fenceMatches[i].groupValues.getOrNull(2)?.trim().orEmpty()
+                if (body.isNotEmpty() && lang in setOf("output", "stdout", "stderr", "console", "result", "terminal")) {
+                    val prevLang = if (i > 0) fenceMatches[i - 1].groupValues.getOrNull(1)?.trim()?.uppercase().orEmpty() else ""
+                    val title = if (prevLang.isNotEmpty()) "Вывод скрипта ($prevLang)" else "Вывод скрипта"
+                    addStep(
+                        title = title,
+                        status = "Скрипт",
+                        isRunning = false,
+                        details = body.take(2400)
+                    )
+                }
+            }
+        }
+
         return TaskExtractionResult(
             status = detectedStatus,
-            steps = steps.take(20),
+            steps = steps.take(24),
             browserUrl = detectedBrowserUrl
         )
     }
@@ -1382,20 +1470,25 @@ internal object GeminiFrameParser {
         for (match in CODE_FENCE_REGEX.findAll(cleanedText)) {
             val lang = match.groupValues.getOrNull(1)?.trim().orEmpty()
             val code = match.groupValues.getOrNull(2)?.trim().orEmpty()
-            val minLen = if (hasImmersiveHint) 40 else 120
-            if (code.length > minLen) {
-                val isWebOrRichCode = lang.equals("html", ignoreCase = true) ||
-                    lang.equals("htm", ignoreCase = true) ||
-                    lang.equals("svg", ignoreCase = true) ||
-                    lang.equals("css", ignoreCase = true) ||
-                    lang.equals("js", ignoreCase = true) ||
-                    lang.equals("javascript", ignoreCase = true) ||
-                    lang.equals("tsx", ignoreCase = true) ||
-                    lang.equals("jsx", ignoreCase = true) ||
-                    code.contains("<!doctype", ignoreCase = true) ||
-                    code.contains("<html", ignoreCase = true) ||
-                    code.contains("<svg", ignoreCase = true)
-
+            val lowLang = lang.lowercase()
+            if (lowLang in setOf("output", "stdout", "stderr", "console", "result", "terminal")) {
+                continue
+            }
+            val isExplicitFileOrDocLang = lowLang in setOf(
+                "html", "htm", "svg", "css", "js", "javascript", "ts", "typescript",
+                "tsx", "jsx", "markdown", "md", "txt", "text", "plaintext",
+                "json", "csv", "yaml", "yml", "xml", "toml", "ini", "log"
+            )
+            val isWebOrRichCode = isExplicitFileOrDocLang ||
+                code.contains("<!doctype", ignoreCase = true) ||
+                code.contains("<html", ignoreCase = true) ||
+                code.contains("<svg", ignoreCase = true)
+            val minLen = when {
+                hasImmersiveHint -> 32
+                lowLang in setOf("txt", "text", "plaintext", "md", "markdown", "csv", "json", "yaml", "yml", "xml") -> 60
+                else -> 120
+            }
+            if (code.length >= minLen) {
                 if (hasImmersiveHint || isWebOrRichCode) {
                     if (bestBlock == null || code.length > bestBlock.second.length) {
                         bestBlock = lang to code
@@ -1532,11 +1625,16 @@ internal object GeminiFrameParser {
     private fun normalizeMimeOrLanguageTag(raw: String): String {
         return when (raw.trim().lowercase()) {
             "text/html" -> "html"
-            "text/markdown" -> "markdown"
+            "text/markdown", "text/x-markdown", "md" -> "markdown"
+            "text/plain", "text", "plaintext" -> "txt"
             "text/css" -> "css"
             "text/javascript", "application/javascript" -> "javascript"
             "image/svg+xml" -> "svg"
             "text/x-python" -> "python"
+            "application/json", "text/json" -> "json"
+            "text/csv", "application/csv" -> "csv"
+            "text/xml", "application/xml" -> "xml"
+            "application/x-yaml", "text/yaml", "yml" -> "yaml"
             else -> raw.trim().lowercase()
         }
     }
@@ -1546,7 +1644,8 @@ internal object GeminiFrameParser {
         allowMarkdownDocument: Boolean = false
     ): Boolean {
         val trimmed = text.trim()
-        if (trimmed.length < 100) return false
+        val minRequired = if (allowMarkdownDocument) 40 else 100
+        if (trimmed.length < minRequired) return false
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return false
 
         if (trimmed.contains("<svg", ignoreCase = true) &&
@@ -1601,12 +1700,18 @@ internal object GeminiFrameParser {
             return true
         }
 
-        if (allowMarkdownDocument &&
-            trimmed.length >= 250 &&
-            lineCount >= 5 &&
-            MARKDOWN_HEADING_REGEX.containsMatchIn(trimmed)
-        ) {
-            return true
+        if (allowMarkdownDocument && trimmed.length >= 40) {
+            if (MARKDOWN_HEADING_REGEX.containsMatchIn(trimmed)) {
+                return true
+            }
+            val looksJson = (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+                (trimmed.startsWith("[") && trimmed.endsWith("]"))
+            val looksCsv = lineCount >= 2 && trimmed.lineSequence().take(3).all { it.contains(',') || it.contains(';') }
+            val looksStructuredText = lineCount >= 3 && trimmed.length >= 60 &&
+                !trimmed.startsWith("rc_") && !trimmed.startsWith("c_") && !trimmed.startsWith("r_")
+            if (looksJson || looksCsv || looksStructuredText) {
+                return true
+            }
         }
 
         return false
@@ -1617,9 +1722,13 @@ internal object GeminiFrameParser {
         return lower in setOf(
             "html", "htm", "svg", "css", "js", "javascript", "ts", "typescript",
             "jsx", "tsx", "python", "py", "kotlin", "kt", "java", "json", "xml",
-            "markdown", "md", "sql", "bash", "sh", "cpp", "c", "rust", "go",
-            "text/html", "text/markdown", "text/css", "text/javascript",
-            "application/javascript", "image/svg+xml", "text/x-python"
+            "markdown", "md", "txt", "text", "plaintext", "csv", "yaml", "yml",
+            "toml", "ini", "log", "sql", "bash", "sh", "cpp", "c", "rust", "go",
+            "text/html", "text/markdown", "text/x-markdown", "text/plain",
+            "text/css", "text/javascript", "application/javascript",
+            "image/svg+xml", "text/x-python", "application/json", "text/json",
+            "text/csv", "application/csv", "text/xml", "application/xml",
+            "application/x-yaml", "text/yaml"
         )
     }
 
@@ -1667,7 +1776,8 @@ internal object GeminiFrameParser {
             trimmed.contains('{') && trimmed.contains('}') &&
                 (trimmed.contains("@media") || trimmed.contains(":root") || trimmed.contains("display:")) -> "css"
             MARKDOWN_HEADING_REGEX.containsMatchIn(trimmed) -> "markdown"
-            else -> "html"
+            (trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")) -> "json"
+            else -> "txt"
         }
     }
 
@@ -1690,9 +1800,15 @@ internal object GeminiFrameParser {
             "html" -> "Веб-страница Canvas"
             "svg" -> "Векторная графика SVG"
             "javascript", "typescript", "jsx", "tsx" -> "Скрипт Canvas"
+            "python" -> "Скрипт Python"
             "css" -> "Стили CSS"
-            "markdown" -> "Документ Canvas"
-            else -> "Фрагмент кода (${language.uppercase()})"
+            "markdown" -> "Документ Markdown"
+            "txt", "text", "plaintext" -> "Текстовый файл TXT"
+            "json" -> "Файл JSON"
+            "csv" -> "Таблица CSV"
+            "yaml" -> "Конфигурация YAML"
+            "xml" -> "Файл XML"
+            else -> "Файл (${language.uppercase()})"
         }
     }
 

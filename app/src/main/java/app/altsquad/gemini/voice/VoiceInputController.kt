@@ -1,11 +1,14 @@
 package app.altsquad.gemini.voice
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +36,34 @@ class VoiceInputController(context: Context) {
     private val _rmsLevel = MutableStateFlow(0f)
     val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
 
+    private fun resolveExternalRecognitionComponent(): ComponentName? {
+        val intent = Intent(RecognitionService.SERVICE_INTERFACE)
+        val services = runCatching {
+            appContext.packageManager.queryIntentServices(intent, 0)
+        }.getOrDefault(emptyList())
+        val external = services
+            .mapNotNull { it.serviceInfo }
+            .filter { it.packageName != appContext.packageName }
+        if (external.isEmpty()) return null
+        val preferredPackages = listOf(
+            "com.google.android.tts",
+            "com.google.android.as",
+            "com.google.android.googlequicksearchbox",
+            "com.samsung.android.bixby.agent"
+        )
+        val chosen = preferredPackages.firstNotNullOfOrNull { pkg ->
+            external.firstOrNull { it.packageName == pkg }
+        } ?: external.first()
+        return ComponentName(chosen.packageName, chosen.name)
+    }
+
     fun isRecognitionAvailable(): Boolean {
+        if (resolveExternalRecognitionComponent() != null) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext) }.getOrDefault(false)) {
+                return true
+            }
+        }
         return runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
     }
 
@@ -61,7 +91,16 @@ class VoiceInputController(context: Context) {
             _rmsLevel.value = 0f
 
             val recognizer = runCatching {
-                SpeechRecognizer.createSpeechRecognizer(appContext)
+                val externalComponent = resolveExternalRecognitionComponent()
+                when {
+                    externalComponent != null ->
+                        SpeechRecognizer.createSpeechRecognizer(appContext, externalComponent)
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext) ->
+                        SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+                    else ->
+                        SpeechRecognizer.createSpeechRecognizer(appContext)
+                }
             }.getOrNull()
 
             if (recognizer == null) {

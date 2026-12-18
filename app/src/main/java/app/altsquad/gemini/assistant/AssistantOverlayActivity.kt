@@ -900,12 +900,16 @@ fun AssistantOverlayContent(
                 throw ce
             } catch (e: Throwable) {
                 NimbusHaptics.warning(context)
+                val errText = e.message?.takeIf { it.isNotBlank() }
+                    ?: "Не удалось получить ответ. Проверь авторизацию в Nimbus."
+                if (isMinimizedToStar) {
+                    Toast.makeText(context, errText, Toast.LENGTH_SHORT).show()
+                }
                 turns = turns.map { t ->
                     if (t.id == turnId) {
                         t.copy(
                             isStreaming = false,
-                            errorMessage = e.message?.takeIf { it.isNotBlank() }
-                                ?: "Не удалось получить ответ. Проверь авторизацию в Nimbus."
+                            errorMessage = errText
                         )
                     } else t
                 }
@@ -924,6 +928,7 @@ fun AssistantOverlayContent(
             onFinalResult = { spoken ->
                 val trimmed = spoken.trim()
                 if (trimmed.isNotEmpty()) {
+                    NimbusHaptics.confirm(context)
                     submitInlinePrompt(trimmed, attachScreenToNext, speakReply = speakReply)
                 }
             },
