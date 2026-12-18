@@ -2748,7 +2748,6 @@ private fun ShizukuSubPage(
         SettingsGroup(title = "Доступ для ИИ в чате") {
             SettingsToggleCard(
                 position = SegmentedPosition.FIRST,
-                icon = Icons.Rounded.Terminal,
                 title = "Разрешить ИИ команды Shizuku",
                 subtitle = "Gemini сможет выполнять ADB/shell-команды на устройстве и получать их вывод прямо в чате",
                 checked = shizukuAiEnabled,
@@ -2761,7 +2760,6 @@ private fun ShizukuSubPage(
             )
             SettingsToggleCard(
                 position = SegmentedPosition.LAST,
-                icon = Icons.Rounded.Check,
                 title = "Выполнять без подтверждения",
                 subtitle = "Автоматически запускать предложенные ИИ команды без нажатия «Разрешить»",
                 checked = autoApproveCommands,

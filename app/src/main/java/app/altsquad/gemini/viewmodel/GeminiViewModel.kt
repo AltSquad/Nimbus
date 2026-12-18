@@ -2340,7 +2340,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     } else {
                         msg.taskSteps.map { it.copy(isRunning = false) }
                     }
-                    val shizukuRegex = Regex("\[\[SHIZUKU:([^\]]+)]]", RegexOption.IGNORE_CASE)
+                    val shizukuRegex = Regex("""\[\[SHIZUKU:([^\]]+)]]""", RegexOption.IGNORE_CASE)
                     val shizukuMatches = if (stateSnapshot.settings.shizukuAiEnabled) {
                         shizukuRegex.findAll(msg.text).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
                     } else {
@@ -2348,10 +2348,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     if (shizukuMatches.isNotEmpty()) {
                         val combinedCmd = shizukuMatches.joinToString(" && ")
-                        val cleanedMsgText = msg.text.replace(shizukuRegex, "").replace(Regex("
-{3,}"), "
-
-").trim()
+                        val cleanedMsgText = msg.text.replace(shizukuRegex, "").replace(Regex("""\n{3,}"""), "\n\n").trim()
                         val shizukuStep = TaskStep(
                             title = "Shizuku ADB",
                             status = "Команда",
@@ -3099,19 +3096,20 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             val result = shizukuBridge.runShell(cleanCmd, timeoutSeconds = 20L)
             val outputText = result.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }
             val trimmedOut = if (outputText.length > 6000) {
-                outputText.take(6000) + "
-...(вывод обрезан)"
+                outputText.take(6000) + "\n...(вывод обрезан)"
             } else {
                 outputText
             }
             sendMessage(
-                rawText = "[Вывод Shizuku ADB]
-Команда: `$cleanCmd`
-Результат:
-```
-$trimmedOut
-```
-Продолжи ответ пользователю с учётом этого результата."
+                rawPrompt = buildString {
+                    appendLine("[Вывод Shizuku ADB]")
+                    appendLine("Команда: `$cleanCmd`")
+                    appendLine("Результат:")
+                    appendLine("```")
+                    appendLine(trimmedOut)
+                    appendLine("```")
+                    append("Продолжи ответ пользователю с учётом этого результата.")
+                }
             )
         }
     }
