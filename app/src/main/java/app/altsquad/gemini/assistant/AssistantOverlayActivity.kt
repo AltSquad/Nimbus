@@ -117,6 +117,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
@@ -1023,9 +1025,20 @@ fun AssistantOverlayContent(
 
                 baseAttachments += (uploadedAudioUrl to audioFile.name)
 
+                val audioPromptText = if (shizukuAiEnabled && shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY) {
+                    buildString {
+                        appendLine("<<<NIMBUS_SHIZUKU>>>")
+                        appendLine("Важно: ты сам ничего не запускаешь — на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell). Если пользователь в голосовом сообщении просит выполнить действие на Android-телефоне (открыть приложение вроде TikTok/Telegram/Настроек, изменить яркость/громкость/Wi-Fi/Bluetooth, проверить батарею и т.д.), не отказывай и не пиши про отсутствие доступа — выведи на отдельной строке текстовый тег [[SHIZUKU:команда]] без префикса adb shell (для запуска приложения используй monkey -p <package> -c android.intent.category.LAUNCHER 1). Парсер Nimbus сам выполнит команду и пришлёт stdout/stderr.")
+                        appendLine("<<<END_NIMBUS_SHIZUKU>>>")
+                        appendLine()
+                        append("Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке.")
+                    }
+                } else {
+                    "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке."
+                }
                 var receivedText = false
                 webClient.streamGenerate(
-                    prompt = "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке.",
+                    prompt = audioPromptText,
                     cid = sessionCid,
                     rid = sessionRid,
                     rcid = sessionRcid,
@@ -1062,7 +1075,48 @@ fun AssistantOverlayContent(
 
                     if (chunk.isComplete) {
                         NimbusHaptics.responseComplete(context)
-                        if (speakNextReply && chunk.text.isNotBlank()) {
+                        val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
+                        val textNoCode = chunk.text
+                            .replace(Regex("""```[\s\S]*?```"""), "")
+                            .replace(Regex("""`[^`\n]+`"""), "")
+                        val shizukuCmds = if (shizukuAiEnabled) {
+                            shizukuRegex.findAll(textNoCode)
+                                .map { it.groupValues[1].trim() }
+                                .filter { cmd ->
+                                    cmd.isNotEmpty() &&
+                                        cmd != "..." &&
+                                        !cmd.equals("команда", ignoreCase = true) &&
+                                        !cmd.equals("command", ignoreCase = true)
+                                }
+                                .toList()
+                        } else emptyList()
+                        if (shizukuCmds.isNotEmpty()) {
+                            val combinedCmd = shizukuCmds.joinToString(" && ")
+                                .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
+                                .trim()
+                            val cleanReply = chunk.text.replace(shizukuRegex, "").trim()
+                            turns = turns.map { t ->
+                                if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                            }
+                            scope.launch {
+                                val res = shizukuBridge.runShell(combinedCmd, timeoutSeconds = 20L)
+                                val outText = res.getOrElse { err -> "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}" }.take(4000)
+                                submitInlinePrompt(
+                                    rawPrompt = buildString {
+                                        appendLine("[Вывод Shizuku ADB]")
+                                        appendLine("Команда: `$combinedCmd`")
+                                        appendLine("Результат:")
+                                        appendLine("```")
+                                        appendLine(outText)
+                                        appendLine("```")
+                                        append("Продолжи ответ пользователю кратко с учётом этого результата.")
+                                    },
+                                    includeScreenshot = false,
+                                    mediaUrisSnapshot = emptyList(),
+                                    speakReply = speakNextReply
+                                )
+                            }
+                        } else if (speakNextReply && chunk.text.isNotBlank()) {
                             speakNextReply = false
                             ttsController.speakWithGeminiOrLocal(
                                 chunk.text,
@@ -1167,14 +1221,54 @@ fun AssistantOverlayContent(
     val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
 
     if (isMinimizedToStar) {
-        val touchInsetPx = with(density) { 14.dp.toPx() }
+        val touchInsetPx = with(density) { 10.dp.toPx() }
+        val starState = when {
+            isListening -> "listening"
+            isAnyStreaming -> "thinking"
+            isSpeaking -> "speaking"
+            else -> "idle"
+        }
+        val starInf = rememberInfiniteTransition(label = "starStateAnim")
+        val thinkingOrbitAngle by starInf.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = LinearEasing)
+            ),
+            label = "thinkingOrbit"
+        )
+        val wavePhase by starInf.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1350, easing = FastOutSlowInEasing)
+            ),
+            label = "wavePhase"
+        )
+        val speakPulse by starInf.animateFloat(
+            initialValue = 0.96f,
+            targetValue = 1.08f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "speakPulse"
+        )
+        val animatedRmsScale by animateFloatAsState(
+            targetValue = if (isListening) (1.0f + (rmsLevel.coerceIn(0f, 1f) * 0.22f)) else 1.0f,
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+            label = "rmsScale"
+        )
+        val listenColor = MaterialTheme.colorScheme.error
+        val thinkColor = MaterialTheme.colorScheme.tertiary
+        val speakColor = MaterialTheme.colorScheme.primary
+
         Box(modifier = Modifier.fillMaxSize()) {
-            Box(
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 8.dp, bottom = 104.dp)
+                    .padding(end = 8.dp, bottom = 92.dp)
                     .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
-                    .size(144.dp)
                     .onGloballyPositioned { coords ->
                         val b = coords.boundsInWindow()
                         onMinimizedTouchBoundsChanged(
@@ -1186,14 +1280,103 @@ fun AssistantOverlayContent(
                             )
                         )
                     },
-                contentAlignment = Alignment.Center
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Hero3DBadge(
-                    modifier = Modifier.fillMaxSize(),
-                    modelAssetPath = "models/gemini_star.binobj",
-                    isActiveSpin = isListening || isAnyStreaming || isSpeaking,
-                    canvasScale = 1.90f,
-                    onTap = {
+                Box(
+                    modifier = Modifier.size(144.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (starState != "idle") {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val cx = size.width / 2f
+                            val cy = size.height / 2f
+                            val baseR = size.minDimension * 0.30f
+                            when (starState) {
+                                "listening" -> {
+                                    // Live mic-reactive coral/red pulse rings
+                                    val r1 = baseR * (1.02f + wavePhase * 0.48f) * animatedRmsScale
+                                    drawCircle(
+                                        color = listenColor.copy(alpha = (1f - wavePhase) * 0.55f),
+                                        radius = r1.coerceAtMost(size.minDimension * 0.49f),
+                                        center = Offset(cx, cy),
+                                        style = Stroke(width = 3.dp.toPx())
+                                    )
+                                    val r2 = baseR * (0.95f + (rmsLevel.coerceIn(0f, 1f) * 0.28f))
+                                    drawCircle(
+                                        color = listenColor.copy(alpha = 0.22f),
+                                        radius = r2.coerceAtMost(size.minDimension * 0.46f),
+                                        center = Offset(cx, cy)
+                                    )
+                                }
+                                "thinking" -> {
+                                    // Crisp orbiting spinner arcs in tertiary color
+                                    val arcR = baseR * 1.24f
+                                    val topLeft = Offset(cx - arcR, cy - arcR)
+                                    val arcSize = Size(arcR * 2f, arcR * 2f)
+                                    drawArc(
+                                        color = thinkColor.copy(alpha = 0.20f),
+                                        startAngle = 0f,
+                                        sweepAngle = 360f,
+                                        useCenter = false,
+                                        topLeft = topLeft,
+                                        size = arcSize,
+                                        style = Stroke(width = 3.dp.toPx())
+                                    )
+                                    drawArc(
+                                        color = thinkColor.copy(alpha = 0.92f),
+                                        startAngle = thinkingOrbitAngle,
+                                        sweepAngle = 110f,
+                                        useCenter = false,
+                                        topLeft = topLeft,
+                                        size = arcSize,
+                                        style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
+                                    )
+                                    drawArc(
+                                        color = speakColor.copy(alpha = 0.65f),
+                                        startAngle = thinkingOrbitAngle + 180f,
+                                        sweepAngle = 70f,
+                                        useCenter = false,
+                                        topLeft = topLeft,
+                                        size = arcSize,
+                                        style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
+                                    )
+                                }
+                                "speaking" -> {
+                                    // Smooth double outward speech waves in primary color
+                                    val phase2 = (wavePhase + 0.5f) % 1f
+                                    drawCircle(
+                                        color = speakColor.copy(alpha = (1f - wavePhase) * 0.58f),
+                                        radius = baseR * (1.0f + wavePhase * 0.52f),
+                                        center = Offset(cx, cy),
+                                        style = Stroke(width = 3.dp.toPx())
+                                    )
+                                    drawCircle(
+                                        color = speakColor.copy(alpha = (1f - phase2) * 0.45f),
+                                        radius = baseR * (1.0f + phase2 * 0.52f),
+                                        center = Offset(cx, cy),
+                                        style = Stroke(width = 2.5.dp.toPx())
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Hero3DBadge(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val sc = when (starState) {
+                                    "listening" -> animatedRmsScale
+                                    "speaking" -> speakPulse
+                                    else -> 1f
+                                }
+                                scaleX = sc
+                                scaleY = sc
+                            },
+                        modelAssetPath = "models/gemini_star.binobj",
+                        isActiveSpin = starState == "thinking",
+                        canvasScale = 1.90f,
+                        onTap = {
                         when {
                             isListening -> voiceController.stopListening()
                             isSpeaking -> ttsController.stop()
@@ -1221,11 +1404,45 @@ fun AssistantOverlayContent(
                         onMinimizedTouchBoundsChanged(null)
                         isMinimizedToStar = false
                     },
-                    onDragMove = { dx, dy ->
-                        starOffsetX += dx
-                        starOffsetY += dy
+                        onDragMove = { dx, dy ->
+                            starOffsetX += dx
+                            starOffsetY += dy
+                        }
+                    )
+                }
+
+                if (starState != "idle") {
+                    val (pillLabel, pillBg, pillFg) = when (starState) {
+                        "listening" -> Triple(
+                            "Слушаю...",
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f),
+                            MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        "thinking" -> Triple(
+                            "Думаю...",
+                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.94f),
+                            MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        else -> Triple(
+                            "Говорю...",
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        )
                     }
-                )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = pillBg,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.offset(y = (-14).dp)
+                    ) {
+                        Text(
+                            text = pillLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = pillFg,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
         }
         return
