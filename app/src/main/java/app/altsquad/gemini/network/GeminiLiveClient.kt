@@ -1,0 +1,664 @@
+package app.altsquad.gemini.network
+
+import android.annotation.SuppressLint
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.util.Base64
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
+
+enum class LiveConnectionState {
+    IDLE,
+    CONNECTING,
+    CONNECTED,
+    ERROR
+}
+
+data class LiveTranscriptItem(
+    val id: String = UUID.randomUUID().toString(),
+    val isUser: Boolean,
+    val text: String,
+    val isFinal: Boolean = false
+)
+
+class GeminiLiveClient {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    private val okHttp = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _connectionState = MutableStateFlow(LiveConnectionState.IDLE)
+    val connectionState: StateFlow<LiveConnectionState> = _connectionState.asStateFlow()
+
+    private val _statusText = MutableStateFlow("Готов к подключению")
+    val statusText: StateFlow<String> = _statusText.asStateFlow()
+
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    private val _activeModel = MutableStateFlow(DEFAULT_MODELS.first())
+    val activeModel: StateFlow<String> = _activeModel.asStateFlow()
+
+    private val _isMuted = MutableStateFlow(false)
+    val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+
+    private val _isModelSpeaking = MutableStateFlow(false)
+    val isModelSpeaking: StateFlow<Boolean> = _isModelSpeaking.asStateFlow()
+
+    private val _inputLevel = MutableStateFlow(0f)
+    val inputLevel: StateFlow<Float> = _inputLevel.asStateFlow()
+
+    private val _outputLevel = MutableStateFlow(0f)
+    val outputLevel: StateFlow<Float> = _outputLevel.asStateFlow()
+
+    private val _transcript = MutableStateFlow<List<LiveTranscriptItem>>(emptyList())
+    val transcript: StateFlow<List<LiveTranscriptItem>> = _transcript.asStateFlow()
+
+    private var webSocket: WebSocket? = null
+    private var audioRecord: AudioRecord? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var audioTrack: AudioTrack? = null
+
+    private var captureJob: Job? = null
+    private var playbackJob: Job? = null
+    private var speakingDecayJob: Job? = null
+    private var playbackChannel = Channel<ByteArray>(capacity = 64)
+
+    private val setupCompleted = AtomicBoolean(false)
+    private val intentionalClose = AtomicBoolean(false)
+
+    private var currentApiKey: String = ""
+    private var currentVoiceName: String = DEFAULT_VOICE
+    private var currentModelIndex: Int = 0
+
+    fun connect(apiKey: String, voiceName: String = DEFAULT_VOICE) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            _connectionState.value = LiveConnectionState.ERROR
+            _errorMessage.value = "API-ключ не задан"
+            _statusText.value = "Нет ключа"
+            return
+        }
+        disconnectInternal(keepTranscript = false)
+        currentApiKey = cleanKey
+        currentVoiceName = voiceName.ifBlank { DEFAULT_VOICE }
+        currentModelIndex = 0
+        intentionalClose.set(false)
+        openSocketForCurrentModel()
+    }
+
+    fun setVoiceAndReconnect(voiceName: String) {
+        val normalized = voiceName.ifBlank { DEFAULT_VOICE }
+        if (normalized == currentVoiceName && _connectionState.value == LiveConnectionState.CONNECTED) return
+        currentVoiceName = normalized
+        if (currentApiKey.isNotBlank()) {
+            disconnectInternal(keepTranscript = true)
+            intentionalClose.set(false)
+            openSocketForCurrentModel()
+        }
+    }
+
+    fun setMuted(muted: Boolean) {
+        _isMuted.value = muted
+        if (muted) {
+            _inputLevel.value = 0f
+        }
+        if (_connectionState.value == LiveConnectionState.CONNECTED) {
+            _statusText.value = when {
+                _isModelSpeaking.value -> "Gemini отвечает..."
+                muted -> "Микрофон выключен"
+                else -> "Слушаю..."
+            }
+        }
+    }
+
+    fun toggleMute(): Boolean {
+        val next = !_isMuted.value
+        setMuted(next)
+        return next
+    }
+
+    fun sendTextPrompt(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val ws = webSocket ?: return
+        if (!setupCompleted.get()) return
+
+        val payload = buildJsonObject {
+            put("clientContent", buildJsonObject {
+                put("turns", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("parts", buildJsonArray {
+                            add(buildJsonObject {
+                                put("text", trimmed)
+                            })
+                        })
+                    })
+                })
+                put("turnComplete", true)
+            })
+        }
+        ws.send(payload.toString())
+        appendTranscript(isUser = true, delta = trimmed, replaceLast = false, markFinal = true)
+    }
+
+    fun disconnect() {
+        intentionalClose.set(true)
+        disconnectInternal(keepTranscript = true)
+        _connectionState.value = LiveConnectionState.IDLE
+        _statusText.value = "Отключено"
+    }
+
+    fun release() {
+        intentionalClose.set(true)
+        disconnectInternal(keepTranscript = true)
+        scope.cancel()
+        okHttp.dispatcher.executorService.shutdown()
+    }
+
+    private fun openSocketForCurrentModel() {
+        val model = DEFAULT_MODELS.getOrElse(currentModelIndex) { DEFAULT_MODELS.last() }
+        _activeModel.value = model
+        _connectionState.value = LiveConnectionState.CONNECTING
+        _errorMessage.value = null
+        _statusText.value = "Подключение..."
+        setupCompleted.set(false)
+
+        val url = "wss://generativelanguage.googleapis.com/ws/" +
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$currentApiKey"
+
+        val request = Request.Builder()
+            .url(url)
+            .build()
+
+        webSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.d(TAG, "WebSocket opened, sending setup for $model")
+                sendSetupMessage(webSocket, model, currentVoiceName)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleServerJson(text)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleServerJson(bytes.utf8())
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                Log.d(TAG, "WebSocket closing: code=$code reason=$reason")
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                Log.d(TAG, "WebSocket closed: code=$code reason=$reason")
+                if (intentionalClose.get()) return
+
+                if (!setupCompleted.get() && tryFallbackModel(reason)) {
+                    return
+                }
+
+                stopAudioPipeline()
+                if (code == 1000) {
+                    _connectionState.value = LiveConnectionState.IDLE
+                    _statusText.value = "Сессия завершена"
+                } else {
+                    _connectionState.value = LiveConnectionState.ERROR
+                    _errorMessage.value = formatCloseError(code, reason)
+                    _statusText.value = "Соединение закрыто"
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.e(TAG, "WebSocket failure: ${t.message}", t)
+                if (intentionalClose.get()) return
+
+                val httpCode = response?.code
+                val msg = when {
+                    httpCode == 400 || httpCode == 403 -> "Неверный API-ключ или доступ ограничен (HTTP $httpCode)"
+                    httpCode == 429 -> "Превышен бесплатный лимит запросов (HTTP 429)"
+                    else -> t.message ?: "Ошибка подключения к Gemini Live"
+                }
+
+                if (!setupCompleted.get() && httpCode != 400 && httpCode != 403 && tryFallbackModel(msg)) {
+                    return
+                }
+
+                stopAudioPipeline()
+                _connectionState.value = LiveConnectionState.ERROR
+                _errorMessage.value = msg
+                _statusText.value = "Ошибка подключения"
+            }
+        })
+    }
+
+    private fun tryFallbackModel(reason: String): Boolean {
+        val nextIdx = currentModelIndex + 1
+        if (nextIdx >= DEFAULT_MODELS.size) return false
+        val lower = reason.lowercase()
+        val isAuthFailure = lower.contains("api key") || lower.contains("invalid_argument") && lower.contains("key") ||
+            lower.contains("permission") || lower.contains("quota") || lower.contains("403")
+        if (isAuthFailure) return false
+
+        currentModelIndex = nextIdx
+        Log.d(TAG, "Retrying with fallback model: ${DEFAULT_MODELS[nextIdx]}")
+        scope.launch {
+            delay(200)
+            if (!intentionalClose.get()) {
+                openSocketForCurrentModel()
+            }
+        }
+        return true
+    }
+
+    private fun formatCloseError(code: Int, reason: String): String {
+        val cleanReason = reason.trim()
+        return when {
+            cleanReason.contains("API key", ignoreCase = true) -> "Недействительный API-ключ AI Studio"
+            cleanReason.contains("quota", ignoreCase = true) || cleanReason.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ->
+                "Исчерпан лимит AI Studio. Попробуйте позже или переключите аккаунт."
+            cleanReason.contains("not found", ignoreCase = true) || cleanReason.contains("not supported", ignoreCase = true) ->
+                "Модель временно недоступна ($cleanReason)"
+            cleanReason.isNotEmpty() -> "$cleanReason (код $code)"
+            else -> "Соединение разорвано (код $code)"
+        }
+    }
+
+    private fun sendSetupMessage(ws: WebSocket, model: String, voiceName: String) {
+        val setupPayload = buildJsonObject {
+            put("setup", buildJsonObject {
+                put("model", model)
+                put("generationConfig", buildJsonObject {
+                    put("responseModalities", buildJsonArray {
+                        add(JsonPrimitive("AUDIO"))
+                    })
+                    put("speechConfig", buildJsonObject {
+                        put("voiceConfig", buildJsonObject {
+                            put("prebuiltVoiceConfig", buildJsonObject {
+                                put("voiceName", voiceName)
+                            })
+                        })
+                    })
+                })
+                put("inputAudioTranscription", buildJsonObject {})
+                put("outputAudioTranscription", buildJsonObject {})
+            })
+        }
+        ws.send(setupPayload.toString())
+    }
+
+    private fun handleServerJson(raw: String) {
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+
+        if (root.containsKey("setupComplete")) {
+            if (setupCompleted.compareAndSet(false, true)) {
+                _connectionState.value = LiveConnectionState.CONNECTED
+                _errorMessage.value = null
+                _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
+                startAudioPipeline()
+            }
+            return
+        }
+
+        val serverContent = root["serverContent"]?.jsonObject ?: return
+
+        if (serverContent["interrupted"]?.jsonPrimitive?.booleanOrNull == true) {
+            flushPlaybackAudio()
+            _isModelSpeaking.value = false
+            _outputLevel.value = 0f
+            _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
+        }
+
+        val inputTranscription = serverContent["inputTranscription"]?.jsonObject
+            ?.get("text")?.jsonPrimitive?.contentOrNull
+        if (!inputTranscription.isNullOrBlank()) {
+            appendTranscript(isUser = true, delta = inputTranscription, replaceLast = true, markFinal = false)
+        }
+
+        val outputTranscription = serverContent["outputTranscription"]?.jsonObject
+            ?.get("text")?.jsonPrimitive?.contentOrNull
+        if (!outputTranscription.isNullOrBlank()) {
+            appendTranscript(isUser = false, delta = outputTranscription, replaceLast = true, markFinal = false)
+        }
+
+        val modelTurn = serverContent["modelTurn"]?.jsonObject
+        val parts: JsonArray? = modelTurn?.get("parts")?.jsonArray
+        if (parts != null) {
+            for (partEl in parts) {
+                val partObj = partEl as? JsonObject ?: continue
+                val inlineData = partObj["inlineData"]?.jsonObject
+                if (inlineData != null) {
+                    val mime = inlineData["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val b64 = inlineData["data"]?.jsonPrimitive?.contentOrNull
+                    if (mime.startsWith("audio/pcm", ignoreCase = true) && !b64.isNullOrEmpty()) {
+                        val pcmBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                        if (pcmBytes != null && pcmBytes.isNotEmpty()) {
+                            enqueuePlaybackAudio(pcmBytes)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (serverContent["turnComplete"]?.jsonPrimitive?.booleanOrNull == true) {
+            finalizeOpenTranscripts()
+        }
+    }
+
+    private fun appendTranscript(isUser: Boolean, delta: String, replaceLast: Boolean, markFinal: Boolean) {
+        val current = _transcript.value.toMutableList()
+        val last = current.lastOrNull()
+        if (replaceLast && last != null && last.isUser == isUser && !last.isFinal) {
+            val combined = if (last.text.endsWith(" ") || delta.startsWith(" ")) {
+                last.text + delta
+            } else {
+                last.text + delta
+            }
+            current[current.lastIndex] = last.copy(text = combined, isFinal = markFinal)
+        } else {
+            if (last != null && !last.isFinal) {
+                current[current.lastIndex] = last.copy(isFinal = true)
+            }
+            current.add(LiveTranscriptItem(isUser = isUser, text = delta.trimStart(), isFinal = markFinal))
+        }
+        if (current.size > 60) {
+            _transcript.value = current.takeLast(60)
+        } else {
+            _transcript.value = current
+        }
+    }
+
+    private fun finalizeOpenTranscripts() {
+        val current = _transcript.value
+        if (current.none { !it.isFinal }) return
+        _transcript.value = current.map { if (it.isFinal) it else it.copy(isFinal = true) }
+    }
+
+    private fun startAudioPipeline() {
+        stopAudioPipeline()
+        playbackChannel = Channel(capacity = 64)
+        startAudioPlayback()
+        startAudioCapture()
+    }
+
+    private fun startAudioPlayback() {
+        val minBuf = AudioTrack.getMinBufferSize(
+            OUTPUT_SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4800)
+
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(OUTPUT_SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf * 2)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        audioTrack = track
+        track.play()
+
+        playbackJob = scope.launch {
+            for (chunk in playbackChannel) {
+                if (!isActive) break
+                _isModelSpeaking.value = true
+                _statusText.value = "Gemini отвечает..."
+                _outputLevel.value = computePcm16Rms(chunk, chunk.size)
+                runCatching {
+                    track.write(chunk, 0, chunk.size)
+                }
+                scheduleSpeakingDecay()
+            }
+        }
+    }
+
+    private fun scheduleSpeakingDecay() {
+        speakingDecayJob?.cancel()
+        speakingDecayJob = scope.launch {
+            delay(380)
+            _isModelSpeaking.value = false
+            _outputLevel.value = 0f
+            if (_connectionState.value == LiveConnectionState.CONNECTED) {
+                _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
+            }
+        }
+    }
+
+    private fun enqueuePlaybackAudio(pcmBytes: ByteArray) {
+        playbackChannel.trySend(pcmBytes)
+    }
+
+    private fun flushPlaybackAudio() {
+        while (playbackChannel.tryReceive().isSuccess) {
+            // drain queued chunks
+        }
+        runCatching {
+            audioTrack?.let { track ->
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                    track.play()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAudioCapture() {
+        val minBuf = AudioRecord.getMinBufferSize(
+            INPUT_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(INPUT_CHUNK_BYTES * 2)
+
+        val record = createAudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, minBuf)
+            ?: createAudioRecord(MediaRecorder.AudioSource.MIC, minBuf)
+
+        if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+            _errorMessage.value = "Не удалось инициализировать микрофон"
+            _statusText.value = "Ошибка микрофона"
+            return
+        }
+
+        audioRecord = record
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        }
+
+        record.startRecording()
+
+        captureJob = scope.launch {
+            val buffer = ByteArray(INPUT_CHUNK_BYTES)
+            while (isActive && setupCompleted.get()) {
+                val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrDefault(-1)
+                if (read <= 0) {
+                    delay(10)
+                    continue
+                }
+                if (_isMuted.value) {
+                    _inputLevel.value = 0f
+                    continue
+                }
+                _inputLevel.value = computePcm16Rms(buffer, read)
+                val b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP)
+                val msg = """{"realtimeInput":{"mediaChunks":[{"mimeType":"audio/pcm;rate=16000","data":"$b64"}]}}"""
+                webSocket?.send(msg)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(source: Int, bufferSize: Int): AudioRecord? {
+        return runCatching {
+            AudioRecord(
+                source,
+                INPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize
+            ).takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+        }.getOrNull()
+    }
+
+    private fun stopAudioPipeline() {
+        captureJob?.cancel()
+        captureJob = null
+        playbackJob?.cancel()
+        playbackJob = null
+        speakingDecayJob?.cancel()
+        speakingDecayJob = null
+
+        runCatching { playbackChannel.close() }
+
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+
+        runCatching {
+            audioRecord?.let { rec ->
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
+                }
+                rec.release()
+            }
+        }
+        audioRecord = null
+
+        runCatching {
+            audioTrack?.let { track ->
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                }
+                track.release()
+            }
+        }
+        audioTrack = null
+
+        _inputLevel.value = 0f
+        _outputLevel.value = 0f
+        _isModelSpeaking.value = false
+    }
+
+    private fun disconnectInternal(keepTranscript: Boolean) {
+        setupCompleted.set(false)
+        stopAudioPipeline()
+        runCatching { webSocket?.close(1000, "Client disconnect") }
+        webSocket = null
+        if (!keepTranscript) {
+            _transcript.value = emptyList()
+        }
+    }
+
+    private fun computePcm16Rms(bytes: ByteArray, length: Int): Float {
+        if (length < 2) return 0f
+        val samples = length / 2
+        val bb = ByteBuffer.wrap(bytes, 0, samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+        var sumSq = 0.0
+        for (i in 0 until samples) {
+            val s = bb.short.toDouble() / 32768.0
+            sumSq += s * s
+        }
+        val rms = sqrt(sumSq / samples).toFloat()
+        return (rms * 4.5f).coerceIn(0f, 1f)
+    }
+
+    companion object {
+        private const val TAG = "GeminiLiveClient"
+        private const val INPUT_SAMPLE_RATE = 16_000
+        private const val OUTPUT_SAMPLE_RATE = 24_000
+        private const val INPUT_CHUNK_BYTES = 3_200 // 100 ms of 16 kHz 16-bit mono PCM
+
+        const val DEFAULT_VOICE = "Aoede"
+
+        val AVAILABLE_VOICES = listOf(
+            "Aoede",
+            "Puck",
+            "Charon",
+            "Kore",
+            "Fenrir",
+            "Leda",
+            "Orus",
+            "Zephyr"
+        )
+
+        val DEFAULT_MODELS = listOf(
+            "models/gemini-4-live",
+            "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        )
+    }
+}

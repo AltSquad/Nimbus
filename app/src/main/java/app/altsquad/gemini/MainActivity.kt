@@ -30,6 +30,7 @@ import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.screens.AuthWebViewScreen
 import app.altsquad.gemini.ui.screens.ChatScreen
 import app.altsquad.gemini.ui.screens.DebugLogScreen
+import app.altsquad.gemini.ui.screens.GeminiLiveScreen
 import app.altsquad.gemini.ui.screens.NotebooksScreen
 import app.altsquad.gemini.ui.screens.ScheduledActionsScreen
 import app.altsquad.gemini.ui.screens.SettingsScreen
@@ -57,7 +58,7 @@ class MainActivity : ComponentActivity() {
             val authenticatedImageClient = remember { viewModel.getAuthenticatedImageClient() }
 
             val canHandleBack = when (uiState.screen) {
-                AppScreen.AGENT, AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS -> true
+                AppScreen.LIVE, AppScreen.AGENT, AppScreen.SETTINGS, AppScreen.DEBUG, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS -> true
                 AppScreen.AUTH -> uiState.canNavigateBackFromAuth
                 AppScreen.CHAT -> false
             }
@@ -177,6 +178,7 @@ class MainActivity : ComponentActivity() {
                                     onOpenNotebooks = { viewModel.navigateTo(AppScreen.NOTEBOOKS) },
                                     onOpenSkills = { viewModel.navigateTo(AppScreen.SKILLS) },
                                     onOpenAgent = viewModel::openAgentChat,
+                                    onOpenLive = viewModel::openLiveScreen,
                                     onToggleSpeakMessage = viewModel::toggleSpeakMessage,
                                     onExecuteShizukuCommand = viewModel::executeShizukuCommandForAi,
                                     onSnackbarShown = viewModel::clearSnackbar,
@@ -200,6 +202,19 @@ class MainActivity : ComponentActivity() {
                                     onWebViewLibraryCaptured = viewModel::onWebViewLibraryCaptured,
                                     onTogglePersonalIntelligence = viewModel::setPersonalIntelligenceEnabled,
                                     onToggleShizukuAi = viewModel::setShizukuAiEnabled
+                                )
+                            }
+
+                            AppScreen.LIVE -> {
+                                GeminiLiveScreen(
+                                    apiKey = uiState.liveApiKey,
+                                    accountEmail = uiState.accountEmail,
+                                    isGuestMode = uiState.isGuestMode,
+                                    onPrepareWebViewCookies = viewModel::prepareWebViewCookies,
+                                    onSaveApiKey = viewModel::saveLiveApiKey,
+                                    onClearApiKey = viewModel::clearLiveApiKey,
+                                    onImportGoogleServicesJson = viewModel::importGoogleServicesJson,
+                                    onNavigateBack = viewModel::navigateBack
                                 )
                             }
 
@@ -335,7 +350,7 @@ class MainActivity : ComponentActivity() {
     private fun screenDepth(screen: AppScreen): Int = when (screen) {
         AppScreen.AUTH -> 0
         AppScreen.CHAT -> 1
-        AppScreen.AGENT, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS, AppScreen.SETTINGS -> 2
+        AppScreen.LIVE, AppScreen.AGENT, AppScreen.SCHEDULED, AppScreen.NOTEBOOKS, AppScreen.SKILLS, AppScreen.SETTINGS -> 2
         AppScreen.DEBUG -> 3
     }
 }

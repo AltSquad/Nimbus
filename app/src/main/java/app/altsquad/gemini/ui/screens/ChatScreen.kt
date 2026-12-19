@@ -423,6 +423,7 @@ fun ChatScreen(
     onOpenNotebooks: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
     onOpenAgent: () -> Unit = {},
+    onOpenLive: () -> Unit = {},
     onToggleSpeakMessage: (String, String) -> Unit = { _, _ -> },
     onExecuteShizukuCommand: (String) -> Unit = {},
     onToggleShizukuAi: (Boolean) -> Unit = {},
@@ -2252,6 +2253,7 @@ fun ChatScreen(
                         onOpenMaps = {
                             showMapPickerDialog = true
                         },
+                        onOpenLive = onOpenLive,
                         personalIntelligenceEnabled = uiState.settings.personalIntelligenceEnabled,
                         onTogglePersonalIntelligence = onTogglePersonalIntelligence,
                         shizukuAiEnabled = uiState.settings.shizukuAiEnabled,
