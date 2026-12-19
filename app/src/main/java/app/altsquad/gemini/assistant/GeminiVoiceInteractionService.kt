@@ -188,21 +188,30 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             win.setWindowAnimations(0)
             // Never set FLAG_LAYOUT_NO_LIMITS: it blocks live WindowInsets.Type.ime() dispatch
+            @Suppress("DEPRECATION")
             win.clearFlags(
                 WindowManager.LayoutParams.FLAG_DIM_BEHIND or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION or
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
             )
             win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             win.setLayout(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                win.attributes = win.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 win.attributes = win.attributes.apply {
                     layoutInDisplayCutoutMode =
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
+            win.decorView.setBackgroundColor(Color.TRANSPARENT)
             @Suppress("DEPRECATION")
             win.statusBarColor = Color.TRANSPARENT
             @Suppress("DEPRECATION")

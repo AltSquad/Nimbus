@@ -229,6 +229,12 @@ class AssistantOverlayActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        @Suppress("DEPRECATION")
+        window.clearFlags(
+            android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION or
+                android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+        )
+        window.decorView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
@@ -786,7 +792,7 @@ fun AssistantOverlayContent(
         launch {
             enterProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 270, easing = EmphasizedDecelerateEasing)
+                animationSpec = tween(durationMillis = 380, easing = EmphasizedDecelerateEasing)
             )
         }
         launch {
@@ -946,6 +952,7 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
+                            AiCursorController.triggerFromShellCommand(combinedCmd)
                             val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 12L)
                             val outText = recorded.output.take(3000)
                             val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
@@ -1187,6 +1194,7 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
+                            AiCursorController.triggerFromShellCommand(combinedCmd)
                             val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 12L)
                             val outText = recorded.output.take(3000)
                             val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
@@ -1495,12 +1503,17 @@ fun AssistantOverlayContent(
                                 isMinimizedToStar = false
                                 starOffsetX = 0f
                                 starOffsetY = 0f
+                                AiCursorController.hide()
                                 onDismiss()
                             }
                         }
                     }
                 )
             }
+            AiCursorOverlay(
+                primaryColor = colorPrimary,
+                secondaryColor = colorTertiary
+            )
         }
         return
     }
@@ -1538,6 +1551,14 @@ fun AssistantOverlayContent(
                 colorB = colorTertiary
             )
         }
+
+        OverlayDotAssemblyField(
+            enterProgress = enterProgress.value,
+            colorPrimary = colorPrimary,
+            colorSecondary = colorSecondary,
+            colorTertiary = colorTertiary,
+            modifier = Modifier.fillMaxSize()
+        )
 
         Column(
             modifier = Modifier
@@ -1822,6 +1843,11 @@ fun AssistantOverlayContent(
                 }
             )
         }
+
+        AiCursorOverlay(
+            primaryColor = colorPrimary,
+            secondaryColor = colorTertiary
+        )
 
         OverlayAttachSheet(
             visible = showAttachSheet,
@@ -2781,6 +2807,94 @@ private fun OverlayVoiceWaveBars(color: Color) {
                     .height((6f + 14f * frac).dp)
                     .clip(CircleShape)
                     .background(color)
+            )
+        }
+    }
+}
+
+
+/**
+ * Lively dot-assembly & ambient floating particle field around the overlay input pill:
+ * particles converge inward as the panel reveals, then softly orbit/drift around its perimeter.
+ */
+@Composable
+private fun OverlayDotAssemblyField(
+    enterProgress: Float,
+    colorPrimary: Color,
+    colorSecondary: Color,
+    colorTertiary: Color,
+    modifier: Modifier = Modifier
+) {
+    val infinite = rememberInfiniteTransition(label = "overlayDots")
+    val driftPhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * Math.PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 6800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "driftPhase"
+    )
+
+    val seeds = remember {
+        List(30) { idx ->
+            val h1 = ((idx * 2654435761L) and 0xFFFFL).toFloat() / 65535f
+            val h2 = ((idx * 1597334677L + 1013L) and 0xFFFFL).toFloat() / 65535f
+            val h3 = ((idx * 3812015801L + 7919L) and 0xFFFFL).toFloat() / 65535f
+            Triple(h1, h2, h3)
+        }
+    }
+
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        val p = enterProgress.coerceIn(0f, 1f)
+        val scatter = (1f - p) * (1f - p)
+        val pillCenterX = w * 0.5f
+        val pillCenterY = h - 78.dp.toPx()
+        val halfPillW = (w * 0.44f).coerceAtLeast(120.dp.toPx())
+        val halfPillH = 38.dp.toPx()
+
+        for (i in seeds.indices) {
+            val (sx, sy, sp) = seeds[i]
+            val angle = sx * (2.0 * Math.PI)
+            val isAmbient = i < 16
+            val rx = halfPillW * (0.72f + sy * 0.42f)
+            val ry = halfPillH * (1.05f + sp * 1.15f)
+            val targetX = pillCenterX + kotlin.math.cos(angle).toFloat() * rx
+            val targetY = pillCenterY + kotlin.math.sin(angle).toFloat() * ry - (if (i % 3 == 0) 24.dp.toPx() else 0f)
+
+            val burstDist = (70.dp.toPx() + sp * 150.dp.toPx()) * scatter
+            val startX = targetX + kotlin.math.cos(angle + sy * 1.2).toFloat() * burstDist
+            val startY = targetY + kotlin.math.sin(angle + sy * 1.2).toFloat() * burstDist + scatter * 36.dp.toPx()
+
+            val driftX = kotlin.math.sin(driftPhase + i * 1.13f) * (5.dp.toPx() + sp * 7.dp.toPx()) * p
+            val driftY = kotlin.math.cos(driftPhase * (0.8f + sy * 0.4f) + i * 0.91f) * (4.dp.toPx() + sx * 6.dp.toPx()) * p
+
+            val cx = startX + driftX
+            val cy = startY + driftY
+
+            val twinkle = 0.45f + 0.55f * kotlin.math.sin(driftPhase * 2f + i * 1.7f)
+            val assemblyAlpha = (0.35f + 0.65f * p) * (if (isAmbient) 0.58f else (1f - p * 0.85f).coerceAtLeast(0f))
+            val alpha = (assemblyAlpha * twinkle).coerceIn(0f, 0.85f)
+            if (alpha <= 0.03f) continue
+
+            val dotColor = when (i % 4) {
+                0 -> Color.White
+                1 -> colorPrimary
+                2 -> colorTertiary
+                else -> colorSecondary
+            }
+            val radius = (1.5f + sp * 2.1f).dp.toPx() * (0.85f + 0.25f * twinkle)
+            drawCircle(
+                color = dotColor.copy(alpha = alpha * 0.32f),
+                radius = radius * 2.3f,
+                center = Offset(cx, cy)
+            )
+            drawCircle(
+                color = dotColor.copy(alpha = alpha),
+                radius = radius,
+                center = Offset(cx, cy)
             )
         }
     }
