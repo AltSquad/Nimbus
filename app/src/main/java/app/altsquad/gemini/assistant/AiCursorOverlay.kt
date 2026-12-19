@@ -1,10 +1,11 @@
 package app.altsquad.gemini.assistant
 
+import android.graphics.RuntimeShader
+import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -21,12 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
 import kotlin.math.cos
@@ -49,7 +50,7 @@ data class AiCursorState(
 )
 
 /**
- * Global controller driving the AOSP-CURSORS-inspired AI pointer overlay.
+ * Global controller driving the AOSP-CURSORS AI pointer overlay.
  * Parses coordinates directly from Shizuku `input tap` / `input swipe` commands.
  */
 object AiCursorController {
@@ -91,10 +92,6 @@ object AiCursorController {
         _state.value = _state.value.copy(visible = false, isSwiping = false)
     }
 
-    /**
-     * Parses `input tap x y` or `input swipe x1 y1 x2 y2` from a Shizuku shell command
-     * and triggers the visual cursor animation.
-     */
     fun triggerFromShellCommand(command: String) {
         val swipeMatch = swipeRegex.find(command)
         if (swipeMatch != null) {
@@ -118,31 +115,107 @@ object AiCursorController {
     }
 }
 
-private fun DrawScope.drawFourPointStar(
-    center: Offset,
-    radius: Float,
-    color: Color,
-    rotationDeg: Float = 0f
-) {
-    val inner = radius * 0.28f
-    val path = Path().apply {
-        moveTo(center.x, center.y - radius)
-        quadraticTo(center.x + inner * 0.45f, center.y - inner * 0.45f, center.x + radius, center.y)
-        quadraticTo(center.x + inner * 0.45f, center.y + inner * 0.45f, center.x, center.y + radius)
-        quadraticTo(center.x - inner * 0.45f, center.y + inner * 0.45f, center.x - radius, center.y)
-        quadraticTo(center.x - inner * 0.45f, center.y - inner * 0.45f, center.x, center.y - radius)
-        close()
-    }
-    withTransform({
-        rotate(degrees = rotationDeg, pivot = center)
-    }) {
-        drawPath(path = path, color = color)
-    }
+// Exact AOSP 2024+ / Tech-Tac aosp-cursors `pointer_arrow_vector.xml` (24x24 viewport, hotspot 4.5, 3.5)
+private const val AOSP_ARROW_FILL_PATH =
+    "M16.34 11.18 6.77 4.02a1.78 1.78 0 0 0-1.88-.17c-.63.31-1 .91-1 1.6l.01 11.96c0 .9.6 1.46 1.15 1.67a1.74 1.74 0 0 0 1.98-.45l2.96-3.19c.3-.32.7-.52 1.13-.56l4.33-.47a1.8 1.8 0 0 0 .89-3.23z"
+
+private const val AOSP_ARROW_STROKE_PATH =
+    "M16.94 10.38 7.37 3.22a2.77 2.77 0 0 0-2.93-.27 2.75 2.75 0 0 0-1.55 2.51l.01 11.95a2.78 2.78 0 0 0 2.82 2.8c.77 0 1.5-.32 2.03-.9l2.97-3.19a.8.8 0 0 1 .5-.25l4.34-.46a2.76 2.76 0 0 0 2.4-2.05 2.8 2.8 0 0 0-1.02-2.98zM17 13.1a1.77 1.77 0 0 1-1.55 1.31l-4.33.47a1.8 1.8 0 0 0-1.13.56l-2.97 3.2c-.4.42-.86.57-1.3.57-.24 0-.48-.05-.68-.13a1.77 1.77 0 0 1-1.14-1.67V5.46a1.81 1.81 0 0 1 1.8-1.8c.38 0 .75.11 1.07.36l9.57 7.16c.72.54.81 1.35.66 1.92z"
+
+private const val AOSP_HOTSPOT_X = 4.5f
+private const val AOSP_HOTSPOT_Y = 3.5f
+
+// AGSL shader matching Hero3DBadgeView.kt's Monet metallic gradient + animated micro-flecks glitter + specular bevel
+private const val AOSP_CURSOR_GLITTER_AGSL = """
+uniform float3 uColor1;
+uniform float3 uColor2;
+uniform float uTime;
+uniform float2 uParallax;
+uniform float uAlpha;
+
+float hash21(float2 p) {
+    p = fract(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
 }
 
+float2 hash22(float2 p) {
+    float n = hash21(p);
+    return float2(n, hash21(p + n + 17.13));
+}
+
+float microFleckLayer(float2 uv, float scale, float3 lightDir, float3 viewDir, float t) {
+    float2 gv = uv * scale;
+    float2 id = floor(gv);
+    float2 f = fract(gv) - 0.5;
+    float2 rnd = hash22(id);
+    float2 jitter = (rnd - 0.5) * 0.55;
+    float dist = length(f - jitter);
+    float mask = smoothstep(0.28, 0.04, dist);
+
+    float angle = rnd.x * 6.28318 + t * (1.1 + rnd.y * 1.4);
+    float3 facetN = normalize(float3(cos(angle) * 0.72, sin(angle) * 0.72, 0.68));
+    float3 halfV = normalize(viewDir + lightDir);
+    float spec = pow(max(dot(facetN, halfV), 0.0), 34.0);
+    return spec * mask;
+}
+
+half4 main(float2 fragCoord) {
+    float2 uv = fragCoord / 24.0;
+
+    float3 viewDir = float3(0.0, 0.0, 1.0);
+    float3 lightKey = normalize(float3(-0.62, 0.65, 0.78));
+    float3 lightFill = normalize(float3(0.15, -0.10, 1.0));
+    float3 lightFleck = normalize(float3(0.28, -0.48, 0.86));
+
+    // Domed 3D normal across the AOSP pointer body
+    float2 d = (uv - float2(0.38, 0.48)) * float2(2.4, 2.1);
+    float nz = sqrt(max(0.16, 1.0 - dot(d, d) * 0.52));
+    float3 normal = normalize(float3(d.x, -d.y, nz));
+
+    // Monet metallic gradient matching Hero3DBadgeView
+    float mixVal = clamp(length(uv - float2(0.82, 0.16)) * 1.12, 0.0, 1.0);
+    float3 baseGrad = mix(uColor1, uColor2, mixVal);
+
+    float ndv = max(dot(normal, viewDir), 0.0);
+    float ndl = max(dot(normal, lightKey), 0.0);
+    float diffuse = mix(0.48, 1.0, 0.55 * ndv + 0.45 * ndl);
+    float3 shadedBase = mix(baseGrad * 0.38, baseGrad, diffuse);
+
+    // Dual directional specular highlights
+    float3 halfKey = normalize(viewDir + lightKey);
+    float specKey = pow(max(dot(normal, halfKey), 0.0), 54.0) * 0.62;
+
+    float3 halfFill = normalize(viewDir + lightFill);
+    float specFill = pow(max(dot(normal, halfFill), 0.0), 16.0) * 0.24;
+
+    // Animated parallax micro-flecks glitter inside the metallic body
+    float2 fleckUv = uv + uParallax + float2(-uTime * 0.045, uTime * 0.035);
+    float f1 = microFleckLayer(fleckUv, 26.0, lightFleck, viewDir, uTime);
+    float f2 = microFleckLayer(fleckUv * 1.35 + float2(3.7, 1.9), 34.0, lightKey, viewDir, uTime * 1.25);
+    float fleckGlow = (f1 * 1.15 + f2 * 0.95);
+
+    // Fresnel metallic rim sheen
+    float fresnel = pow(1.0 - ndv, 2.4);
+    float3 rimTint = mix(uColor1, float3(1.0), 0.58);
+    float3 rimGlow = rimTint * (fresnel * 0.44);
+
+    float3 specColor = mix(baseGrad, float3(1.0), 0.78);
+    float3 fleckColor = mix(uColor2, float3(1.0), 0.88);
+
+    float3 finalRgb = shadedBase
+        + specColor * (specKey + specFill)
+        + fleckColor * fleckGlow
+        + rimGlow;
+
+    finalRgb = clamp(finalRgb, 0.0, 1.0);
+    return half4(half3(finalRgb * uAlpha), half(uAlpha));
+}
+"""
+
 /**
- * AOSP-CURSORS left-pointer silhouette tinted with the app's accent gradient,
- * glossy specular highlight, and animated Gemini 3D-star sparkles.
+ * Exact AOSP-CURSORS (`pointer_arrow_vector.xml`) pointer tinted with the 3D Gemini star
+ * metallic accent + animated micro-flecks glitter material.
  * Completely non-interactive (draws inside Canvas only, never intercepts touches).
  */
 @Composable
@@ -158,15 +231,46 @@ fun AiCursorOverlay(
     val pressScale = remember { Animatable(1f) }
     val rippleProgress = remember { Animatable(1f) }
 
-    val infinite = rememberInfiniteTransition(label = "aiCursorSparkles")
-    val shimmerPhase by infinite.animateFloat(
+    val fillPath = remember {
+        PathParser().parsePathString(AOSP_ARROW_FILL_PATH).toPath()
+    }
+    val strokePath = remember {
+        PathParser().parsePathString(AOSP_ARROW_STROKE_PATH).toPath().apply {
+            fillType = PathFillType.EvenOdd
+        }
+    }
+    val glitterShader = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(AOSP_CURSOR_GLITTER_AGSL) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    // Fallback deterministic micro-fleck coordinates inside the 24x24 AOSP arrow body (API < 33)
+    val fallbackFlecks = remember {
+        listOf(
+            Triple(6.4f, 6.2f, 0.0f),
+            Triple(8.3f, 8.1f, 1.1f),
+            Triple(6.0f, 10.6f, 2.3f),
+            Triple(10.6f, 10.2f, 3.4f),
+            Triple(7.8f, 12.8f, 4.2f),
+            Triple(12.9f, 11.7f, 5.1f),
+            Triple(5.7f, 14.9f, 0.7f),
+            Triple(9.7f, 12.1f, 2.8f),
+            Triple(14.5f, 12.4f, 4.9f)
+        )
+    }
+
+    val infinite = rememberInfiniteTransition(label = "aospCursorGlitter")
+    val shimmerTime by infinite.animateFloat(
         initialValue = 0f,
         targetValue = (2f * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1900, easing = LinearEasing),
+            animation = tween(durationMillis = 3600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "shimmerPhase"
+        label = "shimmerTime"
     )
 
     LaunchedEffect(state.actionToken, state.visible) {
@@ -184,29 +288,28 @@ fun AiCursorOverlay(
                 cursorY.animateTo(state.startY!!, spring(dampingRatio = 0.78f, stiffness = 520f))
             }
             visibilityAlpha.animateTo(1f, tween(140))
-            pressScale.animateTo(0.86f, tween(90))
+            pressScale.animateTo(0.88f, tween(85))
             rippleProgress.snapTo(0f)
-            launch { rippleProgress.animateTo(1f, tween(520, easing = FastOutSlowInEasing)) }
+            launch { rippleProgress.animateTo(1f, tween(480, easing = FastOutSlowInEasing)) }
             launch { cursorX.animateTo(state.targetX, tween(340, easing = FastOutSlowInEasing)) }
             cursorY.animateTo(state.targetY, tween(340, easing = FastOutSlowInEasing))
-            pressScale.animateTo(1f, spring(dampingRatio = 0.55f, stiffness = 560f))
+            pressScale.animateTo(1f, spring(dampingRatio = 0.58f, stiffness = 560f))
         } else {
             if (isFirstAppear) {
-                cursorX.snapTo(state.targetX - 36f)
-                cursorY.snapTo(state.targetY - 48f)
+                cursorX.snapTo(state.targetX - 32f)
+                cursorY.snapTo(state.targetY - 42f)
             }
             launch { visibilityAlpha.animateTo(1f, tween(130)) }
             launch {
                 cursorX.animateTo(state.targetX, spring(dampingRatio = 0.76f, stiffness = 480f))
             }
             cursorY.animateTo(state.targetY, spring(dampingRatio = 0.76f, stiffness = 480f))
-            pressScale.animateTo(0.82f, tween(75))
+            pressScale.animateTo(0.86f, tween(70))
             rippleProgress.snapTo(0f)
-            launch { rippleProgress.animateTo(1f, tween(540, easing = FastOutSlowInEasing)) }
-            delay(65)
-            pressScale.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = 540f))
+            launch { rippleProgress.animateTo(1f, tween(480, easing = FastOutSlowInEasing)) }
+            delay(60)
+            pressScale.animateTo(1f, spring(dampingRatio = 0.56f, stiffness = 540f))
         }
-        // Fade gently after sitting briefly so the screen stays clean
         delay(2100)
         visibilityAlpha.animateTo(0f, tween(320))
     }
@@ -218,137 +321,98 @@ fun AiCursorOverlay(
         if (alpha <= 0.01f) return@Canvas
 
         val tip = Offset(cursorX.value, cursorY.value)
+
+        // Subtle crisp tap pulse at the exact (4.5, 3.5) AOSP hotspot
         val rp = rippleProgress.value
         if (rp in 0.005f..0.995f) {
             val fade = (1f - rp) * alpha
-            val r = (8.dp + 36.dp * rp).toPx()
+            val r = (5.dp + 24.dp * rp).toPx()
             drawCircle(
-                color = primaryColor.copy(alpha = 0.55f * fade),
+                color = primaryColor.copy(alpha = 0.48f * fade),
                 radius = r,
                 center = tip,
-                style = Stroke(width = (2.6.dp * (1f - rp * 0.55f)).toPx())
+                style = Stroke(width = (1.8.dp * (1f - rp * 0.5f)).toPx())
             )
             drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.65f * fade),
-                        secondaryColor.copy(alpha = 0.30f * fade),
-                        Color.Transparent
-                    ),
-                    center = tip,
-                    radius = r * 0.9f
-                ),
-                radius = r * 0.9f,
+                color = Color.White.copy(alpha = 0.32f * fade),
+                radius = r * 0.42f,
                 center = tip
             )
-            // Burst of 5 tiny 4-point Gemini sparkles radiating from the click hotspot
-            for (i in 0 until 5) {
-                val angle = (i * (2.0 * PI / 5.0)) + rp * 0.8 + shimmerPhase * 0.15
-                val dist = (10.dp + 34.dp * rp).toPx()
-                val sp = Offset(
-                    tip.x + (cos(angle) * dist).toFloat(),
-                    tip.y + (sin(angle) * dist).toFloat()
-                )
-                val starR = ((3.4f - (i % 2) * 0.9f) * (1f - rp * 0.45f)).dp.toPx()
-                drawFourPointStar(
-                    center = sp,
-                    radius = starR,
-                    color = (if (i % 2 == 0) Color.White else secondaryColor).copy(alpha = 0.9f * fade),
-                    rotationDeg = (rp * 90f) + i * 24f
-                )
-            }
         }
 
-        // Classic AOSP-CURSORS left_ptr silhouette scaled to crisp 30dp height
-        val s = (30.dp.toPx() / 24f) * pressScale.value
-        val arrowPath = Path().apply {
-            // Tip at (0, 0) hotspot
-            moveTo(1.2f * s, 0.8f * s)
-            lineTo(1.2f * s, 19.6f * s)
-            lineTo(5.9f * s, 15.1f * s)
-            lineTo(8.9f * s, 21.8f * s)
-            quadraticTo(9.4f * s, 22.9f * s, 10.6f * s, 22.4f * s)
-            lineTo(12.2f * s, 21.7f * s)
-            quadraticTo(13.3f * s, 21.2f * s, 12.8f * s, 20.1f * s)
-            lineTo(9.9f * s, 13.5f * s)
-            lineTo(16.2f * s, 13.5f * s)
-            close()
-        }
+        // Exact AOSP 24x24 cursor scaled to crisp 34dp nominal size
+        val s = (34.dp.toPx() / 24f) * pressScale.value
 
         withTransform({
-            translate(left = tip.x - 1.2f * s, top = tip.y - 0.8f * s)
+            translate(
+                left = tip.x - AOSP_HOTSPOT_X * s,
+                top = tip.y - AOSP_HOTSPOT_Y * s
+            )
+            scale(scaleX = s, scaleY = s, pivot = Offset.Zero)
         }) {
-            // Soft outer glow halo matching the 3D Gemini star
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        primaryColor.copy(alpha = 0.36f * alpha),
-                        secondaryColor.copy(alpha = 0.16f * alpha),
-                        Color.Transparent
-                    ),
-                    center = Offset(7.5f * s, 9.5f * s),
-                    radius = 18f * s
-                ),
-                radius = 18f * s,
-                center = Offset(7.5f * s, 9.5f * s)
-            )
-
-            // Crisp dark shadow stroke so cursor pops on both white and black apps
-            drawPath(
-                path = arrowPath,
-                color = Color.Black.copy(alpha = 0.45f * alpha),
-                style = Stroke(
-                    width = 3.2.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
+            // Soft AOSP-CURSORS drop shadow behind the exact outer contour
+            withTransform({
+                translate(left = 0.25f, top = 1.15f)
+            }) {
+                drawPath(
+                    path = fillPath,
+                    color = Color.Black.copy(alpha = 0.34f * alpha)
                 )
-            )
+                drawPath(
+                    path = strokePath,
+                    color = Color.Black.copy(alpha = 0.24f * alpha)
+                )
+            }
 
-            // Glossy accent gradient fill (matches Hero3DBadge palette)
-            val gradBrush = Brush.linearGradient(
+            // Fill interior with 3D Gemini star metallic accent + micro-flecks glitter
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && glitterShader != null) {
+                glitterShader.setFloatUniform("uColor1", primaryColor.red, primaryColor.green, primaryColor.blue)
+                glitterShader.setFloatUniform("uColor2", secondaryColor.red, secondaryColor.green, secondaryColor.blue)
+                glitterShader.setFloatUniform("uTime", shimmerTime)
+                glitterShader.setFloatUniform("uParallax", cursorX.value * 0.00045f, cursorY.value * 0.00045f)
+                glitterShader.setFloatUniform("uAlpha", alpha)
+                drawPath(
+                    path = fillPath,
+                    brush = ShaderBrush(glitterShader)
+                )
+            } else {
+                val baseBrush = Brush.linearGradient(
+                    colors = listOf(
+                        primaryColor.copy(alpha = alpha),
+                        secondaryColor.copy(alpha = alpha)
+                    ),
+                    start = Offset(4f, 4f),
+                    end = Offset(17f, 18f)
+                )
+                drawPath(path = fillPath, brush = baseBrush)
+                clipPath(fillPath) {
+                    for ((fx, fy, phase) in fallbackFlecks) {
+                        val tw = ((sin(shimmerTime * 2f + phase) + 1f) * 0.5f)
+                        val sp = tw * tw * tw
+                        if (sp > 0.15f) {
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.92f * sp * alpha),
+                                radius = 0.45f + 0.35f * sp,
+                                center = Offset(fx, fy)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Exact AOSP-CURSORS white/specular outer border (`pointer_arrow_vector.xml` stroke path)
+            val rimBrush = Brush.linearGradient(
                 colors = listOf(
                     Color.White.copy(alpha = 0.96f * alpha),
-                    primaryColor.copy(alpha = 0.96f * alpha),
-                    secondaryColor.copy(alpha = 0.96f * alpha)
+                    Color.White.copy(alpha = 0.86f * alpha),
+                    primaryColor.copy(alpha = 0.72f * alpha)
                 ),
-                start = Offset(0f, 0f),
-                end = Offset(16f * s, 22f * s)
+                start = Offset(3f, 3f),
+                end = Offset(18f, 19f)
             )
-            drawPath(path = arrowPath, brush = gradBrush)
-
-            // Specular rim stroke (AOSP white border feel with subtle shimmer)
             drawPath(
-                path = arrowPath,
-                color = Color.White.copy(alpha = 0.92f * alpha),
-                style = Stroke(
-                    width = 1.4.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
-
-            // Orbiting micro-sparkles around the cursor body
-            val orb1 = Offset(
-                (14.8f + sin(shimmerPhase) * 2.2f) * s,
-                (5.2f + cos(shimmerPhase) * 1.8f) * s
-            )
-            val orb2 = Offset(
-                (16.5f + cos(shimmerPhase * 1.3f) * 2.0f) * s,
-                (15.5f + sin(shimmerPhase * 1.3f) * 2.0f) * s
-            )
-            val twinkle1 = 0.55f + 0.45f * sin(shimmerPhase * 2f)
-            val twinkle2 = 0.55f + 0.45f * cos(shimmerPhase * 2.3f)
-            drawFourPointStar(
-                center = orb1,
-                radius = 3.8f * s * twinkle1,
-                color = Color.White.copy(alpha = 0.92f * alpha * twinkle1),
-                rotationDeg = shimmerPhase * 28f
-            )
-            drawFourPointStar(
-                center = orb2,
-                radius = 2.6f * s * twinkle2,
-                color = primaryColor.copy(alpha = 0.90f * alpha * twinkle2),
-                rotationDeg = -shimmerPhase * 22f
+                path = strokePath,
+                brush = rimBrush
             )
         }
     }
