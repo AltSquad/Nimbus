@@ -43,6 +43,9 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.animation.core.LinearEasing
@@ -287,6 +290,7 @@ import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.StopCircle
@@ -316,22 +320,55 @@ private fun stripGeminiPrefix(raw: String?): String {
     return stripped.ifEmpty { trimmed }
 }
 
+private fun thinkingLevelCycle(model: DiscoveredModel?): List<Int?> {
+    val isAuto = model != null && (
+        model.modelNumber == 6 ||
+            model.displayName.equals("Auto", ignoreCase = true) ||
+            model.displayName.equals("Авто", ignoreCase = true)
+        )
+    if (isAuto) return listOf(null)
+    val codes = model?.supportedThinkingLevels
+        ?.map { it.code }
+        ?.filter { it != 0 }
+        .orEmpty()
+        .ifEmpty { listOf(1, 4, 2) }
+    return listOf(null) + codes
+}
+
 private fun nextThinkingLevel(current: Int?, model: DiscoveredModel?): Int? {
-    val codes = model?.supportedThinkingLevels?.map { it.code }.orEmpty().ifEmpty { listOf(0, 1, 4, 2) }
-    val cycle: List<Int?> = listOf(null) + codes
-    val idx = cycle.indexOf(current)
+    val cycle = thinkingLevelCycle(model)
+    val normalized = current?.takeIf { it != 0 }
+    val idx = cycle.indexOf(normalized)
     return cycle[(idx + 1) % cycle.size]
 }
 
 private fun thinkingLevelLabel(level: Int?, model: DiscoveredModel?): String {
-    if (level == null) return "Авто"
+    if (level == null || level == 0) return "Авто"
     model?.supportedThinkingLevels?.firstOrNull { it.code == level }?.let { return it.label }
     return when (level) {
-        0 -> "Без раздумий"
-        3 -> "Минимальный"
         1 -> "Низкий"
         4 -> "Средний"
         2 -> "Высокий"
+        3 -> "Deep Think"
+        else -> "Авто"
+    }
+}
+
+private fun thinkingLevelShortLabel(level: Int?, model: DiscoveredModel?): String {
+    if (level == null || level == 0) return "Авто"
+    val full = model?.supportedThinkingLevels?.firstOrNull { it.code == level }?.label
+    if (full != null) {
+        return when {
+            full.equals("Стандартный", ignoreCase = true) -> "Станд."
+            full.equals("Deep Think", ignoreCase = true) -> "Deep"
+            else -> full
+        }
+    }
+    return when (level) {
+        1 -> "Низкий"
+        4 -> "Средний"
+        2 -> "Высокий"
+        3 -> "Deep"
         else -> "Авто"
     }
 }
@@ -1192,6 +1229,8 @@ fun ChatScreen(
                             .zIndex(10f)
                             .onSizeChanged { headerHeightPx = it.height }
                     ) {
+                        var isScrubbingThinking by remember { mutableStateOf(false) }
+                        var scrubThinkingPreview by remember { mutableStateOf<Int?>(null) }
                         Column(modifier = Modifier.fillMaxWidth()) {
                             TopAppBar(
                                 navigationIcon = {
@@ -1398,7 +1437,11 @@ fun ChatScreen(
                                     val hasActiveTaskOrSubagent = remember(activeMessages) {
                                         activeMessages.any { msg -> msg.taskSteps.isNotEmpty() }
                                     }
-                                    if (hasActiveTaskOrSubagent) {
+                                    AnimatedVisibility(
+                                        visible = !isScrubbingThinking && hasActiveTaskOrSubagent,
+                                        enter = fadeIn(expressiveEffectsSpring()) + expandHorizontally(expressiveFastSpatialSpring()),
+                                        exit = fadeOut(expressiveEffectsSpring()) + shrinkHorizontally(expressiveFastSpatialSpring())
+                                    ) {
                                         val taskBtn: @Composable () -> Unit = {
                                             IconButton(
                                                 onClick = {
@@ -1426,7 +1469,11 @@ fun ChatScreen(
                                         }
                                     }
                                     val activeToolCode = uiState.selectedToolMode
-                                    if (activeToolCode != null) {
+                                    AnimatedVisibility(
+                                        visible = !isScrubbingThinking && activeToolCode != null,
+                                        enter = fadeIn(expressiveEffectsSpring()) + expandHorizontally(expressiveFastSpatialSpring()),
+                                        exit = fadeOut(expressiveEffectsSpring()) + shrinkHorizontally(expressiveFastSpatialSpring())
+                                    ) {
                                         val toolIcon = when (activeToolCode) {
                                             14 -> Icons.Rounded.Palette
                                             11 -> Icons.Rounded.Movie
@@ -1463,34 +1510,170 @@ fun ChatScreen(
                                         }
                                     }
 
-                                    val speedBtn: @Composable () -> Unit = {
-                                        ThinkingSpeedometerButton(
-                                            thinkingLevel = uiState.thinkingLevelOverride,
-                                            onClick = {
-                                                NimbusHaptics.tick(context)
-                                                val next = nextThinkingLevel(uiState.thinkingLevelOverride, uiState.selectedModel)
-                                                onSetThinkingLevel(next)
-                                                scope.launch {
-                                                    snackbarHostState.currentSnackbarData?.dismiss()
-                                                    snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next, uiState.selectedModel)}")
+                                    val latestThinkingLevel by rememberUpdatedState(uiState.thinkingLevelOverride?.takeIf { it != 0 })
+                                    val latestSelectedModel by rememberUpdatedState(uiState.selectedModel)
+                                    val latestOnSetThinking by rememberUpdatedState(onSetThinkingLevel)
+                                    val thinkingSteps = remember(uiState.selectedModel) {
+                                        thinkingLevelCycle(uiState.selectedModel)
+                                    }
+                                    val scrubWidthDp by animateDpAsState(
+                                        targetValue = if (isScrubbingThinking) 216.dp else 40.dp,
+                                        animationSpec = expressiveFastSpatialSpring(),
+                                        label = "thinking_scrub_width"
+                                    )
+                                    val activeDisplayLevel = if (isScrubbingThinking) scrubThinkingPreview else latestThinkingLevel
+
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (isScrubbingThinking) {
+                                            MaterialTheme.colorScheme.surfaceContainerHighest
+                                        } else if (useHeaderIconPills) {
+                                            headerPillColor
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                        border = if (isScrubbingThinking) null else headerPillBorder,
+                                        modifier = Modifier
+                                            .padding(end = if (isScrubbingThinking) 8.dp else 4.dp)
+                                            .width(scrubWidthDp)
+                                            .height(40.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .pointerInput(Unit) {
+                                                val dragSlopPx = with(density) { 8.dp.toPx() }
+                                                val scrubFullWidthPx = with(density) { 216.dp.toPx() }
+                                                val trackLeftPadPx = with(density) { 18.dp.toPx() }
+                                                val trackRightPadPx = with(density) { 64.dp.toPx() }
+                                                awaitEachGesture {
+                                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                                    down.consume()
+                                                    var enteredScrub = false
+                                                    val quickUp = withTimeoutOrNull(180L) {
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val change = event.changes.firstOrNull { it.id == down.id } ?: continue
+                                                            if (!change.pressed) {
+                                                                change.consume()
+                                                                return@withTimeoutOrNull true
+                                                            }
+                                                            if (kotlin.math.abs(change.position.x - down.position.x) > dragSlopPx) {
+                                                                change.consume()
+                                                                enteredScrub = true
+                                                                return@withTimeoutOrNull false
+                                                            }
+                                                        }
+                                                        @Suppress("UNREACHABLE_CODE")
+                                                        false
+                                                    }
+                                                    if (quickUp == true) {
+                                                        val cycle = thinkingLevelCycle(latestSelectedModel)
+                                                        if (cycle.size <= 1) {
+                                                            NimbusHaptics.tick(context)
+                                                            scope.launch {
+                                                                snackbarHostState.currentSnackbarData?.dismiss()
+                                                                snackbarHostState.showSnackbar("Для этой модели уровень выбирается автоматически")
+                                                            }
+                                                        } else {
+                                                            NimbusHaptics.tick(context)
+                                                            val next = nextThinkingLevel(latestThinkingLevel, latestSelectedModel)
+                                                            latestOnSetThinking(next)
+                                                            scope.launch {
+                                                                snackbarHostState.currentSnackbarData?.dismiss()
+                                                                snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next, latestSelectedModel)}")
+                                                            }
+                                                        }
+                                                        return@awaitEachGesture
+                                                    }
+
+                                                    val cycle = thinkingLevelCycle(latestSelectedModel)
+                                                    if (cycle.size <= 1) {
+                                                        NimbusHaptics.tick(context)
+                                                        scope.launch {
+                                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                                            snackbarHostState.showSnackbar("Для этой модели уровень выбирается автоматически")
+                                                        }
+                                                        // Drain until release
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                            change.consume()
+                                                            if (!change.pressed) break
+                                                        }
+                                                        return@awaitEachGesture
+                                                    }
+
+                                                    // Hold-to-scrub mode: hide neighboring buttons and expand inline stepped slider
+                                                    NimbusHaptics.confirm(context)
+                                                    isScrubbingThinking = true
+                                                    var currentPreview: Int? = latestThinkingLevel.takeIf { it in cycle }
+                                                    scrubThinkingPreview = currentPreview
+                                                    var hasDragged = enteredScrub
+                                                    var initialAnchorX: Float? = null
+                                                    try {
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                            change.consume()
+                                                            if (!change.pressed) break
+
+                                                            val currentWidth = size.width.toFloat().coerceAtLeast(scrubFullWidthPx * 0.65f)
+                                                            if (initialAnchorX == null && size.width >= (scrubFullWidthPx * 0.85f)) {
+                                                                initialAnchorX = change.position.x
+                                                            }
+                                                            if (!hasDragged) {
+                                                                val anchor = initialAnchorX ?: down.position.x
+                                                                if (kotlin.math.abs(change.position.x - anchor) > dragSlopPx) {
+                                                                    hasDragged = true
+                                                                }
+                                                            }
+                                                            if (hasDragged) {
+                                                                val usable = (currentWidth - trackLeftPadPx - trackRightPadPx).coerceAtLeast(1f)
+                                                                val fraction = ((change.position.x - trackLeftPadPx) / usable).coerceIn(0f, 1f)
+                                                                val idx = (fraction * (cycle.size - 1)).roundToInt().coerceIn(0, cycle.lastIndex)
+                                                                val nextLevel = cycle[idx]
+                                                                if (nextLevel != currentPreview) {
+                                                                    currentPreview = nextLevel
+                                                                    scrubThinkingPreview = nextLevel
+                                                                    NimbusHaptics.tick(context)
+                                                                }
+                                                            }
+                                                        }
+                                                        if (currentPreview != latestThinkingLevel) {
+                                                            NimbusHaptics.confirm(context)
+                                                            latestOnSetThinking(currentPreview)
+                                                            scope.launch {
+                                                                snackbarHostState.currentSnackbarData?.dismiss()
+                                                                snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(currentPreview, latestSelectedModel)}")
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        isScrubbingThinking = false
+                                                        scrubThinkingPreview = null
+                                                    }
                                                 }
                                             }
-                                        )
-                                    }
-                                    if (useHeaderIconPills) {
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = headerPillColor,
-                                            border = headerPillBorder,
-                                            modifier = Modifier.padding(end = 4.dp).size(40.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) { speedBtn() }
+                                    ) {
+                                        if (isScrubbingThinking) {
+                                            ThinkingInlineScrubTrack(
+                                                steps = thinkingSteps,
+                                                selectedLevel = activeDisplayLevel,
+                                                model = uiState.selectedModel,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                                ThinkingSpeedometerGraphic(
+                                                    thinkingLevel = latestThinkingLevel,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                            }
                                         }
-                                    } else {
-                                        speedBtn()
                                     }
 
-                                    if (!uiState.isGuestMode) {
+                                    AnimatedVisibility(
+                                        visible = !isScrubbingThinking && !uiState.isGuestMode,
+                                        enter = fadeIn(expressiveEffectsSpring()) + expandHorizontally(expressiveFastSpatialSpring()),
+                                        exit = fadeOut(expressiveEffectsSpring()) + shrinkHorizontally(expressiveFastSpatialSpring())
+                                    ) {
                                         val ghostBtn: @Composable () -> Unit = {
                                             IconButton(
                                                 onClick = {
@@ -1524,7 +1707,9 @@ fun ChatScreen(
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.width(2.dp))
+                                    if (!isScrubbingThinking) {
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                    }
 
                                     val latestSavedAccounts by rememberUpdatedState(uiState.savedAccounts)
                                     val latestIsGuest by rememberUpdatedState(uiState.isGuestMode)
@@ -1534,7 +1719,12 @@ fun ChatScreen(
                                     val latestOnAddAcc by rememberUpdatedState(onAddAccount)
                                     val latestOnEnterGuest by rememberUpdatedState(onEnterGuestMode)
                                     val latestOnOpenSettings by rememberUpdatedState(onOpenSettings)
-                                    Box(modifier = Modifier.padding(end = 8.dp)) {
+                                    AnimatedVisibility(
+                                        visible = !isScrubbingThinking,
+                                        enter = fadeIn(expressiveEffectsSpring()) + expandHorizontally(expressiveFastSpatialSpring()),
+                                        exit = fadeOut(expressiveEffectsSpring()) + shrinkHorizontally(expressiveFastSpatialSpring())
+                                    ) {
+                                        Box(modifier = Modifier.padding(end = 8.dp)) {
                                         WavyAvatarLimitRing(
                                             ringMode = if (uiState.isGuestMode) {
                                                 AvatarLimitRingMode.HIDDEN
@@ -1748,6 +1938,7 @@ fun ChatScreen(
                                                 }
                                             }
                                         }
+                                    }
                                     }
                                 },
                                 colors = TopAppBarDefaults.topAppBarColors(
@@ -2247,25 +2438,24 @@ private fun GhostIcon(
 }
 
 @Composable
-private fun ThinkingSpeedometerButton(
+private fun ThinkingSpeedometerGraphic(
     thinkingLevel: Int?,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val targetAngle = when (thinkingLevel) {
-        0 -> -84f
-        3 -> -68f
-        1 -> -45f
+    val normalized = thinkingLevel?.takeIf { it != 0 }
+    val targetAngle = when (normalized) {
+        1 -> -55f
         4 -> 0f
-        2 -> 65f
-        else -> -25f
+        2 -> 55f
+        3 -> 78f
+        else -> -30f
     }
     val animatedAngle by animateFloatAsState(
         targetValue = targetAngle,
         animationSpec = expressiveFastSpatialSpring(),
         label = "speedometer_needle_angle"
     )
-    val isCustom = thinkingLevel != null
+    val isCustom = normalized != null
     val accentColor = if (isCustom) {
         MaterialTheme.colorScheme.primary
     } else {
@@ -2273,60 +2463,138 @@ private fun ThinkingSpeedometerButton(
     }
     val trackColor = accentColor.copy(alpha = if (isCustom) 0.32f else 0.25f)
 
-    IconButton(
-        onClick = onClick,
-        modifier = modifier
+    Canvas(modifier = modifier) {
+        val stroke = 2.dp.toPx()
+        val arcSize = Size(size.width - stroke * 2f, size.height - stroke * 2f)
+        val topLeft = Offset(stroke, stroke + 2.dp.toPx())
+        drawArc(
+            color = trackColor,
+            startAngle = 180f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = Stroke(width = stroke, cap = StrokeCap.Round)
+        )
+        val activeSweep = when (normalized) {
+            1 -> 48f
+            4 -> 105f
+            2 -> 155f
+            3 -> 180f
+            else -> 64f
+        }
+        drawArc(
+            color = accentColor,
+            startAngle = 180f,
+            sweepAngle = activeSweep,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = Stroke(width = stroke, cap = StrokeCap.Round)
+        )
+        val pivot = Offset(size.width / 2f, size.height * 0.68f)
+        val needleLen = size.width * 0.34f
+        val rad = Math.toRadians((animatedAngle - 90f).toDouble())
+        val tip = Offset(
+            x = pivot.x + (needleLen * cos(rad)).toFloat(),
+            y = pivot.y + (needleLen * sin(rad)).toFloat()
+        )
+        drawLine(
+            color = accentColor,
+            start = pivot,
+            end = tip,
+            strokeWidth = 2.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawCircle(
+            color = accentColor,
+            radius = 2.dp.toPx(),
+            center = pivot
+        )
+    }
+}
+
+@Composable
+private fun ThinkingInlineScrubTrack(
+    steps: List<Int?>,
+    selectedLevel: Int?,
+    model: DiscoveredModel?,
+    modifier: Modifier = Modifier
+) {
+    val activeIdx = steps.indexOf(selectedLevel?.takeIf { it != 0 }).coerceAtLeast(0)
+    val targetFraction = if (steps.size > 1) activeIdx.toFloat() / (steps.size - 1).toFloat() else 0f
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = expressiveFastSpatialSpring(),
+        label = "thinking_scrub_fraction"
+    )
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
+    val inactiveTrackColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.22f)
+    val inactiveTickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+    val labelText = thinkingLevelShortLabel(selectedLevel, model)
+
+    Row(
+        modifier = modifier.padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Canvas(modifier = Modifier.size(22.dp)) {
-            val stroke = 2.dp.toPx()
-            val arcSize = Size(size.width - stroke * 2f, size.height - stroke * 2f)
-            val topLeft = Offset(stroke, stroke + 2.dp.toPx())
-            drawArc(
-                color = trackColor,
-                startAngle = 180f,
-                sweepAngle = 180f,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Round)
-            )
-            val activeSweep = when (thinkingLevel) {
-                0 -> 14f
-                3 -> 30f
-                1 -> 55f
-                4 -> 105f
-                2 -> 180f
-                else -> 72f
-            }
-            drawArc(
-                color = accentColor,
-                startAngle = 180f,
-                sweepAngle = activeSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Round)
-            )
-            val pivot = Offset(size.width / 2f, size.height * 0.68f)
-            val needleLen = size.width * 0.34f
-            val rad = Math.toRadians((animatedAngle - 90f).toDouble())
-            val tip = Offset(
-                x = pivot.x + (needleLen * cos(rad)).toFloat(),
-                y = pivot.y + (needleLen * sin(rad)).toFloat()
-            )
+        Canvas(
+            modifier = Modifier
+                .weight(1f)
+                .height(24.dp)
+        ) {
+            val pad = 7.dp.toPx()
+            val trackLeft = pad
+            val trackRight = (size.width - pad).coerceAtLeast(trackLeft + 1f)
+            val trackLen = trackRight - trackLeft
+            val centerY = size.height / 2f
+            val trackStroke = 6.dp.toPx()
+            val thumbX = trackLeft + trackLen * animatedFraction
+
             drawLine(
-                color = accentColor,
-                start = pivot,
-                end = tip,
-                strokeWidth = 2.dp.toPx(),
+                color = inactiveTrackColor,
+                start = Offset(trackLeft, centerY),
+                end = Offset(trackRight, centerY),
+                strokeWidth = trackStroke,
                 cap = StrokeCap.Round
             )
+            drawLine(
+                color = primaryColor,
+                start = Offset(trackLeft, centerY),
+                end = Offset(thumbX, centerY),
+                strokeWidth = trackStroke,
+                cap = StrokeCap.Round
+            )
+            if (steps.size > 1) {
+                for (i in steps.indices) {
+                    val x = trackLeft + trackLen * (i.toFloat() / (steps.size - 1).toFloat())
+                    val isCovered = x <= thumbX + 1f
+                    drawCircle(
+                        color = if (isCovered) onPrimaryColor.copy(alpha = 0.78f) else inactiveTickColor,
+                        radius = 2.dp.toPx(),
+                        center = Offset(x, centerY)
+                    )
+                }
+            }
             drawCircle(
-                color = accentColor,
-                radius = 2.dp.toPx(),
-                center = pivot
+                color = primaryColor,
+                radius = 7.dp.toPx(),
+                center = Offset(thumbX, centerY)
+            )
+            drawCircle(
+                color = onPrimaryColor,
+                radius = 2.8.dp.toPx(),
+                center = Offset(thumbX, centerY)
             )
         }
+        Text(
+            text = labelText,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = primaryColor,
+            maxLines = 1
+        )
     }
 }
 

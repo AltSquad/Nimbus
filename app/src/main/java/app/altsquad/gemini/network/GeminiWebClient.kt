@@ -655,6 +655,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val personalIntelSlot = root?.getOrNull(21)
             _supportsPersonalIntelligence.value = personalIntelSlot != null && personalIntelSlot !is JsonNull
 
+            val policyThinkingByModelNumber = extractPolicyThinkingConfigs(root)
+
             if (rows != null && rows.isNotEmpty()) {
                 val parsed = mutableListOf<DiscoveredModel>()
                 val seenHashes = linkedSetOf<String>()
@@ -680,7 +682,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     val id = known?.id ?: buildModelId(displayName, hash)
                     val tierCode = known?.tierCode ?: 1
                     val shortName = cleanModelTitle(known?.shortName ?: displayName)
-                    val serverThinking = extractServerThinkingConfig(row)
+                    val policyThinking = policyThinkingByModelNumber[modelNumber]
+                    val rowThinking = extractServerThinkingConfig(row)
+                    val serverThinking = when {
+                        policyThinking != null && policyThinking.options.isNotEmpty() -> policyThinking
+                        rowThinking.options.isNotEmpty() -> rowThinking
+                        policyThinking != null -> policyThinking
+                        else -> rowThinking
+                    }
                     val thinkingLevel = serverThinking.defaultLevel
                         ?: known?.thinkingLevel
                         ?: if (modelNumber == 3 || displayName.contains("pro", ignoreCase = true) ||
@@ -691,8 +700,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         } else {
                             null
                         }
-                    val supportedLevels = serverThinking.options.ifEmpty {
-                        defaultThinkingOptionsForModel(displayName, modelNumber)
+                    val isAutoModel = modelNumber == 6 ||
+                        displayName.equals("Auto", ignoreCase = true) ||
+                        displayName.equals("Авто", ignoreCase = true)
+                    val supportedLevels = if (isAutoModel) {
+                        emptyList()
+                    } else {
+                        serverThinking.options.ifEmpty {
+                            defaultThinkingOptionsForModel(displayName, modelNumber)
+                        }
                     }
 
                     parsed.add(
@@ -731,21 +747,30 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val options: List<ThinkingLevelOption>
     )
 
-    private fun thinkingCodeToLabel(code: Int): String = when (code) {
-        0 -> "Без раздумий"
-        1 -> "Низкий"
-        3 -> "Минимальный"
-        4 -> "Средний"
-        2 -> "Высокий"
-        else -> "Уровень $code"
+    private fun thinkingCodeToLabel(code: Int, rawServerLabel: String? = null): String {
+        val raw = rawServerLabel?.trim().orEmpty()
+        return when (code) {
+            1 -> if (raw.equals("Standard", ignoreCase = true)) "Стандартный" else "Низкий"
+            4 -> "Средний"
+            2 -> "Высокий"
+            3 -> "Deep Think"
+            else -> raw.ifBlank { "Уровень $code" }
+        }
+    }
+
+    private fun thinkingCodeSortOrder(code: Int): Int = when (code) {
+        1 -> 1 // THINKING_LEVEL_STANDARD (Low / Standard)
+        4 -> 2 // THINKING_LEVEL_MEDIUM
+        2 -> 3 // THINKING_LEVEL_EXTENDED (High)
+        3 -> 4 // THINKING_LEVEL_DEEP_THINK
+        else -> 10 + code
     }
 
     private fun defaultThinkingOptionsForModel(displayName: String, modelNumber: Int): List<ThinkingLevelOption> {
         val lower = displayName.lowercase(Locale.US)
-        val isAuto = lower == "авто" || lower == "auto"
+        val isAuto = modelNumber == 6 || lower == "авто" || lower == "auto"
         if (isAuto) return emptyList()
         return listOf(
-            ThinkingLevelOption(0, "Без раздумий"),
             ThinkingLevelOption(1, "Низкий"),
             ThinkingLevelOption(4, "Средний"),
             ThinkingLevelOption(2, "Высокий")
@@ -753,12 +778,56 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     }
 
     /**
-     * Extracts server-provided per-model thinking levels from an `otAQ7b` model row.
-     * Supports both structured option arrays `[[code, label, ...], ...]` and flat integer lists `[0, 1, 4, 2]`
-     * as well as a scalar default thinking level slot when present in the model descriptor.
+     * Parses `otAQ7b` root slot `data[24]` (e.g. `neon_pro_policy`) where Gemini Web returns
+     * exact per-model thinking level descriptors:
+     * `[[[ "", modelNumber, ... ], [[code, "Low", ...], [4, "Medium", ...], [2, "High", ...]], defaultCode, [contextCode]], ...]`
+     */
+    private fun extractPolicyThinkingConfigs(root: JsonArray?): Map<Int, ServerThinkingConfig> {
+        val policyRoot = root?.arrAt(24) ?: return emptyMap()
+        val entries = policyRoot.arrAt(1) ?: return emptyMap()
+        val validCodes = setOf(1, 2, 3, 4)
+        val result = linkedMapOf<Int, ServerThinkingConfig>()
+
+        for (entryEl in entries) {
+            val entry = entryEl as? JsonArray ?: continue
+            val meta = entry.arrAt(0) ?: continue
+            val modelNumber = meta.intAt(1) ?: continue
+            val contextCodes = entry.arrAt(3)?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }.orEmpty()
+            val isPrimaryContext = contextCodes.isEmpty() || 1 in contextCodes
+
+            val levelsArr = entry.arrAt(1)
+            val options = mutableListOf<ThinkingLevelOption>()
+            if (levelsArr != null) {
+                for (lvlEl in levelsArr) {
+                    val lvl = lvlEl as? JsonArray ?: continue
+                    val code = lvl.intAt(0) ?: continue
+                    if (code !in validCodes) continue
+                    val serverLabel = lvl.strAt(1)
+                    if (options.none { it.code == code }) {
+                        options.add(ThinkingLevelOption(code, thinkingCodeToLabel(code, serverLabel)))
+                    }
+                }
+            }
+            val sortedOptions = options.sortedBy { thinkingCodeSortOrder(it.code) }
+            val defaultLevel = entry.intAt(2)?.takeIf { it in validCodes }
+            val candidate = ServerThinkingConfig(defaultLevel = defaultLevel, options = sortedOptions)
+
+            val existing = result[modelNumber]
+            if (existing == null ||
+                (isPrimaryContext && candidate.options.size >= existing.options.size) ||
+                candidate.options.size > existing.options.size
+            ) {
+                result[modelNumber] = candidate
+            }
+        }
+        return result
+    }
+
+    /**
+     * Fallback extractor for server-provided per-model thinking levels inside an `otAQ7b` model row.
      */
     private fun extractServerThinkingConfig(row: JsonArray): ServerThinkingConfig {
-        val validCodes = setOf(0, 1, 2, 3, 4)
+        val validCodes = setOf(1, 2, 3, 4)
         val foundOptions = linkedMapOf<Int, ThinkingLevelOption>()
         var defaultLevel: Int? = null
 
@@ -767,7 +836,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val arr = el as? JsonArray ?: return
             if (arr.isEmpty()) return
 
-            // Pattern A: option descriptor like [code, "Label", ...]
             val firstInt = (arr.getOrNull(0) as? JsonPrimitive)?.intOrNull
             val secondStr = (arr.getOrNull(1) as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
             if (firstInt != null && firstInt in validCodes && !secondStr.isNullOrBlank() &&
@@ -775,18 +843,16 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             ) {
                 val lower = secondStr.lowercase(Locale.US)
                 if (lower.contains("think") || lower.contains("fast") || lower.contains("low") ||
-                    lower.contains("med") || lower.contains("high") || lower.contains("off") ||
-                    lower.contains("min") || lower.contains("max") || lower.contains("none") ||
-                    lower.contains("раздум") || lower.contains("низк") || lower.contains("сред") ||
-                    lower.contains("высок") || lower.contains("быстр") || lower.contains("без")
+                    lower.contains("med") || lower.contains("high") || lower.contains("standard") ||
+                    lower.contains("deep") || lower.contains("раздум") || lower.contains("низк") ||
+                    lower.contains("сред") || lower.contains("высок") || lower.contains("быстр")
                 ) {
-                    foundOptions.putIfAbsent(firstInt, ThinkingLevelOption(firstInt, secondStr))
+                    foundOptions.putIfAbsent(firstInt, ThinkingLevelOption(firstInt, thinkingCodeToLabel(firstInt, secondStr)))
                     return
                 }
             }
 
-            // Pattern B: flat list of distinct thinking level codes (e.g. [0, 1, 4, 2] or [1, 4, 2])
-            if (arr.size in 2..5 && arr.all { (it as? JsonPrimitive)?.intOrNull in validCodes }) {
+            if (arr.size in 2..4 && arr.all { (it as? JsonPrimitive)?.intOrNull in validCodes }) {
                 val codes = arr.mapNotNull { (it as? JsonPrimitive)?.intOrNull }.distinct()
                 if (codes.size >= 2 && codes.any { it == 1 || it == 2 || it == 4 }) {
                     codes.forEach { c ->
@@ -801,7 +867,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             }
         }
 
-        // Scan slots after basic metadata (index >= 18) first where Gemini Web puts thinking capabilities
         for (i in 18 until row.size) {
             val el = row.getOrNull(i)
             val scalar = (el as? JsonPrimitive)?.intOrNull
@@ -812,29 +877,18 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             }
         }
 
-        val ordered = foundOptions.values.sortedBy {
-            when (it.code) {
-                0 -> 0
-                3 -> 1
-                1 -> 2
-                4 -> 3
-                2 -> 4
-                else -> 10 + it.code
-            }
-        }
+        val ordered = foundOptions.values.sortedBy { thinkingCodeSortOrder(it.code) }
         return ServerThinkingConfig(defaultLevel = defaultLevel, options = ordered)
     }
 
     /**
-     * Resolves optimal (Analyzer, Executor) model pair for dual-model Shizuku automation:
-     * - Executor: prefers Helium (no thinking), falls back to Flash / Hydrogen / fastest available.
-     * - Analyzer: prefers Neon (no thinking), falls back to Pro / Argon / strongest available.
+     * Resolves the lowest supported real server thinking level for fast Shizuku automation (`1` = Low/Standard).
      */
     fun resolveFastestThinkingLevel(model: DiscoveredModel?): Int? {
         if (model == null) return null
         val supported = model.supportedThinkingLevels.map { it.code }
         return when {
-            0 in supported -> 0
+            1 in supported -> 1
             else -> null
         }
     }
@@ -2740,9 +2794,6 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val effectiveThinkingLevel = when {
             isGuest -> null
             isTaskMode -> 1
-            thinkingLevelOverride == 0 &&
-                activeModel.supportedThinkingLevels.isNotEmpty() &&
-                activeModel.supportedThinkingLevels.none { it.code == 0 } -> null
             thinkingLevelOverride == 0 -> null
             else -> thinkingLevelOverride ?: activeModel.thinkingLevel
         }

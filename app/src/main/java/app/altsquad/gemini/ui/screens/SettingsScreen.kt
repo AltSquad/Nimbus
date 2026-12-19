@@ -95,6 +95,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import kotlin.math.roundToInt
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -1513,13 +1516,20 @@ private fun ModelsReasoningSubPage(
     onAutoApproveCommandsChange: (Boolean) -> Unit,
     onAutoSelectOptimalOptionChange: (Boolean) -> Unit
 ) {
-    val thinkingOptions = listOf<Pair<Int?, String>>(
-        null to "Авто",
-        0 to "Без",
-        1 to "Низкий",
-        4 to "Средний",
-        2 to "Высокий"
-    )
+    val thinkingOptions = remember(settings.defaultThinkingLevel) {
+        buildList<Triple<Int?, String, String>> {
+            add(Triple(null, "Авто", "Стандартный уровень выбранной модели"))
+            add(Triple(1, "Низкий", "Быстро и экономично (Low / Standard)"))
+            add(Triple(4, "Средний", "Сбалансированная глубина (Medium)"))
+            add(Triple(2, "Высокий", "Максимально подробно (High)"))
+            if (settings.defaultThinkingLevel == 3) {
+                add(Triple(3, "Deep Think", "Глубокое рассуждение (если открыто сервером)"))
+            }
+        }
+    }
+    val normalizedLevel = settings.defaultThinkingLevel?.takeIf { it != 0 }
+    val selectedIndex = thinkingOptions.indexOfFirst { it.first == normalizedLevel }.coerceAtLeast(0)
+    val selectedOption = thinkingOptions[selectedIndex]
 
     SettingsScrollColumn {
         SettingsGroup(title = "Рассуждения модели") {
@@ -1532,37 +1542,88 @@ private fun ModelsReasoningSubPage(
             )
 
             SegmentedCard(position = SegmentedPosition.LAST) {
+                val thinkCtx = LocalContext.current
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Уровень размышлений",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = selectedOption.second,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                     Text(
-                        text = "Уровень мышления по умолчанию",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface
+                        text = selectedOption.third,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    val thinkCtx = LocalContext.current
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        thinkingOptions.forEachIndexed { index, (levelCode, label) ->
-                            SegmentedButton(
-                                selected = settings.defaultThinkingLevel == levelCode,
-                                onClick = {
-                                    NimbusHaptics.tick(thinkCtx)
-                                    onDefaultThinkingLevelChange(levelCode)
-                                },
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = thinkingOptions.size
-                                )
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1
-                                )
+                    Slider(
+                        value = selectedIndex.toFloat(),
+                        onValueChange = { raw ->
+                            val nextIdx = raw.roundToInt().coerceIn(0, thinkingOptions.lastIndex)
+                            val nextCode = thinkingOptions[nextIdx].first
+                            if (nextCode != normalizedLevel) {
+                                NimbusHaptics.tick(thinkCtx)
+                                onDefaultThinkingLevelChange(nextCode)
                             }
+                        },
+                        valueRange = 0f..thinkingOptions.lastIndex.toFloat(),
+                        steps = (thinkingOptions.size - 2).coerceAtLeast(0),
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            activeTickColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f),
+                            inactiveTickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        thinkingOptions.forEachIndexed { idx, (code, label, _) ->
+                            val isSelected = idx == selectedIndex
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        if (code != normalizedLevel) {
+                                            NimbusHaptics.tick(thinkCtx)
+                                            onDefaultThinkingLevelChange(code)
+                                        }
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
                         }
                     }
                 }
