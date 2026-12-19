@@ -127,6 +127,7 @@ class GeminiLiveClient(
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
     private var speakingDecayJob: Job? = null
+    private var screenStreamJob: Job? = null
     private var playbackChannel = Channel<ByteArray>(Channel.UNLIMITED)
 
     private val setupCompleted = AtomicBoolean(false)
@@ -137,6 +138,7 @@ class GeminiLiveClient(
     private var currentSystemInstruction: String? = null
     private var currentTools: JsonArray? = null
     private var onToolCallHandler: (suspend (name: String, args: JsonObject) -> LiveToolCallResult)? = null
+    private var screenFrameProvider: (suspend () -> ByteArray?)? = null
     private var currentModelIndex: Int = 0
     private var sessionConnectedAtMs: Long = 0L
     @Volatile
@@ -147,7 +149,8 @@ class GeminiLiveClient(
         voiceName: String = DEFAULT_VOICE,
         systemInstruction: String? = null,
         tools: JsonArray? = null,
-        onToolCall: (suspend (name: String, args: JsonObject) -> LiveToolCallResult)? = null
+        onToolCall: (suspend (name: String, args: JsonObject) -> LiveToolCallResult)? = null,
+        screenFrameProvider: (suspend () -> ByteArray?)? = null
     ) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -162,6 +165,7 @@ class GeminiLiveClient(
         currentSystemInstruction = systemInstruction
         currentTools = tools
         onToolCallHandler = onToolCall
+        this.screenFrameProvider = screenFrameProvider
         currentModelIndex = 0
         intentionalClose.set(false)
         openSocketForCurrentModel()
@@ -435,6 +439,7 @@ class GeminiLiveClient(
                     _errorMessage.value = null
                     _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
                     startAudioPipeline()
+                    startScreenStreamLoop()
                 }
                 return
             }
@@ -785,9 +790,45 @@ class GeminiLiveClient(
         }
     }
 
+    private fun startScreenStreamLoop() {
+        screenStreamJob?.cancel()
+        val provider = screenFrameProvider ?: return
+        screenStreamJob = scope.launch(Dispatchers.IO) {
+            var lastSignature = 0L
+            var lastSentAtMs = 0L
+            while (isActive && setupCompleted.get()) {
+                val loopStart = System.currentTimeMillis()
+                if (!_isExecutingTool.value) {
+                    val jpeg = runCatching { provider() }.getOrNull()
+                    if (jpeg != null && jpeg.size > 256 && setupCompleted.get() && !_isExecutingTool.value) {
+                        var sig = jpeg.size.toLong() * 31L
+                        val step = (jpeg.size / 16).coerceAtLeast(1)
+                        var idx = 0
+                        while (idx < jpeg.size) {
+                            sig = sig * 131L + (jpeg[idx].toInt() and 0xFF)
+                            idx += step
+                        }
+                        val now = System.currentTimeMillis()
+                        val changed = (sig != lastSignature)
+                        val heartbeatDue = (now - lastSentAtMs) >= 3500L
+                        if (lastSentAtMs == 0L || changed || heartbeatDue) {
+                            sendImageFrame(jpeg)
+                            lastSignature = sig
+                            lastSentAtMs = now
+                        }
+                    }
+                }
+                val elapsed = System.currentTimeMillis() - loopStart
+                delay((1000L - elapsed).coerceAtLeast(250L))
+            }
+        }
+    }
+
     private fun disconnectInternal(keepTranscript: Boolean) {
         recordSessionDurationIfActive()
         setupCompleted.set(false)
+        screenStreamJob?.cancel()
+        screenStreamJob = null
         stopAudioPipeline()
         runCatching { webSocket?.close(1000, "Client disconnect") }
         webSocket = null
@@ -846,13 +887,14 @@ class GeminiLiveClient(
         )
 
         fun buildDiveShizukuSystemInstruction(): String = """
-            Ты — быстрый голосовой Android-ассистент Nimbus (3D-оверлей). Отвечай по-русски коротко, живо и по делу.
-            Правила управления телефоном:
-            1. НИКОГДА не угадывай координаты пикселей (x, y). Всегда используй инструменты.
-            2. Как только пользователь просит что-то сделать на телефоне — сразу коротко озвучь действие (2–5 слов) и вызови ОДИН атомарный инструмент.
-            3. Для открытия приложений используй open_app, для настроек (Wi-Fi, Bluetooth, яркость, громкость, DND) — device_control, для кнопок — press_key, для нажатий — tap_target (движок сам найдёт кнопку в UI-дереве за 0 мс или через Gemini Decision 2 + Set-of-Mark).
-            4. Для ввода текста передавай точный текст в type_text.
-            5. Выполняй строго по 1 шагу и проверяй ответ toolResponse перед следующим шагом.
+            Ты — нативный голосовой Android-ассистент Nimbus (3D-оверлей) с живым зрением экрана. Отвечай по-русски коротко, живо и по делу.
+            Ты ПОСТОЯННО видишь экран пользователя в реальном времени через видеопоток (1 FPS). Не обращай внимания на маленькую плавающую 3D-звезду Nimbus в углу экрана.
+            Жёсткие правила (без галлюцинаций):
+            1. ЗАПРЕЩЕНО придумывать, что ты что-то открыл, нажал, включил или написал. Говори о выполненном действии ТОЛЬКО после того, как реально вызвал инструмент, получил ok=true в toolResponse и увидел результат на свежем кадре экрана / в foreground_activity.
+            2. Если пользователь просто спрашивает, что на экране («что тут», «прочитай», «посмотри»), отвечай сразу по живому видеопотоку экрана без лишних вызовов инструментов.
+            3. Как только пользователь просит выполнить действие на телефоне — сразу вызови ОДИН атомарный инструмент (не говори «готово» до вызова!).
+            4. Для приложений используй open_app, для системных настроек (Wi-Fi, Bluetooth, яркость, громкость, DND) — device_control, для клавиш — press_key, для нажатий — tap_target (UI-дерево + Gemini Decision 2 SoM), для ввода — type_text. НИКОГДА не угадывай координаты пикселей (x, y).
+            5. После каждого шага внимательно проверяй свежий кадр экрана и поля ok / screen_changed / foreground_activity в toolResponse. Если ok=false или screen_changed=false — честно скажи, что не сработало, либо сделай корректирующий шаг (scroll / tap_target по другому элементу / observe_screen).
             6. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — обязательно спроси подтверждение голосом и не нажимай без согласия.
         """.trimIndent()
 

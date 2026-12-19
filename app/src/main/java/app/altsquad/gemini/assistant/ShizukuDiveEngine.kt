@@ -36,6 +36,7 @@ class ShizukuDiveEngine(
 ) {
     @Volatile
     private var lastNodes: List<UiNode> = emptyList()
+    private var lastScreenSignature: String = ""
 
     suspend fun executeToolCall(
         name: String,
@@ -105,9 +106,12 @@ class ShizukuDiveEngine(
             )
         }
 
-        shizukuBridge.runShell(cmd, timeoutSeconds = 6L)
+        val res = shizukuBridge.runShell(cmd, timeoutSeconds = 6L)
         delay(550)
-        return verifiedScreenOutcome("Открыто: $appName")
+        return verifiedScreenOutcome(
+            actionSummary = if (res.isSuccess) "Открыто: $appName" else "Ошибка запуска: $appName",
+            shellOk = res.isSuccess
+        )
     }
 
     private suspend fun handleDeviceControl(args: JsonObject): DiveStepOutcome {
@@ -370,22 +374,33 @@ class ShizukuDiveEngine(
 
     private suspend fun executeTapAndVerify(node: UiNode, reason: String): DiveStepOutcome {
         AiCursorController.showTap(node.centerX.toFloat(), node.centerY.toFloat())
-        shizukuBridge.runShell("input tap ${node.centerX} ${node.centerY}", timeoutSeconds = 4L)
+        val res = shizukuBridge.runShell("input tap ${node.centerX} ${node.centerY}", timeoutSeconds = 4L)
         delay(300)
-        return verifiedScreenOutcome("Нажато ${node.displayTag()} ($reason)")
+        return verifiedScreenOutcome(
+            actionSummary = if (res.isSuccess) "Нажато ${node.displayTag()} ($reason)" else "Ошибка нажатия ${node.displayTag()}",
+            shellOk = res.isSuccess
+        )
     }
 
-    private suspend fun verifiedScreenOutcome(actionSummary: String): DiveStepOutcome {
-        val fg = shizukuBridge.getForegroundActivity()
+    private suspend fun verifiedScreenOutcome(actionSummary: String, shellOk: Boolean = true): DiveStepOutcome {
+        val fg = shizukuBridge.getForegroundActivity().orEmpty()
         val nodes = shizukuBridge.dumpUiNodes(maxItems = 45)
         lastNodes = nodes
+        val compact = formatCompactNodes(nodes, 25)
+        val newSig = "$fg|${compact.take(240)}"
+        val screenChanged = lastScreenSignature.isEmpty() || (newSig != lastScreenSignature)
+        lastScreenSignature = newSig
+        val freshFrame = shizukuBridge.captureScreenJpeg(maxWidth = 540, quality = 60)
         return DiveStepOutcome(
             toolResponse = buildJsonObject {
-                put("ok", true)
+                put("ok", shellOk)
                 put("action", actionSummary)
-                put("foreground_activity", fg.orEmpty())
-                put("elements", formatCompactNodes(nodes, 25))
+                put("foreground_activity", fg)
+                put("screen_changed", screenChanged)
+                put("fresh_frame_sent", freshFrame != null)
+                put("elements", compact)
             },
+            somFrameToStream = freshFrame,
             statusLabel = actionSummary
         )
     }

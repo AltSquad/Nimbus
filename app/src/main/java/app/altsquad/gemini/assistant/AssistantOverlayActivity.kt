@@ -767,6 +767,9 @@ fun AssistantOverlayContent(
                         response = outcome.toolResponse,
                         imageFrameJpeg = outcome.somFrameToStream
                     )
+                },
+                screenFrameProvider = {
+                    shizukuBridge.captureScreenJpeg(maxWidth = 512, quality = 55)
                 }
             )
             true
