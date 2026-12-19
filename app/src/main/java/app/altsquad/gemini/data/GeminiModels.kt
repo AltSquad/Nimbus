@@ -234,7 +234,9 @@ data class ChatMessage(
     val browserUrl: String? = null,
     val browserScreenshotUrl: String? = null,
     val approvalCommand: String? = null,
-    val elicitationGroup: ElicitationGroup? = null
+    val elicitationGroup: ElicitationGroup? = null,
+    val toolMode: Int? = null,
+    val toolOptionLabels: List<String> = emptyList()
 )
 
 @Serializable

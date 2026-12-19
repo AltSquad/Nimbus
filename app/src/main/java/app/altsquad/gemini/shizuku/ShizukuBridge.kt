@@ -5,6 +5,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -414,7 +416,8 @@ class ShizukuBridge(context: Context) {
     suspend fun runShellWithScreenRecord(
         command: String,
         timeoutSeconds: Long = 14L,
-        postSettleMs: Long? = null
+        postSettleMs: Long? = null,
+        captureVisualAfter: Boolean = true
     ): ShizukuRecordedResult = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) {
             return@withContext ShizukuRecordedResult(
@@ -426,31 +429,51 @@ class ShizukuBridge(context: Context) {
         }
         val lower = command.lowercase()
         val effectiveSettleMs = postSettleMs ?: when {
-            lower.contains("monkey ") || lower.contains("am start") -> 1400L
-            lower.contains("input ") -> 850L
-            else -> 250L
+            lower.contains("monkey ") || lower.contains("am start") -> 900L
+            lower.contains("input ") -> 450L
+            else -> 100L
         }
         // IMPORTANT: never redirect $command stdout/stderr directly to a FUSE/app_data file!
         // Piping through `</dev/null 2>&1 | cat` keeps stdout as shell:fifo_file (pipefs),
         // preventing SELinux Binder Failed transaction errors on input/pm/am/cmd.
-        val settleSec = (effectiveSettleMs.coerceIn(200L, 2500L) / 1000.0)
-        val wrapped = "( $command ) </dev/null 2>&1 | cat; sleep $settleSec"
+        val wrapped = if (captureVisualAfter && effectiveSettleMs >= 150L) {
+            val settleSec = (effectiveSettleMs.coerceIn(150L, 2000L) / 1000.0)
+            "( $command ) </dev/null 2>&1 | cat; sleep $settleSec"
+        } else {
+            "( $command ) </dev/null 2>&1 | cat"
+        }
         val res = runShell(wrapped, timeoutSeconds = timeoutSeconds)
         val textOut = res.getOrElse { err ->
             "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}"
         }.ifBlank { "(пустой вывод)" }
 
-        val afterShot = captureScreenJpeg(maxWidth = 720, quality = 72)
-        val uiSummary = dumpUiElementsSummary()
-        val fg = getForegroundActivity()
-        ShizukuRecordedResult(
-            output = textOut,
-            mediaBytes = afterShot,
-            mediaFileName = if (afterShot != null) "screen_after.jpg" else null,
-            mediaMimeType = if (afterShot != null) "image/jpeg" else null,
-            uiSummary = uiSummary,
-            foregroundActivity = fg
-        )
+        if (!captureVisualAfter) {
+            return@withContext ShizukuRecordedResult(
+                output = textOut,
+                mediaBytes = null,
+                mediaFileName = null,
+                mediaMimeType = null,
+                uiSummary = null,
+                foregroundActivity = null
+            )
+        }
+
+        coroutineScope {
+            val shotDeferred = async { captureScreenJpeg(maxWidth = 540, quality = 60) }
+            val uiDeferred = async { dumpUiElementsSummary() }
+            val fgDeferred = async { getForegroundActivity() }
+            val afterShot = shotDeferred.await()
+            val uiSummary = uiDeferred.await()
+            val fg = fgDeferred.await()
+            ShizukuRecordedResult(
+                output = textOut,
+                mediaBytes = afterShot,
+                mediaFileName = if (afterShot != null) "screen_after.jpg" else null,
+                mediaMimeType = if (afterShot != null) "image/jpeg" else null,
+                uiSummary = uiSummary,
+                foregroundActivity = fg
+            )
+        }
     }
 
     companion object {

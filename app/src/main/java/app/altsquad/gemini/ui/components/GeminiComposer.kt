@@ -627,8 +627,10 @@ fun GeminiComposer(
 
 
 
+        val supportsVisualStyles = selectedToolMode == 14 || selectedToolMode == 11
+        val isMusicTool = selectedToolMode == 21
         val showToolOptionsBar = !isGuestMode && selectedToolMode != null &&
-            (activeToolOptionGroups.isNotEmpty() || selectedToolMode == 14)
+            (activeToolOptionGroups.isNotEmpty() || supportsVisualStyles)
         AnimatedVisibility(
             visible = showToolOptionsBar,
             enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
@@ -721,7 +723,7 @@ fun GeminiComposer(
                         }
                     }
 
-                    if (selectedToolMode == 14) {
+                    if (supportsVisualStyles || isMusicTool) {
                         item(key = "image_styles_toggle") {
                             Surface(
                                 onClick = {
@@ -751,7 +753,7 @@ fun GeminiComposer(
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Text(
-                                        text = if (imageStyles.isNotEmpty()) "Стили (${imageStyles.size})" else "Стили",
+                                        text = if (supportsVisualStyles && imageStyles.isNotEmpty()) "Стили (${imageStyles.size})" else "Стили",
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                                         maxLines = 1
                                     )
@@ -762,11 +764,57 @@ fun GeminiComposer(
                 }
 
                 AnimatedVisibility(
-                    visible = selectedToolMode == 14 && showImageStyles,
+                    visible = (supportsVisualStyles || isMusicTool) && showImageStyles,
                     enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
                     exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
                 ) {
-                    if (isLoadingImageStyles && imageStyles.isEmpty()) {
+                    if (isMusicTool) {
+                        val genreGroup = activeToolOptionGroups.firstOrNull { it.groupId == 18 }
+                        val selectedGenreId = genreGroup?.let { selectedToolSubOptions[it.groupId] }
+                        val genreOpts = genreGroup?.options.orEmpty()
+                        if (genreOpts.isNotEmpty()) {
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                items(genreOpts, key = { it.id }) { opt ->
+                                    val isChosen = opt.id == selectedGenreId ||
+                                        (selectedGenreId == null && opt.isDefault)
+                                    Surface(
+                                        onClick = {
+                                            NimbusHaptics.tick(context)
+                                            if (genreGroup != null) {
+                                                onSelectToolSubOption(genreGroup.groupId, opt.id)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (isChosen) {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                        },
+                                        contentColor = if (isChosen) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        border = if (isChosen) {
+                                            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                                        } else null
+                                    ) {
+                                        Text(
+                                            text = opt.label,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = if (isChosen) FontWeight.SemiBold else FontWeight.Medium
+                                            ),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (isLoadingImageStyles && imageStyles.isEmpty()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

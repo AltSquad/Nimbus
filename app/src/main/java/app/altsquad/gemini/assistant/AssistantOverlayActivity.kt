@@ -172,6 +172,8 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -906,7 +908,7 @@ fun AssistantOverlayContent(
                 appendLine("4) Без объяснений, без воды, без [cite: ...].")
             } else {
                 appendLine("КОНТЕКСТ ЭКРАНА Shizuku (ADB shell). $visionLine$resLine$fgLine$uiLine")
-                appendLine("Используй скилл nimbus-shizuku-adb: выведи [[SHIZUKU:команда]] или [[GESTURE:...]] (для многошаговой задачи сначала [[PLAN: шаг 1 | шаг 2 ...]]). По одному UI-шагу за раз, точные физические X,Y, без [cite: ...].")
+                appendLine("Используй скилл nimbus-shizuku-adb: выведи [[SHIZUKU:команда]] или [[GESTURE:...]] (для сложной задачи [[PLAN: шаг 1 | шаг 2 ...]]). На одном экране можно объединять безопасные действия через && (например tap поля && sleep 0.25 && input text ... && input keyevent 66), но после запуска приложения делай паузу. Точные физические X,Y, без [cite: ...].")
             }
             appendLine("<<<END_NIMBUS_SHIZUKU>>>")
         }
@@ -983,6 +985,9 @@ fun AssistantOverlayContent(
                     return@launch
                 } + extraUploadedAttachments).toMutableList()
 
+                withContext(Dispatchers.IO) {
+                    runCatching { webClient.ensureModelsDiscovered() }
+                }
                 val shizukuReady = shizukuAiEnabled &&
                     shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY
                 val (analyzerModel, executorModel) = if (shizukuReady) {
@@ -997,16 +1002,27 @@ fun AssistantOverlayContent(
                     var hasScreenAttachment = uploadedAttachments.any {
                         it.second.endsWith(".jpg", true) || it.second.endsWith(".png", true)
                     }
-                    val liveScreenBytes = if (!hasScreenAttachment) {
-                        shizukuBridge.captureScreenJpeg(maxWidth = 720, quality = 72)
-                    } else null
-                    val screenRes = shizukuBridge.getScreenResolution()
-                    val fgActivity = shizukuBridge.getForegroundActivity()
-                    val uiSummary = shizukuBridge.dumpUiElementsSummary()
+                    var liveScreenBytes: ByteArray? = null
+                    var screenRes: Pair<Int, Int>? = null
+                    var fgActivity: String? = null
+                    var uiSummary: String? = null
+                    coroutineScope {
+                        val shotDef = async {
+                            if (!hasScreenAttachment) shizukuBridge.captureScreenJpeg(maxWidth = 540, quality = 60) else null
+                        }
+                        val resDef = async { shizukuBridge.getScreenResolution() }
+                        val fgDef = async { shizukuBridge.getForegroundActivity() }
+                        val uiDef = async { shizukuBridge.dumpUiElementsSummary() }
+                        liveScreenBytes = shotDef.await()
+                        screenRes = resDef.await()
+                        fgActivity = fgDef.await()
+                        uiSummary = uiDef.await()
+                    }
                     initialUiHash = (fgActivity.orEmpty() + "|" + uiSummary.orEmpty()).hashCode()
-                    if (liveScreenBytes != null) {
+                    val shotBytes = liveScreenBytes
+                    if (shotBytes != null) {
                         val uploadedScreen = withContext(Dispatchers.IO) {
-                            webClient.uploadFile(liveScreenBytes, "screen_now.jpg", "image/jpeg")
+                            webClient.uploadFile(shotBytes, "screen_now.jpg", "image/jpeg")
                         }.getOrNull()
                         if (uploadedScreen != null) {
                             uploadedAttachments += (uploadedScreen to "screen_now.jpg")
@@ -1029,59 +1045,85 @@ fun AssistantOverlayContent(
                     }
                 }
 
+                // Fast Flash/Helium by default for responsive overlay; escalate to Pro/Neon only if stuck
+                val useProEscalation = unchangedStreak >= 2
                 val selectedAgentModel = when {
                     !shizukuReady -> null
-                    isExecutorTurn -> executorModel
-                    else -> analyzerModel
+                    useProEscalation -> analyzerModel
+                    else -> executorModel
                 }
                 val useTempChatForStep = isExecutorTurn
                 val effectiveThinkingOverride = if (shizukuReady) webClient.resolveFastestThinkingLevel(selectedAgentModel) else null
 
                 var receivedText = false
                 var finalResponseText = ""
-                webClient.streamGenerate(
-                    prompt = effectivePrompt,
-                    cid = if (useTempChatForStep) null else sessionCid,
-                    rid = if (useTempChatForStep) null else sessionRid,
-                    rcid = if (useTempChatForStep) null else sessionRcid,
-                    model = selectedAgentModel,
-                    uploadedAttachments = uploadedAttachments,
-                    isTemporaryChat = useTempChatForStep,
-                    featureMode = selectedToolMode,
-                    thinkingLevelOverride = effectiveThinkingOverride,
-                    personalIntelligenceEnabled = personalAiEnabled
-                ).collect { chunk ->
-                    if (!useTempChatForStep) {
-                        if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
-                        if (!chunk.rid.isNullOrBlank()) sessionRid = chunk.rid
-                        if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
-                    }
+                suspend fun executeStream(freshChat: Boolean) {
+                    webClient.streamGenerate(
+                        prompt = effectivePrompt,
+                        cid = if (useTempChatForStep || freshChat) null else sessionCid,
+                        rid = if (useTempChatForStep || freshChat) null else sessionRid,
+                        rcid = if (useTempChatForStep || freshChat) null else sessionRcid,
+                        model = selectedAgentModel,
+                        uploadedAttachments = uploadedAttachments,
+                        isTemporaryChat = useTempChatForStep,
+                        featureMode = selectedToolMode,
+                        thinkingLevelOverride = effectiveThinkingOverride,
+                        personalIntelligenceEnabled = personalAiEnabled
+                    ).collect { chunk ->
+                        if (!useTempChatForStep) {
+                            if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
+                            if (!chunk.rid.isNullOrBlank()) sessionRid = chunk.rid
+                            if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
+                        }
 
-                    if (chunk.text.isNotEmpty()) {
-                        finalResponseText = chunk.text
-                        if (!receivedText) {
-                            receivedText = true
-                            NimbusHaptics.tap(context)
-                        } else if (!chunk.isComplete) {
-                            NimbusHaptics.streamTick(context)
+                        if (chunk.text.isNotEmpty()) {
+                            finalResponseText = chunk.text
+                            if (!receivedText) {
+                                receivedText = true
+                                NimbusHaptics.tap(context)
+                            } else if (!chunk.isComplete) {
+                                NimbusHaptics.streamTick(context)
+                            }
+                        }
+
+                        turns = turns.map { t ->
+                            if (t.id == turnId) {
+                                t.copy(
+                                    responseText = chunk.text.ifEmpty { t.responseText },
+                                    thoughts = chunk.thoughts?.takeIf { it.isNotEmpty() } ?: t.thoughts,
+                                    taskStatus = chunk.taskStatus ?: t.taskStatus,
+                                    taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else t.taskSteps,
+                                    isStreaming = !chunk.isComplete
+                                )
+                            } else t
                         }
                     }
+                }
 
-                    turns = turns.map { t ->
-                        if (t.id == turnId) {
-                            t.copy(
-                                responseText = chunk.text.ifEmpty { t.responseText },
-                                thoughts = chunk.thoughts?.takeIf { it.isNotEmpty() } ?: t.thoughts,
-                                taskStatus = chunk.taskStatus ?: t.taskStatus,
-                                taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else t.taskSteps,
-                                isStreaming = !chunk.isComplete
-                            )
-                        } else t
+                try {
+                    executeStream(freshChat = false)
+                } catch (e: app.altsquad.gemini.network.GeminiApiException) {
+                    if ((e.code == 1167 || e.code == 400) && sessionCid != null && !useTempChatForStep) {
+                        sessionCid = null
+                        sessionRid = null
+                        sessionRcid = null
+                        executeStream(freshChat = true)
+                    } else {
+                        throw e
                     }
                 }
 
                 turns = turns.map { t ->
-                    if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
+                    if (t.id == turnId) {
+                        if (finalResponseText.isBlank() && t.errorMessage == null) {
+                            t.copy(
+                                isStreaming = false,
+                                errorMessage = "Пустой ответ от Gemini. Попробуйте повторить запрос."
+                            )
+                        } else if (t.isStreaming) {
+                            t.copy(isStreaming = false)
+                        } else t
+                    } else t
                 }
 
                 if (finalResponseText.isNotBlank()) {
@@ -1259,7 +1301,7 @@ fun AssistantOverlayContent(
                                 } else {
                                     AiCursorController.triggerFromShellCommand(combinedCmd)
                                 }
-                                val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 15L)
+                                val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 15L, captureVisualAfter = needsUiPassThrough)
                                 val outText = recorded.output.take(3000)
                                 val newUiHash = (recorded.foregroundActivity.orEmpty() + "|" + recorded.uiSummary.orEmpty()).hashCode()
                                 val uiUnchanged = needsUiPassThrough && initialUiHash != null && newUiHash == initialUiHash
@@ -1462,7 +1504,7 @@ fun AssistantOverlayContent(
                 }
                 var receivedText = false
                 var finalResponseText = ""
-                val audioAnalyzerModel = if (shizukuReady) webClient.resolveShizukuAgentModels().first else null
+                val audioAnalyzerModel = if (shizukuReady) { withContext(Dispatchers.IO) { runCatching { webClient.ensureModelsDiscovered() } }; webClient.resolveShizukuAgentModels().second } else null
                 webClient.streamGenerate(
                     prompt = audioPromptText,
                     cid = sessionCid,
@@ -1551,7 +1593,7 @@ fun AssistantOverlayContent(
                             } else {
                                 AiCursorController.triggerFromShellCommand(combinedCmd)
                             }
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 15L)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 15L, captureVisualAfter = needsUiPassThrough)
                             val outText = recorded.output.take(3000)
                             val newUiHash = (recorded.foregroundActivity.orEmpty() + "|" + recorded.uiSummary.orEmpty()).hashCode()
                             val uiUnchanged = needsUiPassThrough && initialAudioUiHash != null && newUiHash == initialAudioUiHash

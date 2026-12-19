@@ -1042,7 +1042,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             }
             state.copy(selectedToolMode = mode, selectedToolOptions = updatedSelected)
         }
-        if (mode == 14 && !_uiState.value.isGuestMode && _uiState.value.imageStyles.isEmpty() && !_uiState.value.isLoadingImageStyles) {
+        if ((mode == 14 || mode == 11) && !_uiState.value.isGuestMode && _uiState.value.imageStyles.isEmpty() && !_uiState.value.isLoadingImageStyles) {
             loadImageStyles()
         }
     }
@@ -2216,13 +2216,36 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val stateIsTaskMode = _uiState.value.isTaskMode
         val isTemp = if (stateIsTaskMode) false else _uiState.value.isTemporaryChat
 
+        val activeFeatureMode = stateSnapshot.selectedToolMode
+        val resolvedToolOptionLabels = buildList {
+            if (activeFeatureMode != null) {
+                val groups = stateSnapshot.toolOptionGroups[activeFeatureMode].orEmpty()
+                val chosenMap = stateSnapshot.selectedToolOptions[activeFeatureMode].orEmpty()
+                for (g in groups) {
+                    val chosenId = chosenMap[g.groupId]
+                    val opt = g.options.firstOrNull { it.id == chosenId }
+                        ?: g.options.firstOrNull { it.isDefault }
+                    if (opt != null && !opt.label.equals("Свой", ignoreCase = true)) {
+                        add(opt.label)
+                    }
+                }
+                if (activeFeatureMode == 14 || activeFeatureMode == 11) {
+                    val matchedStyles = stateSnapshot.imageStyles.filter { st ->
+                        prompt.contains("@${st.handle}", ignoreCase = true)
+                    }
+                    matchedStyles.take(2).forEach { add(it.name) }
+                }
+            }
+        }
         val userMessage = ChatMessage(
             id = userMessageId,
             isUser = true,
             text = prompt,
             attachments = attachments,
             timestamp = now,
-            quotedText = quotedText
+            quotedText = quotedText,
+            toolMode = activeFeatureMode,
+            toolOptionLabels = resolvedToolOptionLabels
         )
         val placeholderAssistant = ChatMessage(
             id = assistantMessageId,
