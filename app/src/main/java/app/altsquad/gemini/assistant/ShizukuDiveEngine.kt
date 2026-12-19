@@ -1,6 +1,7 @@
 package app.altsquad.gemini.assistant
 
 import android.content.Context
+import android.graphics.Rect
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -38,8 +39,10 @@ class ShizukuDiveEngine(
     private val shizukuBridge: ShizukuBridge,
     private val decisionClient: GeminiDecisionClient,
     private val apiKeyProvider: () -> String,
-    private val onHideOverlayForCapture: suspend (Boolean) -> Unit
+    private val onHideOverlayForCapture: suspend (Boolean) -> Unit,
+    private val conversationContextProvider: () -> String = { "" }
 ) {
+    private val recentSteps = ArrayDeque<String>(8)
     @Volatile
     private var lastNodes: List<UiNode> = emptyList()
 
@@ -583,25 +586,30 @@ class ShizukuDiveEngine(
             }
         }
 
-        // 2. Tier 1: 0 ms exact/fuzzy UI-tree match
+        val apiKey = apiKeyProvider().trim()
+        val ctxSummary = buildDecisionContext()
+
+        // 2. Tier 1: 0 ms UNAMBIGUOUS UI-tree match (if multiple similar buttons exist, let Decision 2 disambiguate!)
         if (target.isNotEmpty()) {
-            val directMatch = findBestTreeMatch(nodes, target)
+            val directMatch = findUnambiguousTreeMatch(nodes, target)
             if (directMatch != null) {
                 return executeTapAndVerify(directMatch, "L1 tree: ${directMatch.label.ifEmpty { directMatch.resourceId }}")
             }
         }
 
-        // 3. Tier 2: Set-of-Mark (SoM) 540px screenshot + Gemini Decision 2 (~150 ms, 0 output tokens)
-        val apiKey = apiKeyProvider().trim()
+        // 3. Tier 2: Crisp 720px Set-of-Mark + Gemini Decision 2 WITH full conversation & action context
+        var shouldTryVisualGrid = nodes.isEmpty()
+        var tier2SomBytes: ByteArray? = null
         if (apiKey.isNotEmpty() && nodes.isNotEmpty()) {
             val fg = shizukuBridge.getForegroundActivity()
-            val somBytes = captureSoMWithSelfExclusion(nodes)
+            tier2SomBytes = shizukuBridge.captureFastScreenJpeg(maxWidth = 720, quality = 70, overlayNodes = nodes.take(45))
             val decision = decisionClient.decideSoMStep(
                 apiKey = apiKey,
                 goal = target.ifEmpty { "Tap target element" },
-                somJpegBytes = somBytes,
-                nodes = nodes,
-                foregroundActivity = fg
+                somJpegBytes = tier2SomBytes,
+                nodes = nodes.take(45),
+                foregroundActivity = fg,
+                contextSummary = ctxSummary
             ).getOrNull()
 
             if (decision != null) {
@@ -611,30 +619,30 @@ class ShizukuDiveEngine(
                 when (decision.nextAction) {
                     "tap_mark" -> {
                         val picked = decision.targetMarkId?.let { id -> nodes.firstOrNull { it.markId == id } }
-                        if (picked != null && decision.targetMarkConfidence >= 0.40) {
+                        if (picked != null && decision.targetMarkConfidence >= 0.35) {
                             return executeTapAndVerify(
                                 picked,
                                 "Decision 2 (${decision.latencyMs} мс) -> [${picked.markId}]"
                             )
+                        } else {
+                            shouldTryVisualGrid = true
                         }
                     }
+                    "tap_visual" -> shouldTryVisualGrid = true
                     "scroll_down" -> return handleScroll(buildJsonObject { put("direction", "DOWN") })
                     "scroll_up" -> return handleScroll(buildJsonObject { put("direction", "UP") })
                     "back" -> return handlePressKey(buildJsonObject { put("key", "BACK") })
-                    "stuck" -> {
-                        return DiveStepOutcome(
-                            toolResponse = buildJsonObject {
-                                put("ok", false)
-                                put("decision_latency_ms", decision.latencyMs)
-                                put("message", "Decision 2 не уверен, куда нажать (confidence=${"%.2f".format(decision.targetMarkConfidence)}). Посмотри SoM-экран или уточни у пользователя.")
-                                put("elements", formatCompactNodes(nodes, 30))
-                            },
-                            somFrameToStream = somBytes,
-                            statusLabel = "Уточнение экрана"
-                        )
-                    }
+                    "stuck" -> shouldTryVisualGrid = true
                 }
+            } else {
+                shouldTryVisualGrid = true
             }
+        }
+
+        // 4. Tier 3: 2-stage coarse-to-fine Decision 2 Visual Grid (4x4 -> crop -> 3x3) for icons, games, maps, WebView
+        if (shouldTryVisualGrid && apiKey.isNotEmpty() && target.isNotEmpty()) {
+            val gridOutcome = executeTwoStageDecisionGridTap(apiKey, target, ctxSummary)
+            if (gridOutcome != null) return gridOutcome
         }
 
         // Fallback: return compact numbered list + SoM frame so Live can inspect if needed
@@ -731,6 +739,7 @@ class ShizukuDiveEngine(
         val newSig = "$fg|${compact.take(240)}"
         val screenChanged = lastScreenSignature.isEmpty() || (newSig != lastScreenSignature)
         lastScreenSignature = newSig
+        recordStep("$actionSummary (screen_changed=$screenChanged, fg=${fg.substringAfterLast('/')})")
         val freshFrame = shizukuBridge.captureFastScreenJpeg(maxWidth = 512, quality = 56, overlayNodes = nodes.take(35))
         return DiveStepOutcome(
             toolResponse = buildJsonObject {
@@ -876,6 +885,129 @@ class ShizukuDiveEngine(
             val nx = ((n.centerX * 1000) / w.coerceAtLeast(1)).coerceIn(0, 1000)
             val ny = ((n.centerY * 1000) / h.coerceAtLeast(1)).coerceIn(0, 1000)
             "[${n.markId}] ${n.displayTag()}@($nx,$ny)"
+        }
+    }
+
+    private fun recordStep(entry: String) {
+        synchronized(recentSteps) {
+            if (recentSteps.size >= 6) recentSteps.removeFirst()
+            recentSteps.addLast(entry)
+        }
+    }
+
+    private fun buildDecisionContext(): String {
+        val convo = runCatching { conversationContextProvider().trim() }.getOrDefault("")
+        val steps = synchronized(recentSteps) { recentSteps.toList() }
+        return buildString {
+            if (convo.isNotEmpty()) {
+                appendLine(convo.takeLast(700))
+            }
+            if (steps.isNotEmpty()) {
+                appendLine("Already executed steps:")
+                steps.forEachIndexed { idx, s -> appendLine("${idx + 1}. $s") }
+            }
+        }.trim()
+    }
+
+    private fun findUnambiguousTreeMatch(nodes: List<UiNode>, query: String): UiNode? {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return null
+        val exactClickable = nodes.filter { (it.clickable || it.editable) && it.label.equals(q, ignoreCase = true) }
+        if (exactClickable.size == 1) return exactClickable.first()
+        if (exactClickable.size > 1) return null // Ambiguous -> let Decision 2 disambiguate visually!
+
+        val exactAny = nodes.filter { it.label.equals(q, ignoreCase = true) }
+        if (exactAny.size == 1) return exactAny.first()
+        if (exactAny.size > 1) return null
+
+        // Single clear startsWith/contains match among clickable nodes
+        val partialClickable = nodes.filter {
+            (it.clickable || it.editable) &&
+                (it.label.lowercase().contains(q) || it.resourceId.lowercase().contains(q))
+        }
+        if (partialClickable.size == 1) return partialClickable.first()
+        return null
+    }
+
+    private suspend fun executeTwoStageDecisionGridTap(
+        apiKey: String,
+        target: String,
+        contextSummary: String
+    ): DiveStepOutcome? {
+        val captured = shizukuBridge.captureFastBitmap(maxWidth = 720) ?: return null
+        val bmp = captured.first
+        val (origW, origH) = captured.second
+        try {
+            // Stage 1: 4x4 coarse grid (A1..D4)
+            val cols1 = 4
+            val rows1 = 4
+            val labels1 = listOf(
+                "A1", "A2", "A3", "A4",
+                "B1", "B2", "B3", "B4",
+                "C1", "C2", "C3", "C4",
+                "D1", "D2", "D3", "D4"
+            )
+            val fullRect = Rect(0, 0, bmp.width, bmp.height)
+            val grid1Jpeg = shizukuBridge.renderGridCropJpeg(bmp, fullRect, cols1, rows1, labels1, maxWidth = 640, quality = 70)
+                ?: return null
+            val d1 = decisionClient.decideGridCell(
+                apiKey = apiKey,
+                goal = target,
+                contextSummary = contextSummary,
+                gridJpegBytes = grid1Jpeg,
+                cellLabels = labels1,
+                stageDescription = "Stage 1 coarse 4x4 full screen (A1 top-left to D4 bottom-right)"
+            ).getOrNull() ?: return null
+            val idx1 = d1.cellLabel?.let { labels1.indexOf(it) } ?: -1
+            if (idx1 < 0 || d1.confidence < 0.25) return null
+
+            val r1 = idx1 / cols1
+            val c1 = idx1 % cols1
+            // Expand crop slightly (+15%) so targets near cell borders aren't clipped
+            val cellW1 = bmp.width.toFloat() / cols1
+            val cellH1 = bmp.height.toFloat() / rows1
+            val padX = (cellW1 * 0.15f).toInt()
+            val padY = (cellH1 * 0.15f).toInt()
+            val cropLeft = (c1 * cellW1 - padX).toInt().coerceIn(0, bmp.width - 4)
+            val cropTop = (r1 * cellH1 - padY).toInt().coerceIn(0, bmp.height - 4)
+            val cropRight = ((c1 + 1) * cellW1 + padX).toInt().coerceIn(cropLeft + 4, bmp.width)
+            val cropBottom = ((r1 + 1) * cellH1 + padY).toInt().coerceIn(cropTop + 4, bmp.height)
+            val cropRect = Rect(cropLeft, cropTop, cropRight, cropBottom)
+
+            // Stage 2: 3x3 fine grid (1..9) on zoomed cell
+            val cols2 = 3
+            val rows2 = 3
+            val labels2 = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9")
+            val grid2Jpeg = shizukuBridge.renderGridCropJpeg(bmp, cropRect, cols2, rows2, labels2, maxWidth = 540, quality = 75)
+                ?: return null
+            val d2 = decisionClient.decideGridCell(
+                apiKey = apiKey,
+                goal = target,
+                contextSummary = contextSummary,
+                gridJpegBytes = grid2Jpeg,
+                cellLabels = labels2,
+                stageDescription = "Stage 2 zoomed 3x3 fine grid inside cell ${d1.cellLabel}"
+            ).getOrNull() ?: return null
+            val idx2 = d2.cellLabel?.let { labels2.indexOf(it) } ?: -1
+            if (idx2 < 0) return null
+
+            val r2 = idx2 / cols2
+            val c2 = idx2 % cols2
+            val bmpX = cropRect.left + (c2 + 0.5f) * (cropRect.width().toFloat() / cols2)
+            val bmpY = cropRect.top + (r2 + 0.5f) * (cropRect.height().toFloat() / rows2)
+            val px = ((bmpX / bmp.width.toFloat()) * origW).toInt().coerceIn(1, origW - 1)
+            val py = ((bmpY / bmp.height.toFloat()) * origH).toInt().coerceIn(1, origH - 1)
+
+            AiCursorController.showTap(px.toFloat(), py.toFloat())
+            val res = shizukuBridge.runShell("input tap $px $py", timeoutSeconds = 4L)
+            delay(260)
+            val totalMs = d1.latencyMs + d2.latencyMs
+            return verifiedScreenOutcome(
+                actionSummary = "Decision Grid (${totalMs} мс, ${d1.cellLabel}->${d2.cellLabel}): $target",
+                shellOk = res.isSuccess
+            )
+        } finally {
+            bmp.recycle()
         }
     }
 

@@ -3,6 +3,9 @@ package app.altsquad.gemini.shizuku
 import app.altsquad.gemini.assistant.NimbusAccessibilityService
 
 import android.content.Context
+import android.view.WindowManager
+import android.util.DisplayMetrics
+import android.os.Build
 import android.content.pm.PackageManager
 import android.content.Intent
 import android.graphics.Bitmap
@@ -10,6 +13,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -173,11 +177,23 @@ class ShizukuBridge(context: Context) {
     private var cachedScreenSize: Pair<Int, Int>? = null
 
     suspend fun getScreenResolution(): Pair<Int, Int>? = withContext(Dispatchers.IO) {
-        // Prefer live orientation-aware DisplayMetrics (adapts automatically to portrait & landscape)
+        // True physical display bounds WITH status/nav bars AND current rotation (portrait/landscape)
         runCatching {
-            val dm = appContext.resources.displayMetrics
-            if (dm.widthPixels >= 240 && dm.heightPixels >= 240) {
-                return@withContext (dm.widthPixels to dm.heightPixels)
+            val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val b = wm.maximumWindowMetrics.bounds
+                    if (b.width() >= 240 && b.height() >= 240) {
+                        return@withContext (b.width() to b.height())
+                    }
+                } else {
+                    val dm = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    wm.defaultDisplay?.getRealMetrics(dm)
+                    if (dm.widthPixels >= 240 && dm.heightPixels >= 240) {
+                        return@withContext (dm.widthPixels to dm.heightPixels)
+                    }
+                }
             }
         }
         cachedScreenSize?.let { return@withContext it }
@@ -304,36 +320,173 @@ class ShizukuBridge(context: Context) {
         val targetH = bmp.height
         val scaleX = targetW.toFloat() / srcW.coerceAtLeast(1).toFloat()
         val scaleY = targetH.toFloat() / srcH.coerceAtLeast(1).toFloat()
+        val fontPx = if (targetW >= 640) 22f else 17f
+        val badgeH = fontPx + 6f
         val canvas = Canvas(bmp)
         val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.6f
-            color = Color.argb(175, 255, 69, 58)
+            strokeWidth = if (targetW >= 640) 2.4f else 1.8f
+            color = Color.argb(215, 255, 59, 48)
         }
         val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(225, 215, 38, 38)
+            color = Color.argb(245, 210, 24, 24)
+        }
+        val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f
+            color = Color.argb(235, 0, 0, 0)
         }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 13f
+            textSize = fontPx
             isFakeBoldText = true
             textAlign = Paint.Align.CENTER
         }
-        for (node in nodes.take(35)) {
+        for (node in nodes.take(45)) {
             val left = (node.x1 * scaleX).coerceIn(0f, targetW - 2f)
             val top = (node.y1 * scaleY).coerceIn(0f, targetH - 2f)
             val right = (node.x2 * scaleX).coerceIn(left + 2f, targetW.toFloat())
             val bottom = (node.y2 * scaleY).coerceIn(top + 2f, targetH.toFloat())
             canvas.drawRect(left, top, right, bottom, boxPaint)
             val label = node.markId.toString()
-            val badgeW = textPaint.measureText(label) + 8f
-            val badgeH = 16f
+            val badgeW = (textPaint.measureText(label) + 10f).coerceAtLeast(badgeH)
             val bx = left.coerceIn(0f, (targetW - badgeW).coerceAtLeast(0f))
             val by = top.coerceIn(0f, (targetH - badgeH).coerceAtLeast(0f))
-            canvas.drawRoundRect(RectF(bx, by, bx + badgeW, by + badgeH), 3.5f, 3.5f, badgeBgPaint)
-            canvas.drawText(label, bx + badgeW / 2f, by + badgeH - 3.5f, textPaint)
+            val r = RectF(bx, by, bx + badgeW, by + badgeH)
+            canvas.drawRoundRect(r, 4.5f, 4.5f, badgeBgPaint)
+            canvas.drawRoundRect(r, 4.5f, 4.5f, badgeBorderPaint)
+            canvas.drawText(label, bx + badgeW / 2f, by + badgeH - 5f, textPaint)
         }
+    }
+
+    /**
+     * Captures a fast Bitmap via raw `screencap` (fallback `screencap -p`) for multi-stage grid cropping.
+     * Returns Pair(Bitmap, Pair(origW, origH)). Caller must recycle the Bitmap.
+     */
+    suspend fun captureFastBitmap(maxWidth: Int = 720): Pair<Bitmap, Pair<Int, Int>>? = withContext(Dispatchers.IO) {
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val raw = runShellRawBytes("screencap", timeoutSeconds = 2L)
+        if (raw != null && raw.size > 64) {
+            fun readIntLE(off: Int): Int {
+                return (raw[off].toInt() and 0xFF) or
+                    ((raw[off + 1].toInt() and 0xFF) shl 8) or
+                    ((raw[off + 2].toInt() and 0xFF) shl 16) or
+                    ((raw[off + 3].toInt() and 0xFF) shl 24)
+            }
+            val w = readIntLE(0)
+            val h = readIntLE(4)
+            val fmt = readIntLE(8)
+            if (w in 240..4096 && h in 240..4096 && (fmt == 1 || fmt == 2)) {
+                val pixelBytes = w.toLong() * h.toLong() * 4L
+                val headerSize = (raw.size.toLong() - pixelBytes).toInt()
+                if (headerSize == 12 || headerSize == 16) {
+                    val targetW = if (maxWidth > 0 && w > maxWidth) maxWidth else w
+                    val targetH = ((h.toLong() * targetW.toLong()) / w.toLong()).toInt().coerceAtLeast(1)
+                    val pixels = IntArray(targetW * targetH)
+                    var outIdx = 0
+                    for (ty in 0 until targetH) {
+                        val sy = ((ty.toLong() * h.toLong()) / targetH.toLong()).toInt().coerceIn(0, h - 1)
+                        val rowBase = headerSize + sy * w * 4
+                        for (tx in 0 until targetW) {
+                            val sx = ((tx.toLong() * w.toLong()) / targetW.toLong()).toInt().coerceIn(0, w - 1)
+                            val pOff = rowBase + sx * 4
+                            val r = raw[pOff].toInt() and 0xFF
+                            val g = raw[pOff + 1].toInt() and 0xFF
+                            val b = raw[pOff + 2].toInt() and 0xFF
+                            pixels[outIdx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    }
+                    return@withContext (Bitmap.createBitmap(pixels, targetW, targetH, Bitmap.Config.ARGB_8888) to (w to h))
+                }
+            }
+        }
+        val rawPng = runShellRawBytes("screencap -p", timeoutSeconds = 5L) ?: return@withContext null
+        val full = BitmapFactory.decodeByteArray(rawPng, 0, rawPng.size) ?: return@withContext null
+        val origW = full.width
+        val origH = full.height
+        val targetW = if (maxWidth > 0 && origW > maxWidth) maxWidth else origW
+        val targetH = ((origH.toLong() * targetW.toLong()) / origW.toLong()).toInt().coerceAtLeast(1)
+        val scaled = if (targetW != origW) {
+            Bitmap.createScaledBitmap(full, targetW, targetH, true).also { full.recycle() }
+        } else full
+        scaled to (origW to origH)
+    }
+
+    /**
+     * Crops [cropRect] from [srcBmp], scales to [maxWidth], overlays a high-contrast [cols]x[rows] labeled grid,
+     * and encodes to JPEG for 2-stage coarse-to-fine Decision 2 visual grounding.
+     */
+    fun renderGridCropJpeg(
+        srcBmp: Bitmap,
+        cropRect: Rect,
+        cols: Int,
+        rows: Int,
+        labels: List<String>,
+        maxWidth: Int = 640,
+        quality: Int = 72
+    ): ByteArray? {
+        return runCatching {
+            val left = cropRect.left.coerceIn(0, srcBmp.width - 2)
+            val top = cropRect.top.coerceIn(0, srcBmp.height - 2)
+            val cw = cropRect.width().coerceIn(2, srcBmp.width - left)
+            val ch = cropRect.height().coerceIn(2, srcBmp.height - top)
+            val cropped = Bitmap.createBitmap(srcBmp, left, top, cw, ch)
+            val targetW = maxWidth.coerceAtLeast(320)
+            val targetH = ((ch.toLong() * targetW.toLong()) / cw.toLong()).toInt().coerceAtLeast(180)
+            val scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
+            if (scaled !== cropped) cropped.recycle()
+            val mutable = scaled.copy(Bitmap.Config.ARGB_8888, true)
+            scaled.recycle()
+
+            val canvas = Canvas(mutable)
+            val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.5f
+                color = Color.argb(220, 255, 214, 10)
+            }
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.argb(215, 0, 0, 0)
+            }
+            val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(255, 255, 230, 60)
+                textSize = 26f
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+
+            val cellW = targetW.toFloat() / cols
+            val cellH = targetH.toFloat() / rows
+            for (c in 1 until cols) {
+                canvas.drawLine(c * cellW, 0f, c * cellW, targetH.toFloat(), linePaint)
+            }
+            for (r in 1 until rows) {
+                canvas.drawLine(0f, r * cellH, targetW.toFloat(), r * cellH, linePaint)
+            }
+            var idx = 0
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val lbl = labels.getOrNull(idx++) ?: continue
+                    val cx = c * cellW + cellW / 2f
+                    val cy = r * cellH + cellH / 2f
+                    val pillW = (txtPaint.measureText(lbl) + 18f).coerceAtLeast(36f)
+                    val pillH = 34f
+                    canvas.drawRoundRect(
+                        RectF(cx - pillW / 2f, cy - pillH / 2f, cx + pillW / 2f, cy + pillH / 2f),
+                        8f,
+                        8f,
+                        bgPaint
+                    )
+                    canvas.drawText(lbl, cx, cy + 9f, txtPaint)
+                }
+            }
+
+            val out = ByteArrayOutputStream(32 * 1024)
+            mutable.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            mutable.recycle()
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
 
     suspend fun captureScreenJpeg(maxWidth: Int = 720, quality: Int = 72): ByteArray? = withContext(Dispatchers.IO) {

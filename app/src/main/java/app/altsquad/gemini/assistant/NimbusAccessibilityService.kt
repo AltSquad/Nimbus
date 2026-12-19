@@ -2,7 +2,10 @@ package app.altsquad.gemini.assistant
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import app.altsquad.gemini.shizuku.ShizukuBridge
@@ -49,11 +52,47 @@ class NimbusAccessibilityService : AccessibilityService() {
     fun getActiveUiNodes(maxItems: Int = 55): List<UiNode> {
         return runCatching {
             val root = rootInActiveWindow ?: return emptyList()
-            val dm = resources.displayMetrics
-            val screenW = dm.widthPixels.coerceAtLeast(240)
-            val screenH = dm.heightPixels.coerceAtLeast(240)
+            val (screenW, screenH) = run {
+                val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
+                if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val b = wm.maximumWindowMetrics.bounds
+                    b.width().coerceAtLeast(240) to b.height().coerceAtLeast(240)
+                } else {
+                    val dm = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    wm?.defaultDisplay?.getRealMetrics(dm)
+                    if (dm.widthPixels >= 240 && dm.heightPixels >= 240) {
+                        dm.widthPixels to dm.heightPixels
+                    } else {
+                        resources.displayMetrics.widthPixels.coerceAtLeast(240) to
+                            resources.displayMetrics.heightPixels.coerceAtLeast(240)
+                    }
+                }
+            }
             val raw = ArrayList<UiNode>(80)
             val rect = Rect()
+
+            fun collectDescendantLabel(parent: AccessibilityNodeInfo, maxDepth: Int = 4): String {
+                val parts = LinkedHashSet<String>()
+                fun dfs(n: AccessibilityNodeInfo?, d: Int) {
+                    if (n == null || d > maxDepth || parts.size >= 3) return
+                    val t = n.text?.toString()?.trim().orEmpty()
+                    val cd = n.contentDescription?.toString()?.trim().orEmpty()
+                    val v = (if (t.isNotEmpty()) t else cd).replace(Regex("\\s+"), " ")
+                    if (v.isNotEmpty()) parts.add(v.take(28))
+                    for (i in 0 until n.childCount) {
+                        if (parts.size >= 3) break
+                        val c = runCatching { n.getChild(i) }.getOrNull()
+                        if (c != null) dfs(c, d + 1)
+                    }
+                }
+                for (i in 0 until parent.childCount) {
+                    if (parts.size >= 3) break
+                    val c = runCatching { parent.getChild(i) }.getOrNull()
+                    if (c != null) dfs(c, 1)
+                }
+                return parts.joinToString(" · ").take(56)
+            }
 
             fun walk(node: AccessibilityNodeInfo?, depth: Int) {
                 if (node == null || depth > 28 || raw.size >= 180) return
@@ -68,7 +107,11 @@ class NimbusAccessibilityService : AccessibilityService() {
 
                 val text = node.text?.toString()?.trim().orEmpty()
                 val desc = node.contentDescription?.toString()?.trim().orEmpty()
-                val label = (if (text.isNotEmpty()) text else desc).replace(Regex("\\s+"), " ").take(48)
+                var label = (if (text.isNotEmpty()) text else desc).replace(Regex("\\s+"), " ").take(56)
+                val isClickableHere = node.isClickable || node.isLongClickable || node.isCheckable
+                if (label.isEmpty() && isClickableHere && node.childCount > 0) {
+                    label = collectDescendantLabel(node)
+                }
                 val resId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
                 val cls = node.className?.toString()?.substringAfterLast('.')?.trim().orEmpty()
                 val clickable = node.isClickable || node.isLongClickable || node.isCheckable

@@ -30,6 +30,12 @@ data class DiveDecisionResult(
     val latencyMs: Long
 )
 
+data class GridCellDecision(
+    val cellLabel: String?,
+    val confidence: Double,
+    val latencyMs: Long
+)
+
 /**
  * Ultra-fast client for Google AI Studio Decisions API (gemini-decision-2).
  * Evaluates Set-of-Mark screenshots + UI nodes in ~120-170 ms with 0 output tokens.
@@ -54,7 +60,8 @@ class GeminiDecisionClient(
         goal: String,
         somJpegBytes: ByteArray?,
         nodes: List<UiNode>,
-        foregroundActivity: String?
+        foregroundActivity: String?,
+        contextSummary: String = ""
     ): Result<DiveDecisionResult> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -63,7 +70,12 @@ class GeminiDecisionClient(
 
         val cappedNodes = nodes.take(60)
         val nodesText = buildString {
-            appendLine("Goal: $goal")
+            if (contextSummary.isNotBlank()) {
+                appendLine("Conversation & recent action context:")
+                appendLine(contextSummary.trim())
+                appendLine()
+            }
+            appendLine("Current target to tap: $goal")
             if (!foregroundActivity.isNullOrBlank()) {
                 appendLine("Foreground activity: $foregroundActivity")
             }
@@ -87,7 +99,7 @@ class GeminiDecisionClient(
                     put("type", "image")
                     put("data", b64)
                     put("mime_type", "image/jpeg")
-                    put("resolution", "low")
+                    put("resolution", "medium")
                 })
             }
         }
@@ -102,6 +114,7 @@ class GeminiDecisionClient(
                 put("instructions", "Choose the best single next action to achieve the goal.")
                 put("criteria", buildJsonObject {
                     put("tap_mark", "Tap one of the numbered [1]..[N] UI elements visible on the screen.")
+                    put("tap_visual", "The target is visually visible on screen (icon, game button, map, video control, custom widget) but NONE of the numbered [1]..[N] marks cover it.")
                     put("scroll_down", "The target element is likely further down; scroll down.")
                     put("scroll_up", "The target element is likely further up; scroll up.")
                     put("back", "Current screen is wrong or a popup blocks the goal; press Back.")
@@ -186,6 +199,95 @@ class GeminiDecisionClient(
                     targetMarkConfidence = markConf,
                     latencyMs = latency
                 )
+            }
+        }
+    }
+
+    suspend fun decideGridCell(
+        apiKey: String,
+        goal: String,
+        contextSummary: String,
+        gridJpegBytes: ByteArray,
+        cellLabels: List<String>,
+        stageDescription: String
+    ): Result<GridCellDecision> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty() || gridJpegBytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("API key or image is empty"))
+        }
+
+        val promptText = buildString {
+            if (contextSummary.isNotBlank()) {
+                appendLine("Conversation & recent action context:")
+                appendLine(contextSummary.trim())
+                appendLine()
+            }
+            appendLine("Target to tap: $goal")
+            appendLine("Grid stage: $stageDescription")
+            appendLine("Choose the single labeled grid cell whose region contains the center of the target element.")
+        }
+
+        val inputArray = buildJsonArray {
+            add(buildJsonObject {
+                put("type", "text")
+                put("text", promptText)
+            })
+            add(buildJsonObject {
+                put("type", "image")
+                put("data", Base64.encodeToString(gridJpegBytes, Base64.NO_WRAP))
+                put("mime_type", "image/jpeg")
+                put("resolution", "medium")
+            })
+        }
+
+        val questionsObj = buildJsonObject {
+            put("grid_cell", buildJsonObject {
+                put("type", "choice")
+                put("instructions", "Which labeled yellow grid cell contains the center of the target element?")
+                put("criteria", buildJsonObject {
+                    for (lbl in cellLabels) {
+                        put(lbl, "The target element center is inside cell $lbl.")
+                    }
+                    put("none", "The target element is not visible in this image.")
+                })
+            })
+        }
+
+        val bodyObj = buildJsonObject {
+            put("model", MODEL_ID)
+            put("input", inputArray)
+            put("questions", questionsObj)
+        }
+
+        val startMs = System.currentTimeMillis()
+        val request = Request.Builder()
+            .url(DECISIONS_ENDPOINT)
+            .header("x-goog-api-key", cleanKey)
+            .header("Content-Type", "application/json")
+            .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        runCatching {
+            okHttp.newCall(request).execute().use { resp ->
+                val latency = System.currentTimeMillis() - startMs
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("Decisions Grid HTTP ${resp.code}: ${rawBody.take(160)}")
+                }
+                appContext?.let { ctx ->
+                    LimitsAnalyticsStore.recordAiStudioDecisionCall(
+                        context = ctx,
+                        accountId = accountIdProvider(),
+                        latencyMs = latency,
+                        statusLabel = "Активен"
+                    )
+                }
+                val root = json.parseToJsonElement(rawBody).jsonObject
+                val answers = root["answers"]?.jsonObject ?: root
+                val cellObj = answers["grid_cell"]?.jsonObject
+                val chosen = cellObj?.get("choice")?.jsonPrimitive?.contentOrNull?.takeIf { it != "none" }
+                val conf = cellObj?.get("confidence")?.jsonPrimitive?.doubleOrNull ?: 0.0
+                GridCellDecision(cellLabel = chosen, confidence = conf, latencyMs = latency)
             }
         }
     }
