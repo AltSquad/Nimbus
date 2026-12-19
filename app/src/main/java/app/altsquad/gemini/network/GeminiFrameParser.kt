@@ -360,8 +360,19 @@ internal object GeminiFrameParser {
             null
         } else {
             rawCanvasArtifact?.takeUnless { art ->
+                val lowLang = art.language.lowercase()
+                val trimmedContent = art.content.trim()
+                val looksLikeShellOrToolLog = !hasImmersiveMarker && (
+                    trimmedContent.startsWith("set -e") ||
+                        trimmedContent.startsWith("#!/") ||
+                        trimmedContent.contains("git push ") ||
+                        trimmedContent.contains("curl -s") ||
+                        trimmedContent.contains("python3 - <<") ||
+                        (taskExtraction.steps.isNotEmpty() && lowLang in setOf("txt", "text", "plaintext", "md", "markdown"))
+                    )
                 art.title.startsWith("terminal_", ignoreCase = true) ||
-                    art.content.trim().matches(Regex("^[0-9a-fA-F]{7,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+                    looksLikeShellOrToolLog ||
+                    trimmedContent.matches(Regex("^[0-9a-fA-F]{7,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
             }
         }
 
@@ -1487,7 +1498,7 @@ internal object GeminiFrameParser {
             findImmersiveArtifactInJson(
                 element = richContent,
                 excludedTexts = excludedTexts,
-                allowMarkdownDocument = true
+                allowMarkdownDocument = hasImmersiveHint
             )?.let { return it }
         }
 
@@ -1497,7 +1508,7 @@ internal object GeminiFrameParser {
                 findImmersiveArtifactInJson(
                     element = candidate23,
                     excludedTexts = excludedTexts,
-                    allowMarkdownDocument = true
+                    allowMarkdownDocument = hasImmersiveHint
                 )?.let { return it }
             }
 

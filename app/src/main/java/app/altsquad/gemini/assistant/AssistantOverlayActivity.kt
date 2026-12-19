@@ -1458,641 +1458,53 @@ fun AssistantOverlayContent(
                 val errText = e.message?.takeIf { it.isNotBlank() }
                     ?: "Не удалось получить ответ. Проверь авторизацию в Nimbus."
                 if (isMinimizedToStar) {
-                    Toast.makeText(context, errText, Toast.LENGTH_SHORT).show()
-                }
-                turns = turns.map { t ->
-                    if (t.id == turnId) {
-                        t.copy(
-                            isStreaming = false,
-                            errorMessage = errText
-                        )
-                    } else t
-                }
-            }
-        }
-    }
-
-    val voiceController = remember(context) { VoiceInputController(context) }
-    val isListening by voiceController.isListening.collectAsState()
-    val partialTranscript by voiceController.partialText.collectAsState()
-    val rmsLevel by voiceController.rmsLevel.collectAsState()
-
-    fun submitAudioPrompt(audioFile: File, includeScreenshot: Boolean, speakReply: Boolean = true) {
-        activeStreamJob?.cancel()
-        showAttachSheet = false
-        attachScreenToNext = false
-        val shouldSpeak = speakReply
-        speakNextReply = shouldSpeak
-        ttsController.stop()
-        NimbusHaptics.send(context)
-
-        val turnId = System.currentTimeMillis()
-        turns = turns + OverlayTurn(
-            id = turnId,
-            userPrompt = "Голосовое сообщение",
-            attachedScreen = includeScreenshot,
-            attachedMediaCount = 1,
-            isStreaming = true
-        )
-
-        activeStreamJob = scope.launch {
-            try {
-                val baseAttachments = uploadOverlayAttachments(
-                    context = context,
-                    webClient = webClient,
-                    includeScreenshot = includeScreenshot,
-                    mediaUrisSnapshot = emptyList()
-                ).getOrDefault(emptyList()).toMutableList()
-
-                val audioBytes = withContext(Dispatchers.IO) {
-                    runCatching { audioFile.readBytes() }.getOrNull()
-                }
-                withContext(Dispatchers.IO) { runCatching { audioFile.delete() } }
-
-                if (audioBytes == null || audioBytes.isEmpty()) {
-                    turns = turns.map { t ->
-                        if (t.id == turnId) t.copy(isStreaming = false, errorMessage = "Пустая аудиозапись") else t
-                    }
-                    return@launch
-                }
-
-                val uploadedAudioUrl = withContext(Dispatchers.IO) {
-                    webClient.uploadFile(audioBytes, audioFile.name, "audio/mp4")
-                }.getOrElse { err ->
-                    val msg = err.message ?: "Не удалось отправить голос"
-                    if (isMinimizedToStar) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    turns = turns.map { t ->
-                        if (t.id == turnId) t.copy(isStreaming = false, errorMessage = msg) else t
-                    }
-                    return@launch
-                }
-
-                baseAttachments += (uploadedAudioUrl to audioFile.name)
-
-                val shizukuReady = shizukuAiEnabled &&
-                    shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY
-                var hasScreenAttachment = baseAttachments.any {
-                    it.second.endsWith(".jpg", true) || it.second.endsWith(".png", true)
-                }
-                var screenRes: Pair<Int, Int>? = null
-                var fgActivity: String? = null
-                var uiSummary: String? = null
-                var initialAudioUiHash: Int? = null
-                if (shizukuReady) {
-                    val liveScreenBytes = if (!hasScreenAttachment) {
-                        shizukuBridge.captureScreenJpeg(maxWidth = 720, quality = 72)
-                    } else null
-                    screenRes = shizukuBridge.getScreenResolution()
-                    fgActivity = shizukuBridge.getForegroundActivity()
-                    uiSummary = shizukuBridge.dumpUiElementsSummary()
-                    initialAudioUiHash = (fgActivity.orEmpty() + "|" + uiSummary.orEmpty()).hashCode()
-                    if (liveScreenBytes != null) {
-                        val uploadedScreen = withContext(Dispatchers.IO) {
-                            webClient.uploadFile(liveScreenBytes, "screen_now.jpg", "image/jpeg")
-                        }.getOrNull()
-                        if (uploadedScreen != null) {
-                            baseAttachments += (uploadedScreen to "screen_now.jpg")
-                            hasScreenAttachment = true
-                        }
-                    }
-                }
-
-                val audioPromptText = if (shizukuReady) {
-                    buildString {
-                        append("Прослушай голосовое сообщение и ответь кратко, естественно и по делу на том же языке.")
-                        appendLine()
-                        appendLine()
-                        append(buildShizukuRulesBlock(hasScreenAttachment, screenRes, fgActivity, uiSummary))
-                    }
-                } else {
-                    "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке (без тегов [cite: ...])."
-                }
-                var receivedText = false
-                var finalResponseText = ""
-                val audioAnalyzerModel = if (shizukuReady) { withContext(Dispatchers.IO) { runCatching { webClient.ensureModelsDiscovered() } }; webClient.resolveShizukuAgentModels().second } else null
-                webClient.streamGenerate(
-                    prompt = audioPromptText,
-                    cid = sessionCid,
-                    rid = sessionRid,
-                    rcid = sessionRcid,
-                    model = audioAnalyzerModel,
-                    uploadedAttachments = baseAttachments,
-                    isTemporaryChat = false,
-                    featureMode = selectedToolMode,
-                    thinkingLevelOverride = if (shizukuReady) webClient.resolveFastestThinkingLevel(audioAnalyzerModel) else null,
-                    personalIntelligenceEnabled = personalAiEnabled
-                ).collect { chunk ->
-                    if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
-                    if (!chunk.rid.isNullOrBlank()) sessionRid = chunk.rid
-                    if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
-
-                    if (chunk.text.isNotEmpty()) {
-                        finalResponseText = chunk.text
-                        if (!receivedText) {
-                            receivedText = true
-                            NimbusHaptics.tap(context)
-                        } else if (!chunk.isComplete) {
-                            NimbusHaptics.streamTick(context)
-                        }
-                    }
-
-                    turns = turns.map { t ->
-                        if (t.id == turnId) {
-                            t.copy(
-                                responseText = chunk.text.ifEmpty { t.responseText },
-                                thoughts = chunk.thoughts?.takeIf { it.isNotEmpty() } ?: t.thoughts,
-                                taskStatus = chunk.taskStatus ?: t.taskStatus,
-                                taskSteps = if (chunk.taskSteps.isNotEmpty()) chunk.taskSteps else t.taskSteps,
-                                isStreaming = !chunk.isComplete
-                            )
-                        } else t
-                    }
-                }
-
-                turns = turns.map { t ->
-                    if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
-                }
-
-                if (finalResponseText.isNotBlank()) {
-                    NimbusHaptics.responseComplete(context)
-                    val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
-                    val textNoCode = finalResponseText
-                        .replace(Regex("""```[\s\S]*?```"""), "")
-                        .replace(Regex("""`[^`\n]+`"""), "")
-                    val shizukuCmds = if (shizukuAiEnabled) {
-                        shizukuRegex.findAll(textNoCode)
-                            .map { it.groupValues[1].trim() }
-                            .filter { cmd ->
-                                cmd.isNotEmpty() &&
-                                    cmd != "..." &&
-                                    !cmd.equals("команда", ignoreCase = true) &&
-                                    !cmd.equals("command", ignoreCase = true)
-                            }
-                            .toList()
-                    } else emptyList()
-                    val audioPlan = parsePlanSteps(textNoCode)
-                    val audioGestureSpec = if (shizukuAiEnabled) parseGestureSpecs(textNoCode).firstOrNull() else null
-                    val audioGestureShell = audioGestureSpec?.let { shizukuBridge.buildGestureShellCommand(it) }
-                    val combinedCmd = when {
-                        !audioGestureShell.isNullOrBlank() -> audioGestureShell
-                        shizukuCmds.isNotEmpty() -> shizukuCmds.joinToString(" && ")
-                            .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
-                            .trim()
-                        else -> ""
-                    }
-                    if (combinedCmd.isNotEmpty()) {
-                        val displayAction = audioGestureSpec?.let { "GESTURE:$it" } ?: combinedCmd
-                        val remainingPlan = audioPlan.drop(1)
-                        val cleanReply = stripAgentTags(finalResponseText)
-                        turns = turns.map { t ->
-                            if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $displayAction" }, isStreaming = false) else t
-                        }
-                        scope.launch {
-                            val needsUiPassThrough = audioGestureSpec != null || isUiInteractionCommand(combinedCmd)
-                            if (needsUiPassThrough && !isMinimizedToStar) {
-                                isMinimizedToStar = true
-                                delay(240)
-                            }
-                            if (audioGestureSpec != null) {
-                                AiCursorController.triggerFromGestureSpec(audioGestureSpec)
-                            } else {
-                                AiCursorController.triggerFromShellCommand(combinedCmd)
-                            }
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 15L, captureVisualAfter = needsUiPassThrough)
-                            val outText = recorded.output.take(3000)
-                            val newUiHash = (recorded.foregroundActivity.orEmpty() + "|" + recorded.uiSummary.orEmpty()).hashCode()
-                            val uiUnchanged = needsUiPassThrough && initialAudioUiHash != null && newUiHash == initialAudioUiHash
-                            val curRes = shizukuBridge.getScreenResolution()
-                            val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
-                                withContext(Dispatchers.IO) {
-                                    webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
-                                }.getOrNull()?.let { url -> url to recorded.mediaFileName }
-                            } else null
-                            val nextPrompt = if (remainingPlan.isNotEmpty() && !uiUnchanged) {
-                                buildShizukuRulesBlock(
-                                    hasScreenAttachment = mediaPair != null,
-                                    screenRes = curRes,
-                                    foregroundActivity = recorded.foregroundActivity,
-                                    uiSummary = recorded.uiSummary,
-                                    isExecutorRole = true,
-                                    currentSubStep = remainingPlan.first(),
-                                    remainingPlan = remainingPlan.drop(1)
-                                )
-                            } else {
-                                buildString {
-                                    appendLine("[Вывод Shizuku ADB — шаг 1]")
-                                    appendLine("Команда: `$displayAction`")
-                                    if (!recorded.foregroundActivity.isNullOrBlank()) {
-                                        appendLine("Активное окно: ${recorded.foregroundActivity}")
-                                    }
-                                    curRes?.let { (w, h) ->
-                                        appendLine("Физическое разрешение: ${w}x${h} (используй только физические X,Y)")
-                                    }
-                                    appendLine("Результат:")
-                                    appendLine("```")
-                                    appendLine(outText)
-                                    appendLine("```")
-                                    if (!recorded.uiSummary.isNullOrBlank()) {
-                                        appendLine("Элементы экрана (точные физические X,Y): ${recorded.uiSummary}")
-                                    }
-                                    if (uiUnchanged) {
-                                        appendLine("[ВНИМАНИЕ: Экран/UI не изменился! НЕ повторяй ту же команду.]")
-                                    }
-                                    if (mediaPair != null) {
-                                        append("Проверь свежий скриншот. Если нужны ещё шаги — выведи [[PLAN:...]] и следующую команду [[SHIZUKU:...]] или [[GESTURE:...]]. Если готово — ответь кратко, без команд и тегов [cite: ...].")
-                                    } else {
-                                        append("Ответь кратко по реальному результату, без выдумок, команд и тегов [cite: ...].")
-                                    }
-                                }
-                            }
-                            submitInlinePrompt(
-                                rawPrompt = nextPrompt,
-                                includeScreenshot = false,
-                                mediaUrisSnapshot = emptyList(),
-                                speakReply = shouldSpeak,
-                                extraUploadedAttachments = listOfNotNull(mediaPair),
-                                shizukuStepCount = 1,
-                                previousCommands = listOf(displayAction),
-                                previousUiHash = newUiHash,
-                                unchangedStreak = if (uiUnchanged) 1 else 0,
-                                activePlanSteps = if (uiUnchanged) emptyList() else remainingPlan,
-                                originalUserGoal = "Голосовая команда пользователя"
-                            )
-                        }
-                    } else if (shouldSpeak) {
-                        speakNextReply = false
-                        val speakable = finalResponseText.replace(shizukuRegex, "").trim()
-                        if (speakable.isNotBlank()) {
-                            ttsController.speakWithGeminiOrLocal(
-                                speakable,
-                                preferredVoiceName = ttsVoiceName,
-                                languageTag = voiceLanguage,
-                                webClient = webClient
-                            )
-                        }
-                    }
-                }
-            } catch (ce: CancellationException) {
-                turns = turns.map { t ->
-                    if (t.id == turnId && t.isStreaming) t.copy(isStreaming = false) else t
-                }
-                throw ce
-            } catch (e: Throwable) {
-                NimbusHaptics.warning(context)
-                val errText = e.message?.takeIf { it.isNotBlank() }
-                    ?: "Не удалось обработать голос."
-                if (isMinimizedToStar) {
-                    Toast.makeText(context, errText, Toast.LENGTH_SHORT).show()
-                }
-                turns = turns.map { t ->
-                    if (t.id == turnId) t.copy(isStreaming = false, errorMessage = errText) else t
-                }
-            }
-        }
-    }
-
-    fun startOverlayVoice(speakReply: Boolean = false, forceDirectAudio: Boolean = false) {
-        ttsController.stop()
-        voiceController.startListening(
-            onFinalResult = { spoken ->
-                val trimmed = spoken.trim()
-                if (trimmed.isNotEmpty()) {
-                    NimbusHaptics.confirm(context)
-                    submitInlinePrompt(trimmed, attachScreenToNext, speakReply = speakReply)
-                }
+        OverlayMinimizedStarView(
+            liveClient = liveClient,
+            isLiveDiveActive = isLiveDiveActive,
+            isListening = isListening,
+            isAnyStreaming = isAnyStreaming,
+            isSpeaking = isSpeaking,
+            rmsLevel = rmsLevel,
+            hideOverlayForCapture = hideOverlayForCapture,
+            starOffsetX = starOffsetX,
+            starOffsetY = starOffsetY,
+            colorPrimary = colorPrimary,
+            colorTertiary = colorTertiary,
+            onStarOffsetDelta = { dx, dy ->
+                starOffsetX += dx
+                starOffsetY += dy
             },
-            onError = { err ->
-                if (err.isNotBlank()) {
-                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+            onMinimizedTouchBoundsChanged = onMinimizedTouchBoundsChanged,
+            onStartLiveDiveAgent = { startLiveDiveAgent() },
+            onStopListening = { voiceController.stopListening() },
+            onStopSpeaking = { ttsController.stop() },
+            onStartOverlayVoice = { startOverlayVoice(speakReply = true, forceDirectAudio = true) },
+            onRequestMicPermission = onRequestMicPermission,
+            onExpandFromStar = {
+                if (isLiveDiveActive) {
+                    liveClient.disconnect()
+                    isLiveDiveActive = false
                 }
+                onMinimizedTouchBoundsChanged(null)
+                isMinimizedToStar = false
             },
-            languageTag = voiceLanguage,
-            onAudioCaptured = { audioFile ->
-                NimbusHaptics.confirm(context)
-                submitAudioPrompt(audioFile, includeScreenshot = attachScreenToNext, speakReply = speakReply)
-            },
-            preferDirectAudio = forceDirectAudio || isMinimizedToStar
-        )
-    }
-
-    DisposableEffect(voiceController) {
-        onDispose { voiceController.destroy() }
-    }
-
-    LaunchedEffect(externalMicGrantPulse) {
-        if (externalMicGrantPulse) {
-            onConsumeMicGrantPulse()
-            if (isMinimizedToStar) {
-                if (!startLiveDiveAgent()) {
-                    startOverlayVoice(speakReply = true, forceDirectAudio = true)
+            onDismissFromStar = {
+                if (isLiveDiveActive) {
+                    liveClient.disconnect()
+                    isLiveDiveActive = false
                 }
-            } else {
-                startOverlayVoice(speakReply = false, forceDirectAudio = false)
+                voiceController.stopListening()
+                ttsController.stop()
+                activeStreamJob?.cancel()
+                activeStreamJob = null
+                onMinimizedTouchBoundsChanged(null)
+                isMinimizedToStar = false
+                starOffsetX = 0f
+                starOffsetY = 0f
+                AiCursorController.hide()
+                onDismiss()
             }
-        }
-    }
-
-    val voiceHaloTarget = if (isListening) (0.55f + (rmsLevel / 14f).coerceIn(0f, 0.30f)) else 0f
-    val voiceHaloAlpha by animateFloatAsState(
-        targetValue = voiceHaloTarget,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-        label = "voice_halo"
-    )
-    val effectiveBottomHalo = maxOf(entranceBottomHalo.value, voiceHaloAlpha)
-
-    val attachScrimAlpha by animateFloatAsState(
-        targetValue = if (showAttachSheet) 0.32f else 0f,
-        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
-        label = "attach_scrim"
-    )
-
-    val isDarkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val coreSurfaceColor = if (isDarkTheme) Color(0xFF000403) else MaterialTheme.colorScheme.surfaceContainerLowest
-    val sheenColor = MaterialTheme.colorScheme.primaryContainer
-    val colorPrimary = MaterialTheme.colorScheme.primary
-    val colorTertiary = MaterialTheme.colorScheme.tertiary
-    val colorSecondary = MaterialTheme.colorScheme.secondary
-
-    val dismissThresholdPx = with(density) { 88.dp.toPx() }
-    val expandHandoffThresholdPx = with(density) { 210.dp.toPx() }
-    val slideDistancePx = with(density) { 110.dp.toPx() }
-
-    val dragUpPx = (-dragOffsetPx.value).coerceAtLeast(0f)
-    val dragUpProgress = (dragUpPx / expandHandoffThresholdPx).coerceIn(0f, 1.35f)
-    val dragDownPx = dragOffsetPx.value.coerceAtLeast(0f)
-
-    val baseHorizontalMarginDp = if (turns.isNotEmpty()) 16f else 32f
-    val morphHorizontalMarginDp = (baseHorizontalMarginDp * (1f - (dragUpProgress - 0.55f).coerceIn(0f, 0.8f) * 0.7f)).coerceAtLeast(12f)
-    val morphExtraHeightDp = with(density) { (dragUpPx * 0.92f).toDp() }
-    val morphCornerRadiusDp = (40f - 12f * dragUpProgress.coerceIn(0f, 1f)).coerceAtLeast(24f)
-    val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
-
-    if (isMinimizedToStar) {
-        if (LocalOnBackPressedDispatcherOwner.current != null) {
-            BackHandler(enabled = true) {
-                // Do not close the floating 3D star on Back gesture; drag it onto the bottom X to dismiss
-            }
-        }
-
-        val touchInsetPx = with(density) { 10.dp.toPx() }
-        val dismissRadiusPx = with(density) { 82.dp.toPx() }
-        val liveConnState by liveClient.connectionState.collectAsState()
-        val liveInputLvl by liveClient.inputLevel.collectAsState()
-        val liveOutputLvl by liveClient.outputLevel.collectAsState()
-        val liveMuted by liveClient.isMuted.collectAsState()
-        val liveSpeaking by liveClient.isModelSpeaking.collectAsState()
-        val liveExecTool by liveClient.isExecutingTool.collectAsState()
-        val liveStatusText by liveClient.statusText.collectAsState()
-        val liveErrorMsg by liveClient.errorMessage.collectAsState()
-
-        LaunchedEffect(liveErrorMsg) {
-            val err = liveErrorMsg?.trim().orEmpty()
-            if (err.isNotEmpty() && isLiveDiveActive) {
-                runCatching { Toast.makeText(context.applicationContext, err, Toast.LENGTH_LONG).show() }
-            }
-        }
-
-        val starStateCode = if (isLiveDiveActive) {
-            when {
-                liveExecTool -> 2
-                liveSpeaking -> 3
-                liveConnState == LiveConnectionState.CONNECTED && !liveMuted -> 1
-                liveConnState == LiveConnectionState.CONNECTING -> 2
-                else -> 0
-            }
-        } else {
-            when {
-                isListening -> 1
-                isAnyStreaming -> 2
-                isSpeaking -> 3
-                else -> 0
-            }
-        }
-        val effectiveVoiceLevel = if (isLiveDiveActive) {
-            maxOf(liveInputLvl, liveOutputLvl) * 100f
-        } else {
-            rmsLevel
-        }
-
-        var isDraggingStar by remember { mutableStateOf(false) }
-        var isOverDismissTarget by remember { mutableStateOf(false) }
-        var starCenterInWindow by remember { mutableStateOf(Offset.Zero) }
-        var dismissCenterInWindow by remember { mutableStateOf(Offset.Zero) }
-
-        val dismissScale by animateFloatAsState(
-            targetValue = if (isOverDismissTarget) 1.22f else 1.0f,
-            animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
-            label = "dismissTargetScale"
         )
-        val dismissBgColor by animateColorAsState(
-            targetValue = if (isOverDismissTarget) {
-                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.96f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
-            },
-            animationSpec = tween(durationMillis = 160),
-            label = "dismissTargetBg"
-        )
-        val dismissIconColor by animateColorAsState(
-            targetValue = if (isOverDismissTarget) {
-                MaterialTheme.colorScheme.onErrorContainer
-            } else {
-                MaterialTheme.colorScheme.onSurface
-            },
-            animationSpec = tween(durationMillis = 160),
-            label = "dismissTargetFg"
-        )
-
-        Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (hideOverlayForCapture) 0f else 1f }) {
-            AnimatedVisibility(
-                visible = isDraggingStar,
-                enter = fadeIn(tween(150)) + scaleIn(
-                    initialScale = 0.7f,
-                    animationSpec = spring(dampingRatio = 0.76f, stiffness = 460f)
-                ) + slideInVertically(initialOffsetY = { it / 2 }),
-                exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.7f) + slideOutVertically(targetOffsetY = { it / 2 }),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(bottom = 28.dp)
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = dismissBgColor,
-                    shadowElevation = if (isOverDismissTarget) 10.dp else 6.dp,
-                    modifier = Modifier
-                        .size(64.dp)
-                        .graphicsLayer {
-                            scaleX = dismissScale
-                            scaleY = dismissScale
-                        }
-                        .onGloballyPositioned { coords ->
-                            val b = coords.boundsInWindow()
-                            dismissCenterInWindow = Offset(
-                                (b.left + b.right) * 0.5f,
-                                (b.top + b.bottom) * 0.5f
-                            )
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Закрыть",
-                            tint = dismissIconColor,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 8.dp, bottom = 92.dp)
-                    .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
-                    .size(144.dp)
-                    .onGloballyPositioned { coords ->
-                        val b = coords.boundsInWindow()
-                        val center = Offset((b.left + b.right) * 0.5f, (b.top + b.bottom) * 0.5f)
-                        starCenterInWindow = center
-                        if (isDraggingStar && dismissCenterInWindow != Offset.Zero) {
-                            val dist = hypot(
-                                center.x - dismissCenterInWindow.x,
-                                center.y - dismissCenterInWindow.y
-                            )
-                            val nowOver = dist <= dismissRadiusPx
-                            if (nowOver != isOverDismissTarget) {
-                                isOverDismissTarget = nowOver
-                                if (nowOver) NimbusHaptics.confirm(context)
-                            }
-                        }
-                        onMinimizedTouchBoundsChanged(
-                            android.graphics.Rect(
-                                (b.left + touchInsetPx).roundToInt().coerceAtLeast(0),
-                                (b.top + touchInsetPx).roundToInt().coerceAtLeast(0),
-                                (b.right - touchInsetPx).roundToInt().coerceAtLeast(1),
-                                (b.bottom - touchInsetPx).roundToInt().coerceAtLeast(1)
-                            )
-                        )
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Hero3DBadge(
-                    modifier = Modifier.fillMaxSize(),
-                    modelAssetPath = "models/gemini_star.binobj",
-                    isActiveSpin = starStateCode == 2,
-                    starState = starStateCode,
-                    voiceLevel = effectiveVoiceLevel,
-                    canvasScale = 1.90f,
-                    onTap = {
-                        if (isLiveDiveActive) {
-                            NimbusHaptics.tick(context)
-                            when {
-                                liveSpeaking -> liveClient.interruptModel()
-                                liveConnState == LiveConnectionState.CONNECTED -> liveClient.toggleMute()
-                                else -> startLiveDiveAgent()
-                            }
-                        } else {
-                            when {
-                                isListening -> voiceController.stopListening()
-                                isSpeaking -> ttsController.stop()
-                                else -> {
-                                    val granted = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO
-                                    ) == PackageManager.PERMISSION_GRANTED
-                                    if (granted) {
-                                        if (!startLiveDiveAgent()) {
-                                            startOverlayVoice(speakReply = true, forceDirectAudio = true)
-                                        }
-                                    } else if (onRequestMicPermission != null) {
-                                        onRequestMicPermission()
-                                    } else {
-                                        Toast.makeText(
-                                            context,
-                                            "Разреши доступ к микрофону в настройках Nimbus",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    onDoubleTap = {
-                        NimbusHaptics.confirm(context)
-                        if (isLiveDiveActive) {
-                            liveClient.disconnect()
-                            isLiveDiveActive = false
-                        }
-                        onMinimizedTouchBoundsChanged(null)
-                        isMinimizedToStar = false
-                    },
-                    onDragMove = { dx, dy ->
-                        starOffsetX += dx
-                        starOffsetY += dy
-                    },
-                    onDragStateChanged = { dragging ->
-                        if (dragging) {
-                            isDraggingStar = true
-                        } else {
-                            val shouldDismiss = isOverDismissTarget
-                            isDraggingStar = false
-                            isOverDismissTarget = false
-                            if (shouldDismiss) {
-                                NimbusHaptics.send(context)
-                                if (isLiveDiveActive) {
-                                    liveClient.disconnect()
-                                    isLiveDiveActive = false
-                                }
-                                voiceController.stopListening()
-                                ttsController.stop()
-                                activeStreamJob?.cancel()
-                                activeStreamJob = null
-                                onMinimizedTouchBoundsChanged(null)
-                                isMinimizedToStar = false
-                                starOffsetX = 0f
-                                starOffsetY = 0f
-                                AiCursorController.hide()
-                                onDismiss()
-                            }
-                        }
-                    }
-                )
-                if (isLiveDiveActive && !isDraggingStar) {
-                    val pillText = liveErrorMsg?.take(38) ?: liveStatusText
-                    val isErr = liveConnState == LiveConnectionState.ERROR || !liveErrorMsg.isNullOrBlank()
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isErr) {
-                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
-                        },
-                        shadowElevation = 4.dp,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .offset(y = 14.dp)
-                    ) {
-                        Text(
-                            text = pillText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = if (isErr) {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
-            AiCursorOverlay(
-                primaryColor = colorPrimary,
-                secondaryColor = colorTertiary
-            )
-        }
         return
     }
 
@@ -2491,6 +1903,279 @@ fun AssistantOverlayContent(
                 NimbusHaptics.tap(context)
                 showAttachSheet = false
             }
+        )
+    }
+}
+
+
+@Composable
+private fun OverlayMinimizedStarView(
+    liveClient: GeminiLiveClient,
+    isLiveDiveActive: Boolean,
+    isListening: Boolean,
+    isAnyStreaming: Boolean,
+    isSpeaking: Boolean,
+    rmsLevel: Float,
+    hideOverlayForCapture: Boolean,
+    starOffsetX: Float,
+    starOffsetY: Float,
+    colorPrimary: Color,
+    colorTertiary: Color,
+    onStarOffsetDelta: (Float, Float) -> Unit,
+    onMinimizedTouchBoundsChanged: (android.graphics.Rect?) -> Unit,
+    onStartLiveDiveAgent: () -> Boolean,
+    onStopListening: () -> Unit,
+    onStopSpeaking: () -> Unit,
+    onStartOverlayVoice: () -> Unit,
+    onRequestMicPermission: (() -> Unit)?,
+    onExpandFromStar: () -> Unit,
+    onDismissFromStar: () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+
+    if (LocalOnBackPressedDispatcherOwner.current != null) {
+        BackHandler(enabled = true) {
+            // Keep floating 3D star alive on Back gesture; drag onto bottom X to dismiss
+        }
+    }
+
+    val touchInsetPx = with(density) { 10.dp.toPx() }
+    val dismissRadiusPx = with(density) { 82.dp.toPx() }
+    val liveConnState by liveClient.connectionState.collectAsState()
+    val liveInputLvl by liveClient.inputLevel.collectAsState()
+    val liveOutputLvl by liveClient.outputLevel.collectAsState()
+    val liveMuted by liveClient.isMuted.collectAsState()
+    val liveSpeaking by liveClient.isModelSpeaking.collectAsState()
+    val liveExecTool by liveClient.isExecutingTool.collectAsState()
+    val liveStatusText by liveClient.statusText.collectAsState()
+    val liveErrorMsg by liveClient.errorMessage.collectAsState()
+
+    LaunchedEffect(liveErrorMsg) {
+        val err = liveErrorMsg?.trim().orEmpty()
+        if (err.isNotEmpty() && isLiveDiveActive) {
+            runCatching { Toast.makeText(context.applicationContext, err, Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    val starStateCode = if (isLiveDiveActive) {
+        when {
+            liveExecTool -> 2
+            liveSpeaking -> 3
+            liveConnState == LiveConnectionState.CONNECTED && !liveMuted -> 1
+            liveConnState == LiveConnectionState.CONNECTING -> 2
+            else -> 0
+        }
+    } else {
+        when {
+            isListening -> 1
+            isAnyStreaming -> 2
+            isSpeaking -> 3
+            else -> 0
+        }
+    }
+    val effectiveVoiceLevel = if (isLiveDiveActive) {
+        maxOf(liveInputLvl, liveOutputLvl) * 100f
+    } else {
+        rmsLevel
+    }
+
+    var isDraggingStar by remember { mutableStateOf(false) }
+    var isOverDismissTarget by remember { mutableStateOf(false) }
+    var starCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+    var dismissCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+
+    val dismissScale by animateFloatAsState(
+        targetValue = if (isOverDismissTarget) 1.22f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        label = "dismissTargetScale"
+    )
+    val dismissBgColor by animateColorAsState(
+        targetValue = if (isOverDismissTarget) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.96f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "dismissTargetBg"
+    )
+    val dismissIconColor by animateColorAsState(
+        targetValue = if (isOverDismissTarget) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "dismissTargetFg"
+    )
+
+    Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (hideOverlayForCapture) 0f else 1f }) {
+        AnimatedVisibility(
+            visible = isDraggingStar,
+            enter = fadeIn(tween(150)) + scaleIn(
+                initialScale = 0.7f,
+                animationSpec = spring(dampingRatio = 0.76f, stiffness = 460f)
+            ) + slideInVertically(initialOffsetY = { it / 2 }),
+            exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.7f) + slideOutVertically(targetOffsetY = { it / 2 }),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(bottom = 28.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = dismissBgColor,
+                shadowElevation = if (isOverDismissTarget) 10.dp else 6.dp,
+                modifier = Modifier
+                    .size(64.dp)
+                    .graphicsLayer {
+                        scaleX = dismissScale
+                        scaleY = dismissScale
+                    }
+                    .onGloballyPositioned { coords ->
+                        val b = coords.boundsInWindow()
+                        dismissCenterInWindow = Offset(
+                            (b.left + b.right) * 0.5f,
+                            (b.top + b.bottom) * 0.5f
+                        )
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть",
+                        tint = dismissIconColor,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 8.dp, bottom = 92.dp)
+                .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
+                .size(144.dp)
+                .onGloballyPositioned { coords ->
+                    val b = coords.boundsInWindow()
+                    val center = Offset((b.left + b.right) * 0.5f, (b.top + b.bottom) * 0.5f)
+                    starCenterInWindow = center
+                    if (isDraggingStar && dismissCenterInWindow != Offset.Zero) {
+                        val dist = hypot(
+                            center.x - dismissCenterInWindow.x,
+                            center.y - dismissCenterInWindow.y
+                        )
+                        val nowOver = dist <= dismissRadiusPx
+                        if (nowOver != isOverDismissTarget) {
+                            isOverDismissTarget = nowOver
+                            if (nowOver) NimbusHaptics.confirm(context)
+                        }
+                    }
+                    onMinimizedTouchBoundsChanged(
+                        android.graphics.Rect(
+                            (b.left + touchInsetPx).roundToInt().coerceAtLeast(0),
+                            (b.top + touchInsetPx).roundToInt().coerceAtLeast(0),
+                            (b.right - touchInsetPx).roundToInt().coerceAtLeast(1),
+                            (b.bottom - touchInsetPx).roundToInt().coerceAtLeast(1)
+                        )
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Hero3DBadge(
+                modifier = Modifier.fillMaxSize(),
+                modelAssetPath = "models/gemini_star.binobj",
+                isActiveSpin = starStateCode == 2,
+                starState = starStateCode,
+                voiceLevel = effectiveVoiceLevel,
+                canvasScale = 1.90f,
+                onTap = {
+                    if (isLiveDiveActive) {
+                        NimbusHaptics.tick(context)
+                        when {
+                            liveSpeaking -> liveClient.interruptModel()
+                            liveConnState == LiveConnectionState.CONNECTED -> liveClient.toggleMute()
+                            else -> onStartLiveDiveAgent()
+                        }
+                    } else {
+                        when {
+                            isListening -> onStopListening()
+                            isSpeaking -> onStopSpeaking()
+                            else -> {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    if (!onStartLiveDiveAgent()) {
+                                        onStartOverlayVoice()
+                                    }
+                                } else if (onRequestMicPermission != null) {
+                                    onRequestMicPermission()
+                                } else {
+                                    Toast.makeText(
+                                        context.applicationContext,
+                                        "Разреши доступ к микрофону в настройках Nimbus",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                },
+                onDoubleTap = {
+                    NimbusHaptics.confirm(context)
+                    onExpandFromStar()
+                },
+                onDragMove = onStarOffsetDelta,
+                onDragStateChanged = { dragging ->
+                    if (dragging) {
+                        isDraggingStar = true
+                    } else {
+                        val shouldDismiss = isOverDismissTarget
+                        isDraggingStar = false
+                        isOverDismissTarget = false
+                        if (shouldDismiss) {
+                            NimbusHaptics.send(context)
+                            onDismissFromStar()
+                        }
+                    }
+                }
+            )
+            if (isLiveDiveActive && !isDraggingStar) {
+                val pillText = liveErrorMsg?.take(38) ?: liveStatusText
+                val isErr = liveConnState == LiveConnectionState.ERROR || !liveErrorMsg.isNullOrBlank()
+                Surface(
+                    shape = CircleShape,
+                    color = if (isErr) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
+                    },
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .offset(y = 14.dp)
+                ) {
+                    Text(
+                        text = pillText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = if (isErr) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+        AiCursorOverlay(
+            primaryColor = colorPrimary,
+            secondaryColor = colorTertiary
         )
     }
 }
