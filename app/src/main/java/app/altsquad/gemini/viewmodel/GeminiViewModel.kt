@@ -71,6 +71,7 @@ import java.util.UUID
 enum class AppScreen {
     AUTH,
     CHAT,
+    LIVE,
     AGENT,
     SCHEDULED,
     NOTEBOOKS,
@@ -147,6 +148,7 @@ data class GeminiUiState(
     val isLoadingGeminiActivity: Boolean = false,
     val isLoadingMoreGeminiActivity: Boolean = false,
     val geminiActivityError: String? = null,
+    val liveApiKey: String? = null,
     val canNavigateBackFromAuth: Boolean = false
 ) {
     val activeSession: ChatSession?
@@ -181,7 +183,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 screen = if (hasSession || isGuest) AppScreen.CHAT else AppScreen.AUTH,
                 isGuestMode = isGuest,
                 savedAccounts = cookieVault.getSavedAccounts(),
-                activeAccountId = cookieVault.getActiveAccountId()
+                activeAccountId = cookieVault.getActiveAccountId(),
+                liveApiKey = cookieVault.getLiveApiKey()
             )
         }
     )
@@ -607,6 +610,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 accountAvatarUrl = target?.avatarUrl?.takeIf { u -> u.isNotBlank() },
                 savedAccounts = cookieVault.getSavedAccounts(),
                 activeAccountId = accountId,
+                liveApiKey = cookieVault.getLiveApiKey(accountId),
                 sessions = emptyList(),
                 activeSessionId = null,
                 temporarySession = null,
@@ -660,6 +664,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 accountEmail = null,
                 savedAccounts = cookieVault.getSavedAccounts(),
                 activeAccountId = null,
+                liveApiKey = cookieVault.getLiveApiKey("guest"),
                 hasProSubscription = false,
                 realUsageLimits = null,
                 isLoadingUsageLimits = false,
@@ -762,6 +767,44 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun prepareWebViewCookies() {
         syncWebViewCookiesFromVault()
+    }
+
+    fun openLiveScreen() {
+        val currentKey = cookieVault.getLiveApiKey()
+        _uiState.update {
+            it.copy(
+                screen = AppScreen.LIVE,
+                liveApiKey = currentKey
+            )
+        }
+    }
+
+    fun saveLiveApiKey(apiKey: String) {
+        val clean = apiKey.trim()
+        if (clean.isEmpty()) return
+        cookieVault.saveLiveApiKey(clean)
+        _uiState.update {
+            it.copy(
+                liveApiKey = clean,
+                snackbarMessage = "Ключ Gemini Live сохранён"
+            )
+        }
+    }
+
+    fun clearLiveApiKey() {
+        cookieVault.clearLiveApiKey()
+        _uiState.update {
+            it.copy(
+                liveApiKey = null,
+                snackbarMessage = "Ключ Gemini Live удалён"
+            )
+        }
+    }
+
+    fun importGoogleServicesJson(rawJson: String): Boolean {
+        val extracted = cookieVault.extractApiKeyFromGoogleServicesJson(rawJson) ?: return false
+        saveLiveApiKey(extracted)
+        return true
     }
 
     private fun syncWebViewCookiesFromVault(clearExistingFirst: Boolean = false) {
@@ -2939,7 +2982,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         when (current) {
             AppScreen.DEBUG -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
             AppScreen.SCHEDULED, AppScreen.SKILLS -> _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
-            AppScreen.SETTINGS, AppScreen.AGENT -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
+            AppScreen.SETTINGS, AppScreen.AGENT, AppScreen.LIVE -> _uiState.update { it.copy(screen = AppScreen.CHAT) }
             AppScreen.NOTEBOOKS -> {
                 if (_uiState.value.selectedNotebook != null) {
                     closeNotebookDetail()

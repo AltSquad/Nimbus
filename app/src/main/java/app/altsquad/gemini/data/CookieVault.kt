@@ -255,6 +255,41 @@ class CookieVault(context: Context) {
         }
     }
 
+    fun getLiveApiKey(accountId: String? = null): String? = synchronized(lock) {
+        val scopeKey = (accountId ?: getActiveAccountIdLocked() ?: "guest").trim().ifEmpty { "guest" }
+        prefs.getString(KEY_LIVE_API_PREFIX + scopeKey, null)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun saveLiveApiKey(apiKey: String, accountId: String? = null) = synchronized(lock) {
+        val clean = apiKey.trim()
+        val scopeKey = (accountId ?: getActiveAccountIdLocked() ?: "guest").trim().ifEmpty { "guest" }
+        if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_LIVE_API_PREFIX + scopeKey).apply()
+        } else {
+            prefs.edit().putString(KEY_LIVE_API_PREFIX + scopeKey, clean).apply()
+        }
+    }
+
+    fun clearLiveApiKey(accountId: String? = null) = synchronized(lock) {
+        val scopeKey = (accountId ?: getActiveAccountIdLocked() ?: "guest").trim().ifEmpty { "guest" }
+        prefs.edit().remove(KEY_LIVE_API_PREFIX + scopeKey).apply()
+    }
+
+    fun extractApiKeyFromGoogleServicesJson(rawJson: String): String? {
+        return runCatching {
+            val root = json.parseToJsonElement(rawJson).jsonObject
+            val clients = root["client"]?.jsonArray ?: return null
+            for (clientEl in clients) {
+                val apiKeys = clientEl.jsonObject["api_key"]?.jsonArray ?: continue
+                for (keyEl in apiKeys) {
+                    val key = keyEl.jsonObject["current_key"]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!key.isNullOrBlank()) return key
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
     fun enterGuestMode() = synchronized(lock) {
         enterGuestModeLocked()
     }
@@ -458,6 +493,7 @@ class CookieVault(context: Context) {
         private const val KEY_SAVED_ACCOUNTS = "saved_accounts_json"
         private const val KEY_ACTIVE_ACCOUNT_ID = "active_account_id"
         private const val KEY_GUEST_MODE = "guest_mode_enabled"
+        private const val KEY_LIVE_API_PREFIX = "live_api_key_"
         const val PRIMARY_SESSION_COOKIE = "__Secure-1PSID"
     }
 }

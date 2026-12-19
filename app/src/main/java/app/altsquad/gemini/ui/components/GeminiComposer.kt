@@ -123,6 +123,7 @@ import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.School
@@ -278,6 +279,7 @@ fun GeminiComposer(
     isStreaming: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    onOpenLive: () -> Unit = {},
     activeGemName: String? = null,
     onClearActiveGem: () -> Unit = {},
     voiceLanguage: String = "auto",
@@ -1300,6 +1302,33 @@ fun GeminiComposer(
                                 contentDescription = if (isListening) "Остановить голосовой ввод" else "Голосовой ввод",
                                 modifier = Modifier.size(21.dp)
                             )
+                        }
+                    }
+
+                    if (!canSend && !isStreaming) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    NimbusHaptics.tick(context)
+                                    if (isListening) voiceController.stopListening()
+                                    onOpenLive()
+                                }
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = "Gemini Live",
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
                         }
                     }
 
