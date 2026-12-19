@@ -748,6 +748,12 @@ fun AssistantOverlayContent(
                 withContext(Dispatchers.Main) {
                     hideOverlayForCapture = hidden
                 }
+            },
+            conversationContextProvider = {
+                liveClient.transcript.value.takeLast(6).joinToString("\n") { item ->
+                    val role = if (item.isUser) "Пользователь" else "Ассистент"
+                    "$role: ${item.text}"
+                }
             }
         )
     }
