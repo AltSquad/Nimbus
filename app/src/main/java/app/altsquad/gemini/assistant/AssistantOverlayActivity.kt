@@ -859,8 +859,7 @@ fun AssistantOverlayContent(
             "Скриншот экрана сейчас не прикреплён, ориентируйся на список элементов ниже."
         }
         val uiLine = if (!uiSummary.isNullOrBlank()) {
-            "
-Элементы экрана (точные физические X,Y): $uiSummary"
+            "\nЭлементы экрана (точные физические X,Y): $uiSummary"
         } else ""
         return buildString {
             appendLine("<<<NIMBUS_SHIZUKU>>>")
