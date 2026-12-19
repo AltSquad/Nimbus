@@ -643,9 +643,9 @@ fun GeminiComposer(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    items(activeToolOptionGroups, key = { it.id }) { group ->
-                        var expanded by remember(group.id) { mutableStateOf(false) }
-                        val selectedId = selectedToolSubOptions[group.id]
+                    items(activeToolOptionGroups, key = { it.groupId }) { group ->
+                        var expanded by remember(group.groupId) { mutableStateOf(false) }
+                        val selectedId = selectedToolSubOptions[group.groupId]
                         val currentOpt = group.options.firstOrNull { it.id == selectedId }
                             ?: group.options.firstOrNull { it.isDefault }
                             ?: group.options.firstOrNull()
@@ -712,7 +712,7 @@ fun GeminiComposer(
                                         } else null,
                                         onClick = {
                                             NimbusHaptics.tick(context)
-                                            onSelectToolSubOption(group.id, opt.id)
+                                            onSelectToolSubOption(group.groupId, opt.id)
                                             expanded = false
                                         }
                                     )
@@ -791,7 +791,7 @@ fun GeminiComposer(
                                     onClick = {
                                         NimbusHaptics.tick(context)
                                         val nextText = if (isApplied) {
-                                            text.replace(Regex("(?i)${Regex.escape(mentionToken)}\s*"), "").trimStart()
+                                            text.replace(Regex("(?i)${Regex.escape(mentionToken)}\\s*"), "").trimStart()
                                         } else {
                                             val prefix = if (text.isBlank()) "" else if (text.endsWith(" ")) text else "$text "
                                             "$prefix$mentionToken "

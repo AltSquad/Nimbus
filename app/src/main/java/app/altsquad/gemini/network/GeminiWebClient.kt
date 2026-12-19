@@ -821,8 +821,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                         id = id,
                         name = name,
                         handle = handle,
-                        previewUrl = previewUrl,
-                        category = category
+                        previewUrl = previewUrl.orEmpty(),
+                        category = category.orEmpty()
                     )
                 )
             }
@@ -886,7 +886,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 if (options.isNotEmpty()) {
                     groups.add(
                         ToolOptionGroup(
-                            id = groupId,
+                            featureMode = featureMode,
+                            groupId = groupId,
                             label = localizeToolGroupLabel(groupId, rawGroupLabel),
                             options = options
                         )

@@ -317,10 +317,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     for ((mode, groups) in groupsMap) {
                         val existing = updatedSelected[mode].orEmpty().toMutableMap()
                         for (g in groups) {
-                            val currentId = existing[g.id]
+                            val currentId = existing[g.groupId]
                             if (currentId == null || g.options.none { it.id == currentId }) {
                                 val defOpt = g.options.firstOrNull { it.isDefault } ?: g.options.firstOrNull()
-                                if (defOpt != null) existing[g.id] = defOpt.id
+                                if (defOpt != null) existing[g.groupId] = defOpt.id
                             }
                         }
                         updatedSelected[mode] = existing
@@ -1032,9 +1032,9 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 if (groups.isNotEmpty()) {
                     val existing = updatedSelected[mode].orEmpty().toMutableMap()
                     for (g in groups) {
-                        if (existing[g.id] == null) {
+                        if (existing[g.groupId] == null) {
                             val defOpt = g.options.firstOrNull { it.isDefault } ?: g.options.firstOrNull()
-                            if (defOpt != null) existing[g.id] = defOpt.id
+                            if (defOpt != null) existing[g.groupId] = defOpt.id
                         }
                     }
                     updatedSelected[mode] = existing
