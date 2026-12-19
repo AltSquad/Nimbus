@@ -599,14 +599,14 @@ class ShizukuDiveEngine(
 
         // 3. Tier 2: Crisp 720px Set-of-Mark + Gemini Decision 2 WITH full conversation & action context
         var shouldTryVisualGrid = nodes.isEmpty()
-        var somBytes: ByteArray? = null
+        var tier2SomBytes: ByteArray? = null
         if (apiKey.isNotEmpty() && nodes.isNotEmpty()) {
             val fg = shizukuBridge.getForegroundActivity()
-            somBytes = shizukuBridge.captureFastScreenJpeg(maxWidth = 720, quality = 70, overlayNodes = nodes.take(45))
+            tier2SomBytes = shizukuBridge.captureFastScreenJpeg(maxWidth = 720, quality = 70, overlayNodes = nodes.take(45))
             val decision = decisionClient.decideSoMStep(
                 apiKey = apiKey,
                 goal = target.ifEmpty { "Tap target element" },
-                somJpegBytes = somBytes,
+                somJpegBytes = tier2SomBytes,
                 nodes = nodes.take(45),
                 foregroundActivity = fg,
                 contextSummary = ctxSummary
