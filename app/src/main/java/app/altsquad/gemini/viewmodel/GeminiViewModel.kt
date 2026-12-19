@@ -134,10 +134,12 @@ data class GeminiUiState(
     val editingMessage: ChatMessage? = null,
     val snackbarMessage: String? = null,
     val savedInfoItems: List<SavedInfoItem> = emptyList(),
+    val savedInfoEnabled: Boolean = true,
     val isLoadingSavedInfo: Boolean = false,
     val savedInfoError: String? = null,
     val geminiActivitySummary: GeminiActivitySummary? = null,
     val isLoadingGeminiActivity: Boolean = false,
+    val isLoadingMoreGeminiActivity: Boolean = false,
     val geminiActivityError: String? = null,
     val canNavigateBackFromAuth: Boolean = false
 ) {
@@ -3174,11 +3176,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     fun loadSavedInfo() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingSavedInfo = true, savedInfoError = null) }
-            webClient.fetchSavedInfo()
+            val listRes = webClient.fetchSavedInfo()
+            val enabledRes = webClient.fetchSavedInfoEnabled()
+            listRes
                 .onSuccess { list ->
                     _uiState.update {
                         it.copy(
                             savedInfoItems = list,
+                            savedInfoEnabled = enabledRes.getOrDefault(it.savedInfoEnabled),
                             isLoadingSavedInfo = false,
                             savedInfoError = null
                         )
@@ -3187,6 +3192,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 .onFailure { err ->
                     _uiState.update {
                         it.copy(
+                            savedInfoEnabled = enabledRes.getOrDefault(it.savedInfoEnabled),
                             isLoadingSavedInfo = false,
                             savedInfoError = err.message ?: "Не удалось загрузить сохранённые инструкции"
                         )
@@ -3207,6 +3213,24 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             isLoadingSavedInfo = false,
                             savedInfoError = err.message ?: "Не удалось добавить инструкцию"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun updateSavedInfo(id: String, newText: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSavedInfo = true, savedInfoError = null) }
+            webClient.updateSavedInfo(id, newText)
+                .onSuccess {
+                    loadSavedInfo()
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingSavedInfo = false,
+                            savedInfoError = err.message ?: "Не удалось обновить инструкцию"
                         )
                     }
                 }
@@ -3236,6 +3260,54 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun deleteAllSavedInfo() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSavedInfo = true, savedInfoError = null) }
+            webClient.deleteAllSavedInfo()
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            savedInfoItems = emptyList(),
+                            isLoadingSavedInfo = false,
+                            savedInfoError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingSavedInfo = false,
+                            savedInfoError = err.message ?: "Не удалось удалить все инструкции"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun setSavedInfoEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSavedInfo = true, savedInfoError = null) }
+            webClient.setSavedInfoEnabled(enabled)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            savedInfoEnabled = enabled,
+                            isLoadingSavedInfo = false,
+                            savedInfoError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingSavedInfo = false,
+                            savedInfoError = err.message ?: "Не удалось изменить настройку памяти"
+                        )
+                    }
+                }
+        }
+    }
+
     fun loadGeminiActivity() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingGeminiActivity = true, geminiActivityError = null) }
@@ -3245,6 +3317,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             geminiActivitySummary = summary,
                             isLoadingGeminiActivity = false,
+                            isLoadingMoreGeminiActivity = false,
                             geminiActivityError = null
                         )
                     }
@@ -3253,7 +3326,86 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             isLoadingGeminiActivity = false,
+                            isLoadingMoreGeminiActivity = false,
                             geminiActivityError = err.message ?: "Не удалось загрузить историю действий"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun loadMoreGeminiActivity() {
+        val current = _uiState.value.geminiActivitySummary ?: return
+        val token = current.nextPageToken?.takeIf { it.isNotBlank() } ?: return
+        if (_uiState.value.isLoadingMoreGeminiActivity || _uiState.value.isLoadingGeminiActivity) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMoreGeminiActivity = true, geminiActivityError = null) }
+            webClient.fetchMoreGeminiActivity(token)
+                .onSuccess { (moreItems, nextToken) ->
+                    _uiState.update { state ->
+                        val base = state.geminiActivitySummary ?: current
+                        val existingIds = base.items.mapTo(HashSet()) { it.id }
+                        val merged = base.items + moreItems.filter { existingIds.add(it.id) }
+                        state.copy(
+                            geminiActivitySummary = base.copy(
+                                items = merged,
+                                nextPageToken = nextToken
+                            ),
+                            isLoadingMoreGeminiActivity = false,
+                            geminiActivityError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingMoreGeminiActivity = false,
+                            geminiActivityError = err.message ?: "Не удалось загрузить ещё записи"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun deleteGeminiActivityItem(itemId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingGeminiActivity = true, geminiActivityError = null) }
+            webClient.deleteGeminiActivityItem(itemId)
+                .onSuccess {
+                    _uiState.update { state ->
+                        val base = state.geminiActivitySummary
+                        state.copy(
+                            geminiActivitySummary = base?.copy(
+                                items = base.items.filterNot { it.id == itemId }
+                            ),
+                            isLoadingGeminiActivity = false,
+                            geminiActivityError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingGeminiActivity = false,
+                            geminiActivityError = err.message ?: "Не удалось удалить запись активности"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun deleteAllGeminiActivity() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingGeminiActivity = true, geminiActivityError = null) }
+            webClient.deleteAllGeminiActivity()
+                .onSuccess {
+                    loadGeminiActivity()
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingGeminiActivity = false,
+                            geminiActivityError = err.message ?: "Не удалось очистить историю действий"
                         )
                     }
                 }
@@ -3277,7 +3429,6 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 }
         }
     }
-
 
     fun toggleSpeakMessage(messageId: String, text: String) {
         val clean = text.trim()

@@ -3200,97 +3200,119 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         return false
     }
 
+    private data class MyActivitySession(
+        val at: String,
+        val bl: String?,
+        val fSid: String?,
+        val thykhd: String?,
+        val hl: String
+    )
+
+    @Volatile
+    private var cachedMyActivitySession: MyActivitySession? = null
+
     suspend fun fetchSavedInfo(): Result<List<SavedInfoItem>> = withContext(Dispatchers.IO) {
         runCatching {
             ensureSessionReady()
             val items = mutableListOf<SavedInfoItem>()
             val seenIds = linkedSetOf<String>()
+            var pageToken: String? = null
+            var pages = 0
 
-            // Fetch https://gemini.google.com/saved-info directly via saved account cookies (no WebView)
-            val req = Request.Builder()
-                .url("https://gemini.google.com/saved-info?hl=$hl")
-                .get()
-                .header("User-Agent", CHROME_ANDROID_UA)
-                .header("Referer", GEMINI_REFERER)
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                val html = resp.body?.string().orEmpty()
-                if (resp.isSuccessful && html.isNotEmpty()) {
-                    val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
-                    for (m in dataRegex.findAll(html)) {
-                        val el = runCatching { json.parseToJsonElement(m.groupValues[1]) }.getOrNull() ?: continue
-                        extractSavedInfoFromJson(el, items, seenIds)
+            while (pages < 10) {
+                pages++
+                val payload = json.encodeToString(
+                    buildJsonArray {
+                        add(JsonPrimitive(100))
+                        if (!pageToken.isNullOrBlank()) {
+                            add(JsonPrimitive(pageToken))
+                        }
+                    }
+                )
+                val root = executeBatchRpc(RPC_LIST_MEMORIES, payload, sourcePath = "/saved-info")
+                val arr = root as? JsonArray ?: break
+                val rawItems = arr.getOrNull(0) as? JsonArray
+                if (rawItems != null) {
+                    for (entry in rawItems) {
+                        val mem = entry as? JsonArray ?: continue
+                        val id = (mem.getOrNull(0) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        val text = (mem.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        if (id.isNotEmpty() && text.isNotEmpty() && seenIds.add(id)) {
+                            val createdSec = ((mem.getOrNull(2) as? JsonArray)?.getOrNull(0) as? JsonPrimitive)
+                                ?.longOrNull
+                            items.add(
+                                SavedInfoItem(
+                                    id = id,
+                                    text = text,
+                                    isEnabled = true,
+                                    createdAtSeconds = createdSec
+                                )
+                            )
+                        }
                     }
                 }
+                val nextToken = (arr.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                if (nextToken == null || nextToken == pageToken) break
+                pageToken = nextToken
             }
             items
         }
-    }
-
-    private fun extractSavedInfoFromJson(
-        el: JsonElement,
-        out: MutableList<SavedInfoItem>,
-        seen: MutableSet<String>
-    ) {
-        fun walk(node: JsonElement, depth: Int) {
-            if (depth > 10) return
-            when (node) {
-                is JsonArray -> {
-                    val first = (node.getOrNull(0) as? JsonPrimitive)?.takeIf { it.isString }?.content
-                    val second = (node.getOrNull(1) as? JsonPrimitive)?.takeIf { it.isString }?.content
-                    if (first != null && second != null &&
-                        first.length in 6..80 &&
-                        !first.startsWith("http") &&
-                        !first.contains(" ") &&
-                        second.length in 2..1000 &&
-                        !second.startsWith("http") &&
-                        !second.startsWith("AF_")
-                    ) {
-                        val enabled = (node.getOrNull(2) as? JsonPrimitive)?.booleanOrNull ?: true
-                        if (seen.add(first)) {
-                            out.add(SavedInfoItem(id = first, text = second, isEnabled = enabled))
-                        }
-                    } else {
-                        node.forEach { walk(it, depth + 1) }
-                    }
-                }
-                is JsonObject -> node.values.forEach { walk(it, depth + 1) }
-                else -> Unit
-            }
-        }
-        walk(el, 0)
     }
 
     suspend fun addSavedInfo(text: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val clean = text.trim()
             require(clean.isNotEmpty()) { "Текст инструкции не может быть пустым" }
-            val payloads = listOf(
-                "A2m82b" to json.encodeToString(buildJsonArray { add(JsonPrimitive(clean)) }),
-                "q393zc" to json.encodeToString(buildJsonArray { add(JsonPrimitive(clean)); add(JsonPrimitive(true)) })
-            )
-            for ((rpc, payload) in payloads) {
-                val ok = runCatching {
-                    executeBatchRpc(rpc, payload, sourcePath = "/saved-info")
-                    true
-                }.getOrDefault(false)
-                if (ok) return@runCatching Unit
-            }
-            // Fallback: invoke Gemini's native server-side Saved Info tool and delete the helper chat
-            var helperCid: String? = null
-            try {
-                streamGenerate(
-                    prompt = "Запомни в разделе «Информация о вас» (Saved info) следующую инструкцию дословно и ответь только «Готово»: $clean",
-                    cid = null,
-                    rid = null,
-                    rcid = null,
-                    model = null,
-                    isTemporaryChat = false
-                ).collect { chunk ->
-                    if (!chunk.cid.isNullOrBlank()) helperCid = chunk.cid
+            val payload = json.encodeToString(
+                buildJsonArray {
+                    add(
+                        buildJsonArray {
+                            add(JsonNull)
+                            add(JsonPrimitive(clean))
+                        }
+                    )
                 }
-            } finally {
-                helperCid?.let { cid -> runCatching { deleteChat(cid) } }
+            )
+            val resp = executeBatchRpc(RPC_CREATE_MEMORY, payload, sourcePath = "/saved-info")
+            val arr = resp as? JsonArray
+            val errNode = arr?.getOrNull(4)
+            if (errNode != null && errNode !is JsonNull) {
+                throw GeminiApiException("Сервер отклонил добавление инструкции")
+            }
+            Unit
+        }
+    }
+
+    suspend fun updateSavedInfo(id: String, newText: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanId = id.trim()
+            val cleanText = newText.trim()
+            require(cleanId.isNotEmpty()) { "Некорректный идентификатор инструкции" }
+            require(cleanText.isNotEmpty()) { "Текст инструкции не может быть пустым" }
+            val payload = json.encodeToString(
+                buildJsonArray {
+                    add(
+                        buildJsonArray {
+                            add(JsonPrimitive(cleanId))
+                            add(JsonPrimitive(cleanText))
+                        }
+                    )
+                    add(
+                        buildJsonArray {
+                            add(
+                                buildJsonArray {
+                                    add(JsonPrimitive("text"))
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+            val resp = executeBatchRpc(RPC_UPDATE_MEMORY, payload, sourcePath = "/saved-info")
+            val arr = resp as? JsonArray
+            val errNode = arr?.getOrNull(4)
+            if (errNode != null && errNode !is JsonNull) {
+                throw GeminiApiException("Сервер отклонил обновление инструкции")
             }
             Unit
         }
@@ -3298,18 +3320,66 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun deleteSavedInfo(id: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(id)) })
-            val rpcs = listOf("y861Nd", "GzXR5e")
-            var lastErr: Exception? = null
-            for (rpc in rpcs) {
-                try {
-                    executeBatchRpc(rpc, payload, sourcePath = "/saved-info")
-                    return@runCatching Unit
-                } catch (e: Exception) {
-                    lastErr = e
-                }
+            val cleanId = id.trim()
+            require(cleanId.isNotEmpty()) { "Некорректный идентификатор инструкции" }
+            val payload = json.encodeToString(buildJsonArray { add(JsonPrimitive(cleanId)) })
+            executeBatchRpc(RPC_DELETE_MEMORY, payload, sourcePath = "/saved-info")
+            Unit
+        }
+    }
+
+    suspend fun deleteAllSavedInfo(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            executeBatchRpc(RPC_DELETE_ALL_MEMORIES, "[]", sourcePath = "/saved-info")
+            Unit
+        }
+    }
+
+    suspend fun fetchSavedInfoEnabled(): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = executeBatchRpc(RPC_READ_PREFS, "[null,[77,78]]", sourcePath = "/saved-info")
+            val prefs = (resp as? JsonArray)?.getOrNull(0) as? JsonArray
+            (prefs?.getOrNull(77) as? JsonPrimitive)?.booleanOrNull ?: true
+        }
+    }
+
+    suspend fun setSavedInfoEnabled(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val prefsPayload = buildJsonArray {
+                add(
+                    buildJsonArray {
+                        repeat(76) { add(JsonNull) }
+                        if (enabled) {
+                            add(JsonPrimitive(true)) // field 77 (index 76)
+                            add(JsonPrimitive(true)) // field 78 (index 77)
+                        } else {
+                            add(JsonNull)             // field 77 (index 76)
+                            add(JsonPrimitive(false)) // field 78 (index 77)
+                        }
+                    }
+                )
+                add(JsonNull)
+                add(
+                    buildJsonArray {
+                        if (enabled) {
+                            add(JsonPrimitive(77))
+                            add(JsonPrimitive(78))
+                        } else {
+                            add(JsonPrimitive(78))
+                        }
+                    }
+                )
             }
-            throw (lastErr ?: GeminiApiException("Не удалось удалить инструкцию"))
+            val resp = executeBatchRpc(
+                RPC_WRITE_PREFS,
+                json.encodeToString(prefsPayload),
+                sourcePath = "/saved-info"
+            )
+            val status = ((resp as? JsonArray)?.getOrNull(0) as? JsonPrimitive)?.intOrNull
+            if (status == 2) {
+                throw GeminiApiException("Не удалось изменить настройку памяти. Проверьте, что включена история действий.")
+            }
+            Unit
         }
     }
 
@@ -3354,181 +3424,433 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             .build()
     }
 
+    private fun extractAfInitDataByKey(html: String, key: String): JsonElement? {
+        val keyPattern = Regex("""AF_initDataCallback\(\{\s*key:\s*['"]${Regex.escape(key)}['"]""")
+        val match = keyPattern.find(html) ?: return null
+        val dataMarkerIdx = html.indexOf("data:", match.range.last)
+        if (dataMarkerIdx < 0) return null
+        var pos = dataMarkerIdx + 5
+        while (pos < html.length && html[pos].isWhitespace()) pos++
+        if (pos >= html.length || (html[pos] != '[' && html[pos] != '{')) return null
+        val openChar = html[pos]
+        val closeChar = if (openChar == '[') ']' else '}'
+        var depth = 0
+        var inString = false
+        var escaped = false
+        val start = pos
+        while (pos < html.length) {
+            val ch = html[pos]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    openChar -> depth++
+                    closeChar -> {
+                        depth--
+                        if (depth == 0) {
+                            val rawJson = html.substring(start, pos + 1)
+                            return runCatching { json.parseToJsonElement(rawJson) }.getOrNull()
+                        }
+                    }
+                }
+            }
+            pos++
+        }
+        return null
+    }
+
+    private fun cleanActivityHtml(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("</p\\s*>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("<[^>]+>"), "")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace(Regex("[ \\t]+"), " ")
+            .replace(Regex("\\n{2,}"), "\n")
+            .trim()
+    }
+
+    private fun formatActivityTimestamp(timestampMicros: Long?): String {
+        if (timestampMicros == null || timestampMicros <= 0L) return ""
+        val millis = timestampMicros / 1000L
+        val calNow = java.util.Calendar.getInstance()
+        val calItem = java.util.Calendar.getInstance().apply { timeInMillis = millis }
+        val sameYear = calNow.get(java.util.Calendar.YEAR) == calItem.get(java.util.Calendar.YEAR)
+        val sameDay = sameYear && calNow.get(java.util.Calendar.DAY_OF_YEAR) == calItem.get(java.util.Calendar.DAY_OF_YEAR)
+        val yesterday = sameYear && calNow.get(java.util.Calendar.DAY_OF_YEAR) - 1 == calItem.get(java.util.Calendar.DAY_OF_YEAR)
+        val localeRu = java.util.Locale("ru")
+        val timeFmt = java.text.SimpleDateFormat("HH:mm", localeRu)
+        return when {
+            sameDay -> "Сегодня, ${timeFmt.format(java.util.Date(millis))}"
+            yesterday -> "Вчера, ${timeFmt.format(java.util.Date(millis))}"
+            sameYear -> java.text.SimpleDateFormat("d MMM, HH:mm", localeRu).format(java.util.Date(millis))
+            else -> java.text.SimpleDateFormat("d MMM yyyy, HH:mm", localeRu).format(java.util.Date(millis))
+        }
+    }
+
+    private fun parseMyActivityItems(itemsArray: JsonArray?): List<GeminiActivityItem> {
+        if (itemsArray == null) return emptyList()
+        val out = mutableListOf<GeminiActivityItem>()
+        val seen = linkedSetOf<String>()
+        for (entry in itemsArray) {
+            val arr = entry as? JsonArray ?: continue
+            val deleteToken = (arr.getOrNull(5) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val timestampMicros = (arr.getOrNull(4) as? JsonPrimitive)?.longOrNull
+            val promptBlock = arr.getOrNull(9) as? JsonArray
+            val rawPrompt = (promptBlock?.getOrNull(0) as? JsonPrimitive)?.contentOrNull
+            val rawAction = (promptBlock?.getOrNull(2) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val title = cleanActivityHtml(rawPrompt)
+            if (title.isBlank()) continue
+            val itemId = deleteToken.ifBlank { "act_${timestampMicros ?: title.hashCode()}" }
+            if (!seen.add(itemId)) continue
+
+            val chatUrl = ((arr.getOrNull(25) as? JsonArray)?.getOrNull(0) as? JsonArray)
+                ?.getOrNull(0)?.let { (it as? JsonPrimitive)?.contentOrNull }
+                ?.takeIf { it.startsWith("http") }
+
+            val responseHtml = ((((arr.getOrNull(34) as? JsonArray)
+                ?.getOrNull(0) as? JsonArray)
+                ?.getOrNull(0) as? JsonArray)
+                ?.getOrNull(1) as? JsonPrimitive)?.contentOrNull
+            val responseSnippet = cleanActivityHtml(responseHtml).take(220)
+
+            val subtitle = when {
+                rawAction.equals("Prompted", ignoreCase = true) -> "Запрос"
+                rawAction.isNotBlank() -> rawAction
+                else -> "Приложения Gemini"
+            }
+
+            out.add(
+                GeminiActivityItem(
+                    id = itemId,
+                    title = title,
+                    subtitle = subtitle,
+                    timeLabel = formatActivityTimestamp(timestampMicros),
+                    responseSnippet = responseSnippet,
+                    chatUrl = chatUrl,
+                    timestampMicros = timestampMicros
+                )
+            )
+        }
+        return out
+    }
+
+    private fun fetchMyActivityHtmlAndSession(client: OkHttpClient): Pair<String, MyActivitySession?> {
+        val req = Request.Builder()
+            .url("https://myactivity.google.com/product/gemini?pli=1&hl=ru")
+            .get()
+            .header("User-Agent", CHROME_ANDROID_UA)
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+            .header("Referer", "https://myactivity.google.com/")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val finalUrl = resp.request.url.toString()
+            val html = resp.body?.string().orEmpty()
+            if (finalUrl.contains("accounts.google.com/ServiceLogin", ignoreCase = true) ||
+                finalUrl.contains("accounts.google.com/v3/signin", ignoreCase = true)
+            ) {
+                return Pair("", null)
+            }
+            val at = extractRegexGroup(REGEX_SNLM0E, html)
+            val blAct = extractRegexGroup(REGEX_CFB2H, html)
+            val fSidAct = extractRegexGroup(REGEX_FDRFJE, html)
+            val thykhdAct = extractRegexGroup(REGEX_THYKHD, html)
+            val session = if (!at.isNullOrBlank()) {
+                MyActivitySession(
+                    at = at,
+                    bl = blAct,
+                    fSid = fSidAct,
+                    thykhd = thykhdAct,
+                    hl = "ru"
+                ).also { cachedMyActivitySession = it }
+            } else {
+                null
+            }
+            return Pair(html, session)
+        }
+    }
+
+    private fun executeMyActivityBatchRpc(
+        client: OkHttpClient,
+        rpcId: String,
+        payloadJson: String,
+        forceRefreshSession: Boolean = false
+    ): JsonElement {
+        val session = if (!forceRefreshSession) {
+            cachedMyActivitySession
+        } else {
+            null
+        } ?: fetchMyActivityHtmlAndSession(client).second
+            ?: throw GeminiAuthException("Требуется повторная авторизация для работы с историей действий")
+
+        val urlBuilder = "https://myactivity.google.com/_/FootprintsMyactivityUi/data/batchexecute".toHttpUrl().newBuilder()
+            .addQueryParameter("rpcids", rpcId)
+            .addQueryParameter("source-path", "/product/gemini")
+            .addQueryParameter("hl", session.hl)
+            .addQueryParameter("soc-app", "1")
+            .addQueryParameter("soc-platform", "1")
+            .addQueryParameter("_reqid", nextReqId().toString())
+            .addQueryParameter("rt", "c")
+        session.bl?.takeIf { it.isNotBlank() }?.let { urlBuilder.addQueryParameter("bl", it) }
+        session.fSid?.takeIf { it.isNotBlank() }?.let { urlBuilder.addQueryParameter("f.sid", it) }
+
+        val fReq = json.encodeToString(
+            buildJsonArray {
+                add(buildJsonArray {
+                    add(buildJsonArray {
+                        add(JsonPrimitive(rpcId))
+                        add(JsonPrimitive(payloadJson))
+                        add(JsonNull)
+                        add(JsonPrimitive("generic"))
+                    })
+                })
+            }
+        )
+        val form = FormBody.Builder()
+            .add("f.req", fReq)
+            .add("at", session.at)
+            .build()
+        val postReq = Request.Builder()
+            .url(urlBuilder.build().toString())
+            .post(form)
+            .header("Content-Type", CONTENT_TYPE_FORM)
+            .header("Origin", "https://myactivity.google.com")
+            .header("Referer", "https://myactivity.google.com/product/gemini?pli=1")
+            .header("User-Agent", CHROME_ANDROID_UA)
+            .header("X-Same-Domain", "1")
+            .build()
+
+        client.newCall(postReq).execute().use { resp ->
+            val rawBody = resp.body?.string().orEmpty()
+            if (resp.code == 401 || resp.code == 403) {
+                cachedMyActivitySession = null
+                throw GeminiAuthException("Требуется повторная авторизация (HTTP ${resp.code})")
+            }
+            if (!resp.isSuccessful) {
+                throw GeminiApiException("Ошибка Google Активности (HTTP ${resp.code})", resp.code)
+            }
+            val envelopes = GeminiFrameParser.parseAllEnvelopes(rawBody)
+            for (env in envelopes) {
+                if (env is ParsedEnvelope.ErrorFrame) {
+                    if (env.code == 401 || env.code == 403 || env.code == 16) {
+                        cachedMyActivitySession = null
+                        throw GeminiAuthException(env.message ?: "Требуется повторная авторизация")
+                    }
+                    throw GeminiApiException(env.message ?: "Ошибка Google Активности (код ${env.code})", env.code)
+                }
+            }
+            val wrb = envelopes.filterIsInstance<ParsedEnvelope.WrbFrame>()
+                .firstOrNull { it.rpcId == rpcId }
+                ?: envelopes.filterIsInstance<ParsedEnvelope.WrbFrame>().firstOrNull()
+            val payload = wrb?.payloadJson
+            return if (payload.isNullOrBlank()) {
+                JsonNull
+            } else {
+                runCatching { json.parseToJsonElement(payload) }.getOrDefault(JsonNull)
+            }
+        }
+    }
+
     suspend fun fetchGeminiActivity(): Result<GeminiActivitySummary> = withContext(Dispatchers.IO) {
         runCatching {
-            // Fetch directly via OkHttp using the account's saved Google cookies (no WebView)
             val client = buildMyActivityClient()
-            val req = Request.Builder()
-                .url("https://myactivity.google.com/product/gemini?hl=ru")
-                .get()
-                .header("User-Agent", CHROME_ANDROID_UA)
-                .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                val finalUrl = resp.request.url.toString()
-                val html = resp.body?.string().orEmpty()
-                if (finalUrl.contains("accounts.google.com/ServiceLogin", ignoreCase = true) ||
-                    finalUrl.contains("accounts.google.com/v3/signin", ignoreCase = true)
-                ) {
-                    return@runCatching GeminiActivitySummary(requiresWebAuth = true)
-                }
-                val autoDelete = when {
-                    html.contains("3 мес", ignoreCase = true) -> "Автоудаление: 3 мес."
-                    html.contains("18 мес", ignoreCase = true) -> "Автоудаление: 18 мес."
-                    html.contains("36 мес", ignoreCase = true) -> "Автоудаление: 36 мес."
-                    else -> ""
-                }
-                val items = mutableListOf<GeminiActivityItem>()
-                val seen = linkedSetOf<String>()
-                val rawDataChunks = mutableListOf<String>()
-                val dataRegex = Regex("""AF_initDataCallback\(\{[^}]*?data:(\[[\s\S]*?\])\s*,\s*sideChannel:""")
-                for (m in dataRegex.findAll(html)) {
-                    val chunk = m.groupValues[1]
-                    rawDataChunks.add(chunk)
-                    val el = runCatching { json.parseToJsonElement(chunk) }.getOrNull() ?: continue
-                    extractActivityItemsFromJson(el, items, seen)
-                }
-                val dataCombined = rawDataChunks.joinToString("\n")
-                val hasExplicitEnabled = dataCombined.contains("Параметр включен", ignoreCase = true) ||
-                    dataCombined.contains("Параметр включён", ignoreCase = true) ||
-                    dataCombined.contains("Saving activity", ignoreCase = true) ||
-                    dataCombined.contains("Сохранение включено", ignoreCase = true) ||
-                    (autoDelete.isNotEmpty() && !dataCombined.contains("Параметр выключен", ignoreCase = true))
-                val hasExplicitPaused = dataCombined.contains("Параметр выключен", ignoreCase = true) ||
-                    dataCombined.contains("История приостановлена", ignoreCase = true) ||
-                    dataCombined.contains("Activity is paused", ignoreCase = true) ||
-                    dataCombined.contains("Turned off", ignoreCase = true)
-                val isTrackingEnabled = when {
-                    hasExplicitEnabled && !hasExplicitPaused -> true
-                    hasExplicitPaused -> false
-                    else -> true
-                }
-                GeminiActivitySummary(
-                    isTrackingEnabled = isTrackingEnabled,
-                    autoDeleteLabel = autoDelete,
-                    items = items.take(40),
-                    requiresWebAuth = false
-                )
+            val (html, session) = fetchMyActivityHtmlAndSession(client)
+            if (html.isBlank()) {
+                return@runCatching GeminiActivitySummary(requiresWebAuth = true)
             }
+
+            // ds:1 -> [[[57, 1]]] (57 = Gemini Apps Activity; 1 = ON, 0 = OFF)
+            val ds1 = extractAfInitDataByKey(html, "ds:1") as? JsonArray
+            var trackingStatusInt: Int? = null
+            val ds1List = ds1?.getOrNull(0) as? JsonArray
+            if (ds1List != null) {
+                for (entry in ds1List) {
+                    val pair = entry as? JsonArray ?: continue
+                    if ((pair.getOrNull(0) as? JsonPrimitive)?.intOrNull == 57) {
+                        trackingStatusInt = (pair.getOrNull(1) as? JsonPrimitive)?.intOrNull
+                        break
+                    }
+                }
+            }
+
+            // ds:5 -> [[[57, 1, null..null, "On since ..."], ...]]
+            val ds5 = extractAfInitDataByKey(html, "ds:5") as? JsonArray
+            var sinceLabel = ""
+            val ds5List = ds5?.getOrNull(0) as? JsonArray
+            if (ds5List != null) {
+                for (entry in ds5List) {
+                    val row = entry as? JsonArray ?: continue
+                    if ((row.getOrNull(0) as? JsonPrimitive)?.intOrNull == 57) {
+                        if (trackingStatusInt == null) {
+                            trackingStatusInt = (row.getOrNull(1) as? JsonPrimitive)?.intOrNull
+                        }
+                        sinceLabel = (row.getOrNull(7) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        break
+                    }
+                }
+            }
+
+            // ds:2 -> [null, null, null, 57, retentionEnum, ...] (2 = 18 months)
+            val ds2 = extractAfInitDataByKey(html, "ds:2") as? JsonArray
+            val retentionEnum = (ds2?.getOrNull(4) as? JsonPrimitive)?.intOrNull
+            val autoDelete = when {
+                html.contains("3 мес", ignoreCase = true) || html.contains("3 months", ignoreCase = true) -> "Автоудаление: 3 мес."
+                html.contains("18 мес", ignoreCase = true) || html.contains("18 months", ignoreCase = true) || retentionEnum == 2 -> "Автоудаление: 18 мес."
+                html.contains("36 мес", ignoreCase = true) || html.contains("36 months", ignoreCase = true) -> "Автоудаление: 36 мес."
+                else -> ""
+            }
+
+            // ds:4 -> [items[100], nextPageToken]
+            val ds4 = extractAfInitDataByKey(html, "ds:4") as? JsonArray
+            val items = parseMyActivityItems(ds4?.getOrNull(0) as? JsonArray)
+            val nextPageToken = (ds4?.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+            val isTrackingEnabled = when (trackingStatusInt) {
+                1 -> true
+                0 -> false
+                else -> !html.contains("Параметр выключен", ignoreCase = true) &&
+                    !html.contains("Turned off", ignoreCase = true)
+            }
+
+            GeminiActivitySummary(
+                isTrackingEnabled = isTrackingEnabled,
+                autoDeleteLabel = autoDelete,
+                sinceLabel = sinceLabel,
+                items = items,
+                nextPageToken = nextPageToken,
+                requiresWebAuth = session == null && items.isEmpty()
+            )
         }
     }
 
-    private fun isActivityNoiseString(s: String): Boolean {
-        if (s.length < 3 || s.length > 180) return true
-        if (s.startsWith("http", ignoreCase = true) || s.startsWith("AF_") || s.startsWith("AODP")) return true
-        if (s.contains("googleusercontent", ignoreCase = true) || s.contains("google.com", ignoreCase = true)) return true
-        // Filter out opaque base64/protobuf tokens (no spaces, mostly alnum/_/-/+/=)
-        if (!s.contains(" ") && s.length >= 16 && s.all { it.isLetterOrDigit() || it in "_-+/=." }) return true
-        // Filter out myactivity UI banners/headers
-        val lower = s.lowercase()
-        val noisePrefixes = listOf(
-            "параметр включ",
-            "параметр выключ",
-            "приложения gemini",
-            "история приложений",
-            "история действий",
-            "автоудаление",
-            "gemini apps",
-            "turned on",
-            "turned off",
-            "saving activity",
-            "activity is paused",
-            "удалить",
-            "подробнее",
-            "отключить",
-            "включить"
-        )
-        if (noisePrefixes.any { lower.startsWith(it) || lower == it }) return true
-        return false
-    }
-
-    private fun extractActivityItemsFromJson(
-        el: JsonElement,
-        out: MutableList<GeminiActivityItem>,
-        seen: MutableSet<String>
-    ) {
-        fun walk(node: JsonElement, depth: Int) {
-            if (depth > 10) return
-            when (node) {
-                is JsonArray -> {
-                    val strings = node.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim() }
-                    val title = strings.firstOrNull { s ->
-                        !isActivityNoiseString(s) && s.contains(" ")
-                    }
-                    val timeHint = strings.firstOrNull { s ->
-                        s != title && !isActivityNoiseString(s) &&
-                            s.length in 4..40 &&
-                            (s.contains(":") || s.contains("202") || s.contains("сегодня", true) || s.contains("вчера", true))
-                    }.orEmpty()
-                    if (title != null && seen.add(title)) {
-                        out.add(
-                            GeminiActivityItem(
-                                id = "act_${title.hashCode()}",
-                                title = title,
-                                subtitle = "Приложения Gemini",
-                                timeLabel = timeHint
-                            )
+    suspend fun fetchMoreGeminiActivity(pageToken: String): Result<Pair<List<GeminiActivityItem>, String?>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val client = buildMyActivityClient()
+                val payload = json.encodeToString(
+                    buildJsonArray {
+                        add(
+                            buildJsonArray {
+                                repeat(7) { add(JsonNull) }
+                                add(buildJsonArray { add(JsonPrimitive("bard")) })
+                            }
                         )
-                    } else {
-                        node.forEach { walk(it, depth + 1) }
+                        add(JsonPrimitive(pageToken))
+                        add(JsonPrimitive(100))
                     }
-                }
-                is JsonObject -> node.values.forEach { walk(it, depth + 1) }
-                else -> Unit
+                )
+                val root = executeMyActivityBatchRpc(client, RPC_MYACTIVITY_LIST, payload) as? JsonArray
+                val items = parseMyActivityItems(root?.getOrNull(0) as? JsonArray)
+                val nextToken = (root?.getOrNull(1) as? JsonPrimitive)?.contentOrNull
+                    ?.takeIf { it.isNotBlank() && it != pageToken }
+                Pair(items, nextToken)
             }
         }
-        walk(el, 0)
+
+    suspend fun deleteGeminiActivityItem(deleteToken: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = deleteToken.trim()
+            require(clean.isNotEmpty() && !clean.startsWith("act_")) {
+                "Эту запись нельзя удалить без токена Google Активности"
+            }
+            val client = buildMyActivityClient()
+            val payload = json.encodeToString(
+                buildJsonArray {
+                    add(
+                        buildJsonArray {
+                            repeat(7) { add(JsonNull) }
+                            add(buildJsonArray { add(JsonPrimitive("bard")) })
+                        }
+                    )
+                    add(buildJsonArray { add(JsonPrimitive(clean)) })
+                }
+            )
+            executeMyActivityBatchRpc(client, RPC_MYACTIVITY_DELETE, payload)
+            Unit
+        }
+    }
+
+    suspend fun deleteAllGeminiActivity(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = buildMyActivityClient()
+            val nowSec = (System.currentTimeMillis() / 1000L).toString()
+            var continuationToken: String? = null
+            var step = 0
+            while (step < 15) {
+                step++
+                val payload = json.encodeToString(
+                    buildJsonArray {
+                        add(
+                            buildJsonArray {
+                                repeat(7) { add(JsonNull) }
+                                add(buildJsonArray { add(JsonPrimitive("bard")) })
+                            }
+                        )
+                        add(JsonNull)
+                        add(
+                            buildJsonArray {
+                                add(
+                                    buildJsonArray {
+                                        add(buildJsonArray { add(JsonPrimitive("0")); add(JsonPrimitive(0)) })
+                                        add(buildJsonArray { add(JsonPrimitive(nowSec)); add(JsonPrimitive(0)) })
+                                    }
+                                )
+                            }
+                        )
+                        if (!continuationToken.isNullOrBlank()) {
+                            add(JsonPrimitive(continuationToken))
+                        }
+                    }
+                )
+                val resp = executeMyActivityBatchRpc(client, RPC_MYACTIVITY_DELETE, payload) as? JsonArray
+                val nextCont = (resp?.getOrNull(3) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                if (nextCont == null || nextCont == continuationToken) break
+                continuationToken = nextCont
+            }
+            Unit
+        }
     }
 
     suspend fun setGeminiActivityEnabled(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val client = buildMyActivityClient()
-            val pageReq = Request.Builder()
-                .url("https://myactivity.google.com/product/gemini?hl=ru")
-                .get()
-                .header("User-Agent", CHROME_ANDROID_UA)
-                .build()
-            val html = client.newCall(pageReq).execute().use { it.body?.string().orEmpty() }
-            val at = extractRegexGroup(REGEX_SNLM0E, html)
+            val session = cachedMyActivitySession
+                ?: fetchMyActivityHtmlAndSession(client).second
                 ?: throw GeminiAuthException("Требуется повторная авторизация для изменения настроек активности")
-            val fSidAct = extractRegexGroup(REGEX_FDRFJE, html)
-            val blAct = extractRegexGroup(REGEX_CFB2H, html)
+            val activeSession = if (session.thykhd.isNullOrBlank()) {
+                fetchMyActivityHtmlAndSession(client).second ?: session
+            } else {
+                session
+            }
+            val thykhdToken = activeSession.thykhd
+                ?: throw GeminiAuthException("Не удалось получить токен подтверждения (thykhd). Обновите страницу активности.")
 
-            val urlBuilder = "https://myactivity.google.com/_/FootprintsMyactivityUi/data/batchexecute".toHttpUrl().newBuilder()
-                .addQueryParameter("rpcids", "y3VFHd")
-                .addQueryParameter("source-path", "/product/gemini")
-                .addQueryParameter("hl", "ru")
-                .addQueryParameter("_reqid", nextReqId().toString())
-                .addQueryParameter("rt", "c")
-            blAct?.takeIf { it.isNotBlank() }?.let { urlBuilder.addQueryParameter("bl", it) }
-            fSidAct?.takeIf { it.isNotBlank() }?.let { urlBuilder.addQueryParameter("f.sid", it) }
-
-            val inner = if (enabled) "[1,null,true]" else "[1,null,false]"
-            val fReq = json.encodeToString(
+            val payload = json.encodeToString(
                 buildJsonArray {
-                    add(buildJsonArray {
-                        add(buildJsonArray {
-                            add(JsonPrimitive("y3VFHd"))
-                            add(JsonPrimitive(inner))
-                            add(JsonNull)
-                            add(JsonPrimitive("generic"))
-                        })
-                    })
+                    add(JsonPrimitive(57))
+                    add(JsonPrimitive(enabled))
+                    add(JsonPrimitive(activeSession.hl))
+                    add(JsonPrimitive(activeSession.bl.orEmpty()))
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(JsonPrimitive(thykhdToken))
                 }
             )
-            val form = FormBody.Builder().add("f.req", fReq).add("at", at).build()
-            val postReq = Request.Builder()
-                .url(urlBuilder.build().toString())
-                .post(form)
-                .header("Content-Type", CONTENT_TYPE_FORM)
-                .header("Origin", "https://myactivity.google.com")
-                .header("Referer", "https://myactivity.google.com/product/gemini")
-                .header("User-Agent", CHROME_ANDROID_UA)
-                .header("X-Same-Domain", "1")
-                .build()
-            client.newCall(postReq).execute().use { resp ->
-                if (!resp.isSuccessful) throw GeminiApiException("HTTP ${resp.code}", resp.code)
-            }
+            executeMyActivityBatchRpc(client, RPC_MYACTIVITY_TOGGLE, payload)
             Unit
         }
     }
@@ -4166,6 +4488,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val RPC_DELETE_MANAGED_SKILL = "SL49ud"
         private const val RPC_LIST_CONNECTORS_DETAIL = "uPDUsc"
         private const val RPC_LIST_DISCOVER_CATALOG = "zkZXrc"
+        private const val RPC_LIST_MEMORIES = "ZKcapf"
+        private const val RPC_CREATE_MEMORY = "xVRQX"
+        private const val RPC_UPDATE_MEMORY = "gSnMcd"
+        private const val RPC_DELETE_MEMORY = "Ok9j9b"
+        private const val RPC_DELETE_ALL_MEMORIES = "YgU2Cc"
+        private const val RPC_MYACTIVITY_LIST = "y3VFHd"
+        private const val RPC_MYACTIVITY_DELETE = "TmdDAd"
+        private const val RPC_MYACTIVITY_TOGGLE = "OYyqye"
         private const val GQL_AGENT_HISTORY_SIG = "2/QMolJZ96XV6jxlahv89nYS8oBR/FI1cyzIJoE3KJyOw="
         private const val GQL_AGENT_HISTORY_FALLBACK_SIG = "2/Y51MFTmp0NkjNFqhUGVifTT8YFwXWzriyE69LJxeDWY="
         private const val GQL_MARK_AGENT_READ_SIG = "2/vQEyuJ/E8fLV1ln/Z9qqL7HEDeUo+FcV1dsCYDJwOEQ="

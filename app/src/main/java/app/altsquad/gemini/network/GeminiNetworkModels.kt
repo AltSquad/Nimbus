@@ -78,19 +78,25 @@ internal data class ParsedCandidate(
 data class SavedInfoItem(
     val id: String,
     val text: String,
-    val isEnabled: Boolean = true
+    val isEnabled: Boolean = true,
+    val createdAtSeconds: Long? = null
 )
 
 data class GeminiActivityItem(
     val id: String,
     val title: String,
     val subtitle: String = "",
-    val timeLabel: String = ""
+    val timeLabel: String = "",
+    val responseSnippet: String = "",
+    val chatUrl: String? = null,
+    val timestampMicros: Long? = null
 )
 
 data class GeminiActivitySummary(
     val isTrackingEnabled: Boolean = true,
     val autoDeleteLabel: String = "",
+    val sinceLabel: String = "",
     val items: List<GeminiActivityItem> = emptyList(),
+    val nextPageToken: String? = null,
     val requiresWebAuth: Boolean = false
 )
