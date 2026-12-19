@@ -2334,6 +2334,7 @@ private fun OverlayMinimizedStarView(
     val liveMuted by liveClient.isMuted.collectAsState()
     val liveSpeaking by liveClient.isModelSpeaking.collectAsState()
     val liveExecTool by liveClient.isExecutingTool.collectAsState()
+    val liveTaskActive by liveClient.isTaskActive.collectAsState()
     val liveStatusText by liveClient.statusText.collectAsState()
     val liveErrorMsg by liveClient.errorMessage.collectAsState()
 
@@ -2346,7 +2347,7 @@ private fun OverlayMinimizedStarView(
 
     val starStateCode = if (isLiveDiveActive) {
         when {
-            liveExecTool -> 2
+            liveExecTool || liveTaskActive -> 2
             liveSpeaking -> 3
             liveConnState == LiveConnectionState.CONNECTED && !liveMuted -> 1
             liveConnState == LiveConnectionState.CONNECTING -> 2
@@ -2480,8 +2481,7 @@ private fun OverlayMinimizedStarView(
                     if (isLiveDiveActive) {
                         NimbusHaptics.tick(context)
                         when {
-                            liveSpeaking -> liveClient.interruptModel()
-                            liveExecTool -> liveClient.cancelActiveToolCall()
+                            liveSpeaking || liveExecTool || liveTaskActive -> liveClient.interruptModel()
                             liveConnState != LiveConnectionState.CONNECTED &&
                                 liveConnState != LiveConnectionState.CONNECTING -> onStartLiveDiveAgent()
                             else -> {

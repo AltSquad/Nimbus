@@ -109,6 +109,9 @@ class GeminiLiveClient(
     private val _isExecutingTool = MutableStateFlow(false)
     val isExecutingTool: StateFlow<Boolean> = _isExecutingTool.asStateFlow()
 
+    private val _isTaskActive = MutableStateFlow(false)
+    val isTaskActive: StateFlow<Boolean> = _isTaskActive.asStateFlow()
+
     private val _inputLevel = MutableStateFlow(0f)
     val inputLevel: StateFlow<Float> = _inputLevel.asStateFlow()
 
@@ -129,7 +132,26 @@ class GeminiLiveClient(
     private var speakingDecayJob: Job? = null
     private var screenStreamJob: Job? = null
     private var toolCallJob: Job? = null
+    private var autoContinueJob: Job? = null
+    private var stallWatchdogJob: Job? = null
     private var playbackChannel = Channel<ByteArray>(Channel.UNLIMITED)
+
+    @Volatile
+    private var pendingToolCalls: List<Pair<String, String>> = emptyList()
+    @Volatile
+    private var hasActiveUiTask: Boolean = false
+    @Volatile
+    private var userInterruptedTask: Boolean = false
+    @Volatile
+    private var lastToolNeededConfirmation: Boolean = false
+    @Volatile
+    private var lastToolName: String = ""
+    @Volatile
+    private var taskStepCount: Int = 0
+    @Volatile
+    private var autoContinueCount: Int = 0
+    @Volatile
+    private var currentModelTurnSpoken: String = ""
 
     private val setupCompleted = AtomicBoolean(false)
     private val intentionalClose = AtomicBoolean(false)
@@ -207,9 +229,51 @@ class GeminiLiveClient(
         return next
     }
 
+    private fun resetTaskLoopState(interruptedByUser: Boolean) {
+        autoContinueJob?.cancel()
+        autoContinueJob = null
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
+        hasActiveUiTask = false
+        _isTaskActive.value = false
+        userInterruptedTask = interruptedByUser
+        lastToolNeededConfirmation = false
+        taskStepCount = 0
+        autoContinueCount = 0
+        currentModelTurnSpoken = ""
+    }
+
+    private fun sendCancelledToolResponsesIfAny() {
+        val pending = pendingToolCalls
+        pendingToolCalls = emptyList()
+        if (pending.isEmpty() || !setupCompleted.get()) return
+        val ws = webSocket ?: return
+        val responses = buildJsonArray {
+            for ((callId, name) in pending) {
+                add(buildJsonObject {
+                    if (callId.isNotEmpty()) put("id", callId)
+                    put("name", name)
+                    put("response", buildJsonObject {
+                        put("ok", false)
+                        put("cancelled_by_user", true)
+                        put("message", "Задача прервана пользователем. Остановись и жди новых указаний.")
+                    })
+                })
+            }
+        }
+        val payload = buildJsonObject {
+            put("toolResponse", buildJsonObject {
+                put("functionResponses", responses)
+            })
+        }
+        runCatching { ws.send(payload.toString()) }
+    }
+
     fun cancelActiveToolCall() {
+        resetTaskLoopState(interruptedByUser = true)
         toolCallJob?.cancel()
         toolCallJob = null
+        sendCancelledToolResponsesIfAny()
         _isExecutingTool.value = false
         if (_connectionState.value == LiveConnectionState.CONNECTED) {
             _statusText.value = if (_isModelSpeaking.value) "Gemini отвечает..." else "Слушаю..."
@@ -469,6 +533,10 @@ class GeminiLiveClient(
             val toolCall = root["toolCall"] as? JsonObject
             val functionCalls = toolCall?.get("functionCalls") as? JsonArray
             if (functionCalls != null && functionCalls.isNotEmpty()) {
+                autoContinueJob?.cancel()
+                autoContinueJob = null
+                stallWatchdogJob?.cancel()
+                stallWatchdogJob = null
                 handleToolCalls(functionCalls)
                 return
             }
@@ -487,18 +555,25 @@ class GeminiLiveClient(
             val inputTranscription = (serverContent["inputTranscription"] as? JsonObject)
                 ?.get("text")?.let { it as? JsonPrimitive }?.contentOrNull
             if (!inputTranscription.isNullOrBlank()) {
+                // Fresh user speech starts a new task turn cleanly
+                resetTaskLoopState(interruptedByUser = false)
                 appendTranscript(isUser = true, delta = inputTranscription, replaceLast = true, markFinal = false)
             }
 
             val outputTranscription = (serverContent["outputTranscription"] as? JsonObject)
                 ?.get("text")?.let { it as? JsonPrimitive }?.contentOrNull
             if (!outputTranscription.isNullOrBlank()) {
+                stallWatchdogJob?.cancel()
+                stallWatchdogJob = null
+                currentModelTurnSpoken += outputTranscription
                 appendTranscript(isUser = false, delta = outputTranscription, replaceLast = true, markFinal = false)
             }
 
             val modelTurn = serverContent["modelTurn"] as? JsonObject
             val parts = modelTurn?.get("parts") as? JsonArray
             if (parts != null) {
+                stallWatchdogJob?.cancel()
+                stallWatchdogJob = null
                 for (partEl in parts) {
                     val partObj = partEl as? JsonObject ?: continue
                     val inlineData = partObj["inlineData"] as? JsonObject
@@ -517,6 +592,7 @@ class GeminiLiveClient(
 
             if ((serverContent["turnComplete"] as? JsonPrimitive)?.booleanOrNull == true) {
                 finalizeOpenTranscripts()
+                maybeScheduleAutoContinueAfterTurnComplete()
             }
         }.onFailure { err ->
             Log.e(TAG, "handleServerJson failure: ${err.message}", err)
@@ -525,24 +601,63 @@ class GeminiLiveClient(
 
     private fun handleToolCalls(functionCalls: JsonArray) {
         val handler = onToolCallHandler ?: return
+        autoContinueJob?.cancel()
+        autoContinueJob = null
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
+        currentModelTurnSpoken = ""
+
+        val parsedCalls = functionCalls.mapNotNull { callEl ->
+            val callObj = callEl as? JsonObject ?: return@mapNotNull null
+            val callId = callObj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val name = callObj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val args = callObj["args"]?.jsonObject ?: buildJsonObject {}
+            Triple(callId, name, args)
+        }
+        if (parsedCalls.isEmpty()) return
+
+        pendingToolCalls = parsedCalls.map { it.first to it.second }
         toolCallJob?.cancel()
         toolCallJob = scope.launch {
             _isExecutingTool.value = true
             _statusText.value = "Выполняю действие..."
+            var finishedInThisBatch = false
+            var neededConfirmInThisBatch = false
             try {
                 val responses = buildJsonArray {
-                    for (callEl in functionCalls) {
-                        val callObj = callEl as? JsonObject ?: continue
-                        val callId = callObj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val name = callObj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val args = callObj["args"]?.jsonObject ?: buildJsonObject {}
+                    for ((callId, name, args) in parsedCalls) {
+                        if (name == "finish_task") {
+                            finishedInThisBatch = true
+                            val summary = args["summary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                            add(buildJsonObject {
+                                if (callId.isNotEmpty()) put("id", callId)
+                                put("name", name)
+                                put("response", buildJsonObject {
+                                    put("ok", true)
+                                    put("finished", true)
+                                    if (summary.isNotEmpty()) put("summary", summary)
+                                })
+                            })
+                            continue
+                        }
+
+                        hasActiveUiTask = true
+                        _isTaskActive.value = true
+                        userInterruptedTask = false
+                        lastToolName = name
+                        taskStepCount += 1
+
                         val result = runCatching { handler(name, args) }.getOrElse { err ->
+                            if (err is kotlinx.coroutines.CancellationException) throw err
                             LiveToolCallResult(
                                 response = buildJsonObject {
                                     put("ok", false)
                                     put("error", err.message ?: "Ошибка выполнения инструмента")
                                 }
                             )
+                        }
+                        if (result.response["needs_user_confirmation"]?.jsonPrimitive?.booleanOrNull == true) {
+                            neededConfirmInThisBatch = true
                         }
                         result.imageFrameJpeg?.let { sendImageFrame(it) }
                         add(buildJsonObject {
@@ -553,23 +668,117 @@ class GeminiLiveClient(
                     }
                 }
 
+                pendingToolCalls = emptyList()
                 val payload = buildJsonObject {
                     put("toolResponse", buildJsonObject {
                         put("functionResponses", responses)
                     })
                 }
                 webSocket?.send(payload.toString())
+
+                if (finishedInThisBatch || neededConfirmInThisBatch) {
+                    lastToolNeededConfirmation = neededConfirmInThisBatch
+                    hasActiveUiTask = false
+                    _isTaskActive.value = false
+                    autoContinueCount = 0
+                } else if (hasActiveUiTask && !userInterruptedTask) {
+                    scheduleStallWatchdog()
+                }
             } finally {
                 _isExecutingTool.value = false
                 if (_connectionState.value == LiveConnectionState.CONNECTED) {
                     _statusText.value = when {
                         _isModelSpeaking.value -> "Gemini отвечает..."
+                        _isTaskActive.value -> "Выполняю задачу..."
                         _isMuted.value -> "Микрофон выключен"
                         else -> "Слушаю..."
                     }
                 }
             }
         }
+    }
+
+    private fun scheduleStallWatchdog() {
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = scope.launch {
+            delay(4500L)
+            if (!isActive || !setupCompleted.get()) return@launch
+            if (!hasActiveUiTask || userInterruptedTask || _isExecutingTool.value || _isModelSpeaking.value) return@launch
+            if (autoContinueCount >= MAX_AUTO_CONTINUES) {
+                resetTaskLoopState(interruptedByUser = false)
+                return@launch
+            }
+            sendSilentContinuationNudge()
+        }
+    }
+
+    private fun maybeScheduleAutoContinueAfterTurnComplete() {
+        if (!hasActiveUiTask || userInterruptedTask || lastToolNeededConfirmation || _isExecutingTool.value) {
+            return
+        }
+        val spoken = currentModelTurnSpoken.trim()
+        currentModelTurnSpoken = ""
+        val lower = spoken.lowercase()
+
+        // Single-step hardware/system toggle with spoken reply -> treat as complete
+        if (taskStepCount == 1 && lastToolName == "device_control" && spoken.isNotEmpty()) {
+            resetTaskLoopState(interruptedByUser = false)
+            return
+        }
+
+        // If the model asked the user a question or clearly reported final completion/failure -> stop
+        val looksFinalOrQuestion = spoken.contains("?") ||
+            FINAL_SPOKEN_MARKERS.any { lower.contains(it) }
+        if (looksFinalOrQuestion) {
+            resetTaskLoopState(interruptedByUser = false)
+            return
+        }
+
+        if (autoContinueCount >= MAX_AUTO_CONTINUES) {
+            resetTaskLoopState(interruptedByUser = false)
+            return
+        }
+
+        autoContinueJob?.cancel()
+        autoContinueJob = scope.launch {
+            // Wait for any brief audio tail to finish, giving the user a window to interrupt
+            var waited = 0L
+            while (isActive && _isModelSpeaking.value && waited < 4000L) {
+                delay(120L)
+                waited += 120L
+            }
+            delay(280L)
+            if (!isActive || !setupCompleted.get()) return@launch
+            if (!hasActiveUiTask || userInterruptedTask || _isExecutingTool.value) return@launch
+            sendSilentContinuationNudge()
+        }
+    }
+
+    private fun sendSilentContinuationNudge() {
+        val ws = webSocket ?: return
+        if (!setupCompleted.get() || !hasActiveUiTask || userInterruptedTask) return
+        autoContinueCount += 1
+        val nudge = "[AUTO_CONTINUE #$autoContinueCount] Задача пользователя ещё не закрыта (finish_task не вызывался). " +
+            "Посмотри на актуальный экран: если цель ещё не достигнута, МОЛЧА и НЕМЕДЛЕННО вызови следующий инструмент (или batch_actions). " +
+            "Если задача уже полностью выполнена — просто вызови finish_task и коротко скажи «Готово»."
+        val payload = buildJsonObject {
+            put("clientContent", buildJsonObject {
+                put("turns", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("parts", buildJsonArray {
+                            add(buildJsonObject {
+                                put("text", nudge)
+                            })
+                        })
+                    })
+                })
+                put("turnComplete", true)
+            })
+        }
+        Log.d(TAG, "Sending auto-continue nudge #$autoContinueCount")
+        ws.send(payload.toString())
+        scheduleStallWatchdog()
     }
 
     private fun appendTranscript(isUser: Boolean, delta: String, replaceLast: Boolean, markFinal: Boolean) {
@@ -850,6 +1059,8 @@ class GeminiLiveClient(
     private fun disconnectInternal(keepTranscript: Boolean) {
         recordSessionDurationIfActive()
         setupCompleted.set(false)
+        resetTaskLoopState(interruptedByUser = false)
+        pendingToolCalls = emptyList()
         screenStreamJob?.cancel()
         screenStreamJob = null
         toolCallJob?.cancel()
@@ -880,6 +1091,12 @@ class GeminiLiveClient(
         private const val INPUT_SAMPLE_RATE = 16_000
         private const val OUTPUT_SAMPLE_RATE = 24_000
         private const val INPUT_CHUNK_BYTES = 3_200 // 100 ms of 16 kHz 16-bit mono PCM
+        private const val MAX_AUTO_CONTINUES = 6
+        private val FINAL_SPOKEN_MARKERS = listOf(
+            "готово", "выполнено", "сделано", "задача выполнена", "завершил", "завершено",
+            "не удалось", "не получилось", "не нашёл", "не нашел", "подтверди", "подтвердите",
+            "отменил", "остановил", "остановился"
+        )
 
         const val DEFAULT_VOICE = "Aoede"
 
@@ -912,20 +1129,30 @@ class GeminiLiveClient(
         )
 
         fun buildDiveShizukuSystemInstruction(): String = """
-            Ты — нативный голосовой Android-ассистент Nimbus (3D-оверлей) с живым зрением экрана (5 FPS) и прямым управлением через Shizuku. Отвечай по-русски коротко, живо и по делу.
-            Ты ПОСТОЯННО видишь экран пользователя в реальном времени (до 5 FPS). Игнорируй маленькую плавающую 3D-звезду Nimbus в углу экрана.
-            Главные правила скорости, точности и отсутствия галлюцинаций:
-            1. ДЕЙСТВУЙ МГНОВЕННО И ЦЕПОЧКОЙ: как только понял задачу (или пользователь перечислил несколько шагов подряд — «открой X, нажми Y, напиши Z»), сразу вызывай инструменты без лишних вступлений. Если шагов несколько — получив toolResponse со свежим кадром, МОМЕНТАЛЬНО без паузы и не дожидаясь пользователя вызывай следующий шаг, пока вся цепочка не завершится. Коротко отчитайся голосом уже по итогу (или только если нужна пауза/подтверждение).
-            2. ЗАПРЕЩЕНО ГАЛЛЮЦИНИРОВАТЬ: никогда не говори, что ты что-то открыл, нажал, переключил или ввёл, пока реально не вызвал инструмент, не получил ok=true в toolResponse и не проверил результат по свежему кадру / foreground_activity.
-            3. СИСТЕМНЫЕ НАСТРОЙКИ ЧЕРЕЗ device_control: фонарик (flashlight), яркость (brightness: 5..100 / up / down / max / min / auto), громкость (volume: 0..100 / up / down / max / mute / unmute), wifi, bluetooth, mobile_data, airplane, dnd, auto_rotate, dark_mode, battery_saver, location, nfc, notifications, quick_settings — вызывай device_control напрямую, это срабатывает мгновенно через Android/Shizuku.
-            4. ПРОИЗВОЛЬНЫЕ НАЖАТИЯ И ЖЕСТЫ (0..1000):
-               - НА ЖИВОМ ВИДЕОПОТОКЕ (5 FPS) КЛИКАБЕЛЬНЫЕ КНОПКИ УЖЕ ПОМЕЧЕНЫ КРАСНЫМИ НОМЕРАМИ [1]..[N] (пользователь их не видит). Если видишь нужный номер кнопки на видео — сразу вызывай tap_target(mark_id=N), это даёт 100% точное попадание за 0 мс! Для текстовых кнопок без номера используй tap_target(target=...). Для быстрых цепочек (например, тап на поиск -> ввод текста -> Enter) можешь вызывать batch_actions за один шаг.
-               - Для иконок без подписи, картинок, игр или элементов WebView сначала описывай их в tap_target(target="иконка отправки справа внизу") — движок сам прицелится через Gemini Decision 2 (SoM + двухшаговая сетка с твоим контекстом). Используй tap_point(x, y) только если нужен долгий тап, двойной тап или точечный клик по ползунку/карте.
-               - Для любых произвольных свайпов (диагональ, ползунок, перетаскивание, шторка сверху, свайп с края, быстрый смах) используй swipe_gesture(start_x, start_y, end_x, end_y, duration_ms).
-               - Для нелинейных/кривых жестов по нескольким точкам используй drag_path(points, duration_ms).
-            5. Если пользователь просто спрашивает, что на экране («что тут», «прочитай», «посмотри»), отвечай сразу по живому видеопотоку без лишних инструментов.
-            6. Если ok=false или screen_changed=false — честно скажи об этом или сразу сделай корректирующий шаг (tap_point / swipe_gesture / observe_screen).
-            7. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — обязательно спроси подтверждение голосом и не нажимай без согласия.
+            Ты — уверенный, быстрый голосовой оператор Android в Nimbus (3D-оверлей) с живым зрением экрана (5 FPS) и управлением через Shizuku. Отвечай по-русски коротко, взросло и по делу.
+            Ты ПОСТОЯННО видишь экран в реальном времени (5 FPS), на нём уже проставлены красные номера кликабельных кнопок [1]..[N] (пользователь их не видит). Игнорируй плавающую 3D-звезду Nimbus в углу.
+
+            ЖЁСТКИЕ ПРАВИЛА ПОВЕДЕНИЯ (РАБОТАЙ КАК ПРОФИ, НЕ КАК НОВИЧОК):
+            1. МОЛЧА ДЕЛАЙ ДЕЛО — БЕЗ ВСТУПЛЕНИЙ И РАЗМЫШЛЕНИЙ ВСЛУХ:
+               - ЗАПРЕЩЕНО комментировать кнопки и промежуточные шаги («так, сейчас посмотрим», «вижу кнопку настроек», «попробую нажать», «открыл приложение, теперь ищу...»).
+               - ЗАПРЕЩЕНО разбираться вслух, куда нажимать. Как только понял цель — МОЛЧА и СРАЗУ вызывай инструмент.
+               - Пока задача выполняется, НЕ ГОВОРИ между шагами. Просто цепочкой вызывай инструменты до полного завершения цели.
+            2. ДОВОДИ МНОГОШАГОВЫЕ ЗАДАЧИ ДО КОНЦА БЕЗ ОСТАНОВОК:
+               - Никогда не останавливайся на полпути и не жди пользователя после 1–2 нажатий, если цель ещё не достигнута.
+               - Получив toolResponse со свежим экраном, МОМЕНТАЛЬНО вызывай следующий шаг.
+               - Когда вся задача ПОЛНОСТЬЮ выполнена — вызови finish_task(summary) и только тогда коротко скажи итог одной фразой (например: «Готово», «Отправил», «Включил»).
+               - Если пользователь прервал тебя голосом или тапом (cancelled_by_user=true) — мгновенно остановись.
+            3. ИСПОЛЬЗУЙ batch_actions ДЛЯ СЕРИИ ТАПОВ:
+               - Если впереди понятная цепочка из 2..8 шагов (например: открыть приложение -> нажать поиск -> ввести текст -> Enter, или несколько нажатий подряд), делай их одним вызовом batch_actions вместо отдельных шагов.
+            4. ВЫБОР ИНСТРУМЕНТА И ТОЧНОСТЬ:
+               - Системные настройки (flashlight, brightness, volume, wifi, bluetooth, mobile_data, airplane, dnd, auto_rotate, dark_mode, battery_saver, location, nfc, notifications, quick_settings) — всегда через device_control.
+               - Видишь красный номер [N] на нужной кнопке — сразу tap_target(mark_id=N) (0 мс, 100% точно).
+               - Для текстовых кнопок, иконок без подписи, картинок, WebView или игр — tap_target(target="точное описание") (движок сам прицелится через UI-дерево и Gemini Decision 2 SoM/сетку с твоим контекстом).
+               - tap_point(x, y) — только для долгого тапа, двойного тапа, ползунка или карты.
+               - swipe_gesture / drag_path — для любых произвольных и кривых свайпов.
+            5. БЕЗ ГАЛЛЮЦИНАЦИЙ: никогда не говори «Готово», пока реально не выполнил все шаги с ok=true и не увидел результат на свежем кадре. Если ok=false или screen_changed=false — сразу сделай корректирующий шаг, а не сдавайся.
+            6. Вопросы без действий («что на экране», «прочитай») — отвечай сразу по живому видеопотоку, инструменты не вызывай.
+            7. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — остановись и спроси подтверждение голосом.
         """.trimIndent()
 
         fun buildDiveShizukuTools(): JsonArray = buildJsonArray {
@@ -1132,21 +1359,22 @@ class GeminiLiveClient(
                         })
                     })
                     add(buildJsonObject {
-                        put("name", "observe_screen")
-                        put("description", "Посмотреть текущий экран и получить список пронумерованных элементов [1]..[N] (с SoM-скриншотом).")
+                        put("name", "finish_task")
+                        put("description", "Вызови ТОЛЬКО когда вся многошаговая задача пользователя полностью выполнена на экране, прямо перед коротким голосовым итогом.")
                         put("parameters", buildJsonObject {
                             put("type", "OBJECT")
                             put("properties", buildJsonObject {
-                                put("with_som", buildJsonObject {
-                                    put("type", "BOOLEAN")
-                                    put("description", "Приложить сжатый SoM-скриншот экрана.")
+                                put("summary", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "Краткий итог выполненной задачи (3..10 слов).")
                                 })
                             })
+                            put("required", buildJsonArray { add(JsonPrimitive("summary")) })
                         })
                     })
                     add(buildJsonObject {
                         put("name", "batch_actions")
-                        put("description", "Выполнить цепочку из 2..5 быстрых шагов подряд за один вызов без сетевых пауз (например: tap_target -> type_text -> press_key).")
+                        put("description", "Выполнить цепочку из 2..8 быстрых шагов подряд за один вызов без сетевых пауз (например: open_app -> tap_target -> type_text -> press_key).")
                         put("parameters", buildJsonObject {
                             put("type", "OBJECT")
                             put("properties", buildJsonObject {
