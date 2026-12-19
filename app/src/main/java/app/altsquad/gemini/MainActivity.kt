@@ -1,7 +1,11 @@
 package app.altsquad.gemini
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -16,12 +20,22 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import app.altsquad.gemini.assistant.AssistantConstants
@@ -77,6 +91,52 @@ class MainActivity : ComponentActivity() {
                 amoledBlack = uiState.settings.amoledBlack,
                 useNdotHeadings = uiState.settings.useNdotHeadings
             ) {
+                var crashLog by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(Unit) {
+                    crashLog = NimbusApp.consumeCrashReport(applicationContext)
+                }
+                crashLog?.let { report ->
+                    AlertDialog(
+                        onDismissRequest = {
+                            NimbusApp.clearCrashReport(applicationContext)
+                            crashLog = null
+                        },
+                        title = { Text("Лог последнего вылета") },
+                        text = {
+                            Text(
+                                text = report,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                modifier = Modifier
+                                    .heightIn(max = 320.dp)
+                                    .verticalScroll(rememberScrollState())
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Nimbus Crash", report))
+                                    Toast.makeText(applicationContext, "Лог скопирован", Toast.LENGTH_SHORT).show()
+                                    NimbusApp.clearCrashReport(applicationContext)
+                                    crashLog = null
+                                }
+                            ) {
+                                Text("Копировать")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    NimbusApp.clearCrashReport(applicationContext)
+                                    crashLog = null
+                                }
+                            ) {
+                                Text("Закрыть")
+                            }
+                        }
+                    )
+                }
+
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
