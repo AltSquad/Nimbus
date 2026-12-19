@@ -152,9 +152,13 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     }
                 }
             }
-            val webViewCookieStr = runCatching {
-                CookieManager.getInstance().getCookie(url.toString())
-            }.getOrNull()
+            // Only fall back to WebView CookieManager when vault has no active account cookies,
+            // preventing stale cookies from a previously signed-in account from leaking into requests.
+            val webViewCookieStr = if (cookieVault.getAllCookies().isEmpty()) {
+                runCatching { CookieManager.getInstance().getCookie(url.toString()) }.getOrNull()
+            } else {
+                null
+            }
             if (!webViewCookieStr.isNullOrBlank()) {
                 for (pair in webViewCookieStr.split(';')) {
                     val eqIdx = pair.indexOf('=')
@@ -411,6 +415,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             }
             if (guestRequested) {
                 cookieJar.clear()
+        imageHostCookies.clear()
             }
 
             val request = Request.Builder()
@@ -1059,6 +1064,13 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
     suspend fun fetchUsageLimits(): Result<RealUsageLimits> = withContext(Dispatchers.IO) {
         runCatching {
+            ensureSessionReady()
+            if (_isGuestSession.value || snlm0e.isNullOrBlank()) {
+                return@runCatching RealUsageLimits(
+                    planLabel = "Гость",
+                    fetchedAtMs = System.currentTimeMillis()
+                )
+            }
             val payload = executeBatchRpc(
                 rpcId = RPC_USAGE_LIMITS,
                 payloadJson = "[]",
@@ -1078,8 +1090,9 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 4 -> "AI Plus"
                 else -> null
             }
-            if (tierCode in setOf(2, 3, 4, 6)) {
-                _hasProSubscription.value = true
+            when (tierCode) {
+                1 -> _hasProSubscription.value = false
+                2, 3, 4, 6 -> _hasProSubscription.value = true
             }
             val resolvedPlan = planFromTier ?: if (_hasProSubscription.value) "PRO" else "Free"
 
@@ -1119,8 +1132,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     )
 
                     when (periodEnum) {
-                        1 -> if (currentWindow == null) currentWindow = window
-                        2 -> if (weeklyWindow == null) weeklyWindow = window
+                        1 -> if (currentWindow == null || window.percentUsed > currentWindow!!.percentUsed) {
+                            currentWindow = window
+                        }
+                        2 -> if (weeklyWindow == null || window.percentUsed > weeklyWindow!!.percentUsed) {
+                            weeklyWindow = window
+                        }
                     }
                 }
             }

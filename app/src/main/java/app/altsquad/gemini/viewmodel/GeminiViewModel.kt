@@ -634,7 +634,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            syncWebViewCookiesFromVault()
+            syncWebViewCookiesFromVault(clearExistingFirst = true)
         }
         initializeRemoteSession(allowGuest = false)
         startAutoCookieRotationIfNeeded()
@@ -764,10 +764,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         syncWebViewCookiesFromVault()
     }
 
-    private fun syncWebViewCookiesFromVault() {
+    private fun syncWebViewCookiesFromVault(clearExistingFirst: Boolean = false) {
         runCatching {
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
+            if (clearExistingFirst) {
+                cm.removeAllCookies(null)
+                cm.flush()
+            }
 
             // 1. Purge poisoned wildcard/cross-host cookies left by earlier builds (fixes Google CookieMismatch).
             val poisonedDotGoogleNames = listOf(
