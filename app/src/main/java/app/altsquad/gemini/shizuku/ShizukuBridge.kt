@@ -175,7 +175,7 @@ class ShizukuBridge(context: Context) {
     suspend fun getScreenResolution(): Pair<Int, Int>? = withContext(Dispatchers.IO) {
         // Prefer live orientation-aware DisplayMetrics (adapts automatically to portrait & landscape)
         runCatching {
-            val dm = context.resources.displayMetrics
+            val dm = appContext.resources.displayMetrics
             if (dm.widthPixels >= 240 && dm.heightPixels >= 240) {
                 return@withContext (dm.widthPixels to dm.heightPixels)
             }
