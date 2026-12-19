@@ -1828,271 +1828,53 @@ fun AssistantOverlayContent(
     val morphInteriorAlpha = (1f - (dragUpProgress * 3.8f)).coerceIn(0f, 1f)
 
     if (isMinimizedToStar) {
-        if (LocalOnBackPressedDispatcherOwner.current != null) {
-            BackHandler(enabled = true) {
-                // Do not close the floating 3D star on Back gesture; drag it onto the bottom X to dismiss
-            }
-        }
-
-        val touchInsetPx = with(density) { 10.dp.toPx() }
-        val dismissRadiusPx = with(density) { 82.dp.toPx() }
-        val liveConnState by liveClient.connectionState.collectAsState()
-        val liveInputLvl by liveClient.inputLevel.collectAsState()
-        val liveOutputLvl by liveClient.outputLevel.collectAsState()
-        val liveMuted by liveClient.isMuted.collectAsState()
-        val liveSpeaking by liveClient.isModelSpeaking.collectAsState()
-        val liveExecTool by liveClient.isExecutingTool.collectAsState()
-        val liveStatusText by liveClient.statusText.collectAsState()
-        val liveErrorMsg by liveClient.errorMessage.collectAsState()
-
-        LaunchedEffect(liveErrorMsg) {
-            val err = liveErrorMsg?.trim().orEmpty()
-            if (err.isNotEmpty() && isLiveDiveActive) {
-                runCatching { Toast.makeText(context.applicationContext, err, Toast.LENGTH_LONG).show() }
-            }
-        }
-
-        val starStateCode = if (isLiveDiveActive) {
-            when {
-                liveExecTool -> 2
-                liveSpeaking -> 3
-                liveConnState == LiveConnectionState.CONNECTED && !liveMuted -> 1
-                liveConnState == LiveConnectionState.CONNECTING -> 2
-                else -> 0
-            }
-        } else {
-            when {
-                isListening -> 1
-                isAnyStreaming -> 2
-                isSpeaking -> 3
-                else -> 0
-            }
-        }
-        val effectiveVoiceLevel = if (isLiveDiveActive) {
-            maxOf(liveInputLvl, liveOutputLvl) * 100f
-        } else {
-            rmsLevel
-        }
-
-        var isDraggingStar by remember { mutableStateOf(false) }
-        var isOverDismissTarget by remember { mutableStateOf(false) }
-        var starCenterInWindow by remember { mutableStateOf(Offset.Zero) }
-        var dismissCenterInWindow by remember { mutableStateOf(Offset.Zero) }
-
-        val dismissScale by animateFloatAsState(
-            targetValue = if (isOverDismissTarget) 1.22f else 1.0f,
-            animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
-            label = "dismissTargetScale"
-        )
-        val dismissBgColor by animateColorAsState(
-            targetValue = if (isOverDismissTarget) {
-                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.96f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
+        OverlayMinimizedStarView(
+            liveClient = liveClient,
+            isLiveDiveActive = isLiveDiveActive,
+            isListening = isListening,
+            isAnyStreaming = isAnyStreaming,
+            isSpeaking = isSpeaking,
+            rmsLevel = rmsLevel,
+            hideOverlayForCapture = hideOverlayForCapture,
+            starOffsetX = starOffsetX,
+            starOffsetY = starOffsetY,
+            colorPrimary = colorPrimary,
+            colorTertiary = colorTertiary,
+            onStarOffsetDelta = { dx, dy ->
+                starOffsetX += dx
+                starOffsetY += dy
             },
-            animationSpec = tween(durationMillis = 160),
-            label = "dismissTargetBg"
-        )
-        val dismissIconColor by animateColorAsState(
-            targetValue = if (isOverDismissTarget) {
-                MaterialTheme.colorScheme.onErrorContainer
-            } else {
-                MaterialTheme.colorScheme.onSurface
+            onMinimizedTouchBoundsChanged = onMinimizedTouchBoundsChanged,
+            onStartLiveDiveAgent = { startLiveDiveAgent() },
+            onStopListening = { voiceController.stopListening() },
+            onStopSpeaking = { ttsController.stop() },
+            onStartOverlayVoice = { startOverlayVoice(speakReply = true, forceDirectAudio = true) },
+            onRequestMicPermission = onRequestMicPermission,
+            onExpandFromStar = {
+                if (isLiveDiveActive) {
+                    liveClient.disconnect()
+                    isLiveDiveActive = false
+                }
+                onMinimizedTouchBoundsChanged(null)
+                isMinimizedToStar = false
             },
-            animationSpec = tween(durationMillis = 160),
-            label = "dismissTargetFg"
+            onDismissFromStar = {
+                if (isLiveDiveActive) {
+                    liveClient.disconnect()
+                    isLiveDiveActive = false
+                }
+                voiceController.stopListening()
+                ttsController.stop()
+                activeStreamJob?.cancel()
+                activeStreamJob = null
+                onMinimizedTouchBoundsChanged(null)
+                isMinimizedToStar = false
+                starOffsetX = 0f
+                starOffsetY = 0f
+                AiCursorController.hide()
+                onDismiss()
+            }
         )
-
-        Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (hideOverlayForCapture) 0f else 1f }) {
-            AnimatedVisibility(
-                visible = isDraggingStar,
-                enter = fadeIn(tween(150)) + scaleIn(
-                    initialScale = 0.7f,
-                    animationSpec = spring(dampingRatio = 0.76f, stiffness = 460f)
-                ) + slideInVertically(initialOffsetY = { it / 2 }),
-                exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.7f) + slideOutVertically(targetOffsetY = { it / 2 }),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(bottom = 28.dp)
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = dismissBgColor,
-                    shadowElevation = if (isOverDismissTarget) 10.dp else 6.dp,
-                    modifier = Modifier
-                        .size(64.dp)
-                        .graphicsLayer {
-                            scaleX = dismissScale
-                            scaleY = dismissScale
-                        }
-                        .onGloballyPositioned { coords ->
-                            val b = coords.boundsInWindow()
-                            dismissCenterInWindow = Offset(
-                                (b.left + b.right) * 0.5f,
-                                (b.top + b.bottom) * 0.5f
-                            )
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Закрыть",
-                            tint = dismissIconColor,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 8.dp, bottom = 92.dp)
-                    .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
-                    .size(144.dp)
-                    .onGloballyPositioned { coords ->
-                        val b = coords.boundsInWindow()
-                        val center = Offset((b.left + b.right) * 0.5f, (b.top + b.bottom) * 0.5f)
-                        starCenterInWindow = center
-                        if (isDraggingStar && dismissCenterInWindow != Offset.Zero) {
-                            val dist = hypot(
-                                center.x - dismissCenterInWindow.x,
-                                center.y - dismissCenterInWindow.y
-                            )
-                            val nowOver = dist <= dismissRadiusPx
-                            if (nowOver != isOverDismissTarget) {
-                                isOverDismissTarget = nowOver
-                                if (nowOver) NimbusHaptics.confirm(context)
-                            }
-                        }
-                        onMinimizedTouchBoundsChanged(
-                            android.graphics.Rect(
-                                (b.left + touchInsetPx).roundToInt().coerceAtLeast(0),
-                                (b.top + touchInsetPx).roundToInt().coerceAtLeast(0),
-                                (b.right - touchInsetPx).roundToInt().coerceAtLeast(1),
-                                (b.bottom - touchInsetPx).roundToInt().coerceAtLeast(1)
-                            )
-                        )
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Hero3DBadge(
-                    modifier = Modifier.fillMaxSize(),
-                    modelAssetPath = "models/gemini_star.binobj",
-                    isActiveSpin = starStateCode == 2,
-                    starState = starStateCode,
-                    voiceLevel = effectiveVoiceLevel,
-                    canvasScale = 1.90f,
-                    onTap = {
-                        if (isLiveDiveActive) {
-                            NimbusHaptics.tick(context)
-                            when {
-                                liveSpeaking -> liveClient.interruptModel()
-                                liveConnState == LiveConnectionState.CONNECTED -> liveClient.toggleMute()
-                                else -> startLiveDiveAgent()
-                            }
-                        } else {
-                            when {
-                                isListening -> voiceController.stopListening()
-                                isSpeaking -> ttsController.stop()
-                                else -> {
-                                    val granted = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO
-                                    ) == PackageManager.PERMISSION_GRANTED
-                                    if (granted) {
-                                        if (!startLiveDiveAgent()) {
-                                            startOverlayVoice(speakReply = true, forceDirectAudio = true)
-                                        }
-                                    } else if (onRequestMicPermission != null) {
-                                        onRequestMicPermission()
-                                    } else {
-                                        Toast.makeText(
-                                            context,
-                                            "Разреши доступ к микрофону в настройках Nimbus",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    onDoubleTap = {
-                        NimbusHaptics.confirm(context)
-                        if (isLiveDiveActive) {
-                            liveClient.disconnect()
-                            isLiveDiveActive = false
-                        }
-                        onMinimizedTouchBoundsChanged(null)
-                        isMinimizedToStar = false
-                    },
-                    onDragMove = { dx, dy ->
-                        starOffsetX += dx
-                        starOffsetY += dy
-                    },
-                    onDragStateChanged = { dragging ->
-                        if (dragging) {
-                            isDraggingStar = true
-                        } else {
-                            val shouldDismiss = isOverDismissTarget
-                            isDraggingStar = false
-                            isOverDismissTarget = false
-                            if (shouldDismiss) {
-                                NimbusHaptics.send(context)
-                                if (isLiveDiveActive) {
-                                    liveClient.disconnect()
-                                    isLiveDiveActive = false
-                                }
-                                voiceController.stopListening()
-                                ttsController.stop()
-                                activeStreamJob?.cancel()
-                                activeStreamJob = null
-                                onMinimizedTouchBoundsChanged(null)
-                                isMinimizedToStar = false
-                                starOffsetX = 0f
-                                starOffsetY = 0f
-                                AiCursorController.hide()
-                                onDismiss()
-                            }
-                        }
-                    }
-                )
-                if (isLiveDiveActive && !isDraggingStar) {
-                    val pillText = liveErrorMsg?.take(38) ?: liveStatusText
-                    val isErr = liveConnState == LiveConnectionState.ERROR || !liveErrorMsg.isNullOrBlank()
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isErr) {
-                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
-                        },
-                        shadowElevation = 4.dp,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .offset(y = 14.dp)
-                    ) {
-                        Text(
-                            text = pillText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = if (isErr) {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
-            AiCursorOverlay(
-                primaryColor = colorPrimary,
-                secondaryColor = colorTertiary
-            )
-        }
         return
     }
 
@@ -2491,6 +2273,281 @@ fun AssistantOverlayContent(
                 NimbusHaptics.tap(context)
                 showAttachSheet = false
             }
+        )
+    }
+}
+
+
+@Composable
+private fun OverlayMinimizedStarView(
+    liveClient: GeminiLiveClient,
+    isLiveDiveActive: Boolean,
+    isListening: Boolean,
+    isAnyStreaming: Boolean,
+    isSpeaking: Boolean,
+    rmsLevel: Float,
+    hideOverlayForCapture: Boolean,
+    starOffsetX: Float,
+    starOffsetY: Float,
+    colorPrimary: Color,
+    colorTertiary: Color,
+    onStarOffsetDelta: (Float, Float) -> Unit,
+    onMinimizedTouchBoundsChanged: (android.graphics.Rect?) -> Unit,
+    onStartLiveDiveAgent: () -> Boolean,
+    onStopListening: () -> Unit,
+    onStopSpeaking: () -> Unit,
+    onStartOverlayVoice: () -> Unit,
+    onRequestMicPermission: (() -> Unit)?,
+    onExpandFromStar: () -> Unit,
+    onDismissFromStar: () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+
+    if (LocalOnBackPressedDispatcherOwner.current != null) {
+        BackHandler(enabled = true) {
+            // Do not close the floating 3D star on Back gesture; drag it onto the bottom X to dismiss
+        }
+    }
+
+    val touchInsetPx = with(density) { 10.dp.toPx() }
+    val dismissRadiusPx = with(density) { 82.dp.toPx() }
+    val liveConnState by liveClient.connectionState.collectAsState()
+    val liveInputLvl by liveClient.inputLevel.collectAsState()
+    val liveOutputLvl by liveClient.outputLevel.collectAsState()
+    val liveMuted by liveClient.isMuted.collectAsState()
+    val liveSpeaking by liveClient.isModelSpeaking.collectAsState()
+    val liveExecTool by liveClient.isExecutingTool.collectAsState()
+    val liveStatusText by liveClient.statusText.collectAsState()
+    val liveErrorMsg by liveClient.errorMessage.collectAsState()
+
+    LaunchedEffect(liveErrorMsg) {
+        val err = liveErrorMsg?.trim().orEmpty()
+        if (err.isNotEmpty() && isLiveDiveActive) {
+            runCatching { Toast.makeText(context.applicationContext, err, Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    val starStateCode = if (isLiveDiveActive) {
+        when {
+            liveExecTool -> 2
+            liveSpeaking -> 3
+            liveConnState == LiveConnectionState.CONNECTED && !liveMuted -> 1
+            liveConnState == LiveConnectionState.CONNECTING -> 2
+            else -> 0
+        }
+    } else {
+        when {
+            isListening -> 1
+            isAnyStreaming -> 2
+            isSpeaking -> 3
+            else -> 0
+        }
+    }
+    val effectiveVoiceLevel = if (isLiveDiveActive) {
+        maxOf(liveInputLvl, liveOutputLvl) * 100f
+    } else {
+        rmsLevel
+    }
+
+    var isDraggingStar by remember { mutableStateOf(false) }
+    var isOverDismissTarget by remember { mutableStateOf(false) }
+    var starCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+    var dismissCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+
+    val dismissScale by animateFloatAsState(
+        targetValue = if (isOverDismissTarget) 1.22f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        label = "dismissTargetScale"
+    )
+    val dismissBgColor by animateColorAsState(
+        targetValue = if (isOverDismissTarget) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.96f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "dismissTargetBg"
+    )
+    val dismissIconColor by animateColorAsState(
+        targetValue = if (isOverDismissTarget) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "dismissTargetFg"
+    )
+
+    Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (hideOverlayForCapture) 0f else 1f }) {
+        AnimatedVisibility(
+            visible = isDraggingStar,
+            enter = fadeIn(tween(150)) + scaleIn(
+                initialScale = 0.7f,
+                animationSpec = spring(dampingRatio = 0.76f, stiffness = 460f)
+            ) + slideInVertically(initialOffsetY = { it / 2 }),
+            exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.7f) + slideOutVertically(targetOffsetY = { it / 2 }),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(bottom = 28.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = dismissBgColor,
+                shadowElevation = if (isOverDismissTarget) 10.dp else 6.dp,
+                modifier = Modifier
+                    .size(64.dp)
+                    .graphicsLayer {
+                        scaleX = dismissScale
+                        scaleY = dismissScale
+                    }
+                    .onGloballyPositioned { coords ->
+                        val b = coords.boundsInWindow()
+                        dismissCenterInWindow = Offset(
+                            (b.left + b.right) * 0.5f,
+                            (b.top + b.bottom) * 0.5f
+                        )
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Закрыть",
+                        tint = dismissIconColor,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 8.dp, bottom = 92.dp)
+                .offset { IntOffset(starOffsetX.roundToInt(), starOffsetY.roundToInt()) }
+                .size(144.dp)
+                .onGloballyPositioned { coords ->
+                    val b = coords.boundsInWindow()
+                    val center = Offset((b.left + b.right) * 0.5f, (b.top + b.bottom) * 0.5f)
+                    starCenterInWindow = center
+                    if (isDraggingStar && dismissCenterInWindow != Offset.Zero) {
+                        val dist = hypot(
+                            center.x - dismissCenterInWindow.x,
+                            center.y - dismissCenterInWindow.y
+                        )
+                        val nowOver = dist <= dismissRadiusPx
+                        if (nowOver != isOverDismissTarget) {
+                            isOverDismissTarget = nowOver
+                            if (nowOver) NimbusHaptics.confirm(context)
+                        }
+                    }
+                    onMinimizedTouchBoundsChanged(
+                        android.graphics.Rect(
+                            (b.left + touchInsetPx).roundToInt().coerceAtLeast(0),
+                            (b.top + touchInsetPx).roundToInt().coerceAtLeast(0),
+                            (b.right - touchInsetPx).roundToInt().coerceAtLeast(1),
+                            (b.bottom - touchInsetPx).roundToInt().coerceAtLeast(1)
+                        )
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Hero3DBadge(
+                modifier = Modifier.fillMaxSize(),
+                modelAssetPath = "models/gemini_star.binobj",
+                isActiveSpin = starStateCode == 2,
+                starState = starStateCode,
+                voiceLevel = effectiveVoiceLevel,
+                canvasScale = 1.90f,
+                onTap = {
+                    if (isLiveDiveActive) {
+                        NimbusHaptics.tick(context)
+                        when {
+                            liveSpeaking -> liveClient.interruptModel()
+                            liveConnState == LiveConnectionState.CONNECTED -> liveClient.toggleMute()
+                            else -> onStartLiveDiveAgent()
+                        }
+                    } else {
+                        when {
+                            isListening -> onStopListening()
+                            isSpeaking -> onStopSpeaking()
+                            else -> {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    if (!onStartLiveDiveAgent()) {
+                                        onStartOverlayVoice()
+                                    }
+                                } else if (onRequestMicPermission != null) {
+                                    onRequestMicPermission()
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        "Разреши доступ к микрофону в настройках Nimbus",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                },
+                onDoubleTap = {
+                    NimbusHaptics.confirm(context)
+                    onExpandFromStar()
+                },
+                onDragMove = { dx, dy ->
+                    onStarOffsetDelta(dx, dy)
+                },
+                onDragStateChanged = { dragging ->
+                    if (dragging) {
+                        isDraggingStar = true
+                    } else {
+                        val shouldDismiss = isOverDismissTarget
+                        isDraggingStar = false
+                        isOverDismissTarget = false
+                        if (shouldDismiss) {
+                            NimbusHaptics.send(context)
+                            onDismissFromStar()
+                        }
+                    }
+                }
+            )
+            if (isLiveDiveActive && !isDraggingStar) {
+                val pillText = liveErrorMsg?.take(38) ?: liveStatusText
+                val isErr = liveConnState == LiveConnectionState.ERROR || !liveErrorMsg.isNullOrBlank()
+                Surface(
+                    shape = CircleShape,
+                    color = if (isErr) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
+                    },
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .offset(y = 14.dp)
+                ) {
+                    Text(
+                        text = pillText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = if (isErr) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+        AiCursorOverlay(
+            primaryColor = colorPrimary,
+            secondaryColor = colorTertiary
         )
     }
 }
