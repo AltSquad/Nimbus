@@ -23,8 +23,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -42,6 +45,8 @@ import kotlinx.coroutines.launch
 sealed class AiCursorEvent(val timestampMs: Long = System.currentTimeMillis()) {
     data class Tap(val x: Float, val y: Float) : AiCursorEvent()
     data class Swipe(val x1: Float, val y1: Float, val x2: Float, val y2: Float) : AiCursorEvent()
+    data class Hold(val x: Float, val y: Float, val durationMs: Long = 700L) : AiCursorEvent()
+    data class PathGesture(val points: List<Offset>, val durationMs: Long = 650L) : AiCursorEvent()
     data object Hide : AiCursorEvent()
 }
 
@@ -68,6 +73,16 @@ object AiCursorController {
         _events.tryEmit(AiCursorEvent.Swipe(x1, y1, x2, y2))
     }
 
+    fun showHold(x: Float, y: Float, durationMs: Long = 700L) {
+        _events.tryEmit(AiCursorEvent.Hold(x, y, durationMs))
+    }
+
+    fun showPath(points: List<Offset>, durationMs: Long = 650L) {
+        if (points.size >= 2) {
+            _events.tryEmit(AiCursorEvent.PathGesture(points, durationMs))
+        }
+    }
+
     fun hide() {
         _events.tryEmit(AiCursorEvent.Hide)
     }
@@ -90,6 +105,47 @@ object AiCursorController {
             val y = tapMatch.groupValues[2].toFloatOrNull()
             if (x != null && y != null) {
                 showTap(x, y)
+            }
+        }
+    }
+
+    fun triggerFromGestureSpec(spec: String) {
+        val trimmed = spec.trim()
+        val parts = trimmed.split(Regex("\\s+"))
+        if (parts.size < 2) return
+        val kind = parts[0].uppercase()
+        val coordToken = parts[1]
+        val durationMs = parts.getOrNull(2)?.toLongOrNull()?.coerceIn(150L, 4000L) ?: 650L
+
+        when (kind) {
+            "HOLD" -> {
+                val xy = coordToken.split(",")
+                val x = xy.getOrNull(0)?.toFloatOrNull()
+                val y = xy.getOrNull(1)?.toFloatOrNull()
+                if (x != null && y != null) showHold(x, y, durationMs)
+            }
+            "DRAG" -> {
+                val ends = coordToken.split("->", ";")
+                if (ends.size >= 2) {
+                    val p1 = ends[0].split(",")
+                    val p2 = ends[1].split(",")
+                    val x1 = p1.getOrNull(0)?.toFloatOrNull()
+                    val y1 = p1.getOrNull(1)?.toFloatOrNull()
+                    val x2 = p2.getOrNull(0)?.toFloatOrNull()
+                    val y2 = p2.getOrNull(1)?.toFloatOrNull()
+                    if (x1 != null && y1 != null && x2 != null && y2 != null) {
+                        showPath(listOf(Offset(x1, y1), Offset(x2, y2)), durationMs)
+                    }
+                }
+            }
+            "PATH", "DRAW", "CURVE" -> {
+                val pts = coordToken.split(";").mapNotNull { pair ->
+                    val xy = pair.split(",")
+                    val x = xy.getOrNull(0)?.toFloatOrNull()
+                    val y = xy.getOrNull(1)?.toFloatOrNull()
+                    if (x != null && y != null) Offset(x, y) else null
+                }
+                if (pts.size >= 2) showPath(pts, durationMs)
             }
         }
     }
@@ -188,11 +244,6 @@ half4 main(float2 fragCoord) {
 }
 """
 
-/**
- * Exact AOSP-CURSORS (`pointer_arrow_vector.xml`) pointer tinted with the 3D Gemini star
- * metallic accent + animated micro-flecks glitter material.
- * Completely non-interactive (draws inside Canvas only, never intercepts touches).
- */
 @Composable
 fun AiCursorOverlay(
     primaryColor: Color,
@@ -200,6 +251,8 @@ fun AiCursorOverlay(
     modifier: Modifier = Modifier
 ) {
     var isActive by remember { mutableStateOf(false) }
+    var activeTrailPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    val trailAlpha = remember { Animatable(0f) }
     val cursorX = remember { Animatable(0f) }
     val cursorY = remember { Animatable(0f) }
     val visibilityAlpha = remember { Animatable(0f) }
@@ -257,12 +310,63 @@ fun AiCursorOverlay(
             animJob = launch {
                 when (event) {
                     is AiCursorEvent.Hide -> {
+                        launch { trailAlpha.animateTo(0f, tween(140)) }
                         visibilityAlpha.animateTo(0f, tween(160))
+                        activeTrailPoints = emptyList()
+                        isActive = false
+                    }
+                    is AiCursorEvent.Hold -> {
+                        val wasHidden = !isActive || visibilityAlpha.value < 0.05f
+                        isActive = true
+                        activeTrailPoints = emptyList()
+                        if (wasHidden) {
+                            cursorX.snapTo(event.x - 24f)
+                            cursorY.snapTo(event.y - 32f)
+                        }
+                        launch { visibilityAlpha.animateTo(1f, tween(120)) }
+                        launch { cursorX.animateTo(event.x, spring(dampingRatio = 0.76f, stiffness = 480f)) }
+                        cursorY.animateTo(event.y, spring(dampingRatio = 0.76f, stiffness = 480f))
+                        pressScale.animateTo(0.84f, tween(85))
+                        rippleProgress.snapTo(0f)
+                        launch { rippleProgress.animateTo(1f, tween(event.durationMs.toInt().coerceIn(300, 1500))) }
+                        delay(event.durationMs)
+                        pressScale.animateTo(1f, spring(dampingRatio = 0.56f, stiffness = 540f))
+                        delay(1100)
+                        visibilityAlpha.animateTo(0f, tween(260))
+                        isActive = false
+                    }
+                    is AiCursorEvent.PathGesture -> {
+                        val pts = event.points
+                        val wasHidden = !isActive || visibilityAlpha.value < 0.05f
+                        isActive = true
+                        activeTrailPoints = pts
+                        trailAlpha.snapTo(0.85f)
+                        if (wasHidden) {
+                            cursorX.snapTo(pts.first().x)
+                            cursorY.snapTo(pts.first().y)
+                        } else {
+                            launch { cursorX.animateTo(pts.first().x, spring(dampingRatio = 0.78f, stiffness = 520f)) }
+                            cursorY.animateTo(pts.first().y, spring(dampingRatio = 0.78f, stiffness = 520f))
+                        }
+                        visibilityAlpha.animateTo(1f, tween(120))
+                        pressScale.animateTo(0.88f, tween(70))
+                        val segMs = (event.durationMs / (pts.size - 1).coerceAtLeast(1)).coerceIn(30L, 420L).toInt()
+                        for (i in 1 until pts.size) {
+                            launch { cursorX.animateTo(pts[i].x, tween(segMs, easing = LinearEasing)) }
+                            cursorY.animateTo(pts[i].y, tween(segMs, easing = LinearEasing))
+                        }
+                        pressScale.animateTo(1f, spring(dampingRatio = 0.58f, stiffness = 540f))
+                        launch { trailAlpha.animateTo(0f, tween(520)) }
+                        delay(1100)
+                        visibilityAlpha.animateTo(0f, tween(260))
+                        activeTrailPoints = emptyList()
                         isActive = false
                     }
                     is AiCursorEvent.Swipe -> {
                         val wasHidden = !isActive || visibilityAlpha.value < 0.05f
                         isActive = true
+                        activeTrailPoints = listOf(Offset(event.x1, event.y1), Offset(event.x2, event.y2))
+                        trailAlpha.snapTo(0.75f)
                         if (wasHidden) {
                             cursorX.snapTo(event.x1)
                             cursorY.snapTo(event.y1)
@@ -277,13 +381,16 @@ fun AiCursorOverlay(
                         launch { cursorX.animateTo(event.x2, tween(340, easing = FastOutSlowInEasing)) }
                         cursorY.animateTo(event.y2, tween(340, easing = FastOutSlowInEasing))
                         pressScale.animateTo(1f, spring(dampingRatio = 0.58f, stiffness = 560f))
-                        delay(1500)
+                        launch { trailAlpha.animateTo(0f, tween(450)) }
+                        delay(1300)
                         visibilityAlpha.animateTo(0f, tween(280))
+                        activeTrailPoints = emptyList()
                         isActive = false
                     }
                     is AiCursorEvent.Tap -> {
                         val wasHidden = !isActive || visibilityAlpha.value < 0.05f
                         isActive = true
+                        activeTrailPoints = emptyList()
                         if (wasHidden) {
                             cursorX.snapTo(event.x - 28f)
                             cursorY.snapTo(event.y - 36f)
@@ -296,7 +403,7 @@ fun AiCursorOverlay(
                         launch { rippleProgress.animateTo(1f, tween(460, easing = FastOutSlowInEasing)) }
                         delay(55)
                         pressScale.animateTo(1f, spring(dampingRatio = 0.56f, stiffness = 540f))
-                        delay(1500)
+                        delay(1300)
                         visibilityAlpha.animateTo(0f, tween(280))
                         isActive = false
                     }
@@ -310,6 +417,26 @@ fun AiCursorOverlay(
     Canvas(modifier = modifier.fillMaxSize()) {
         val alpha = visibilityAlpha.value.coerceIn(0f, 1f)
         if (alpha <= 0.01f) return@Canvas
+
+        // Subtle accent gesture path preview while drawing or dragging
+        val tAlpha = (trailAlpha.value * alpha).coerceIn(0f, 1f)
+        if (activeTrailPoints.size >= 2 && tAlpha > 0.02f) {
+            val trailPath = Path().apply {
+                moveTo(activeTrailPoints[0].x, activeTrailPoints[0].y)
+                for (i in 1 until activeTrailPoints.size) {
+                    lineTo(activeTrailPoints[i].x, activeTrailPoints[i].y)
+                }
+            }
+            drawPath(
+                path = trailPath,
+                color = primaryColor.copy(alpha = 0.45f * tAlpha),
+                style = Stroke(
+                    width = 3.2.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+        }
 
         val tip = Offset(cursorX.value, cursorY.value)
 

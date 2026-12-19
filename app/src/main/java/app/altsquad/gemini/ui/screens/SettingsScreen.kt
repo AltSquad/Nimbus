@@ -1515,6 +1515,7 @@ private fun ModelsReasoningSubPage(
 ) {
     val thinkingOptions = listOf<Pair<Int?, String>>(
         null to "Авто",
+        0 to "Без",
         1 to "Низкий",
         4 to "Средний",
         2 to "Высокий"

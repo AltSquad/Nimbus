@@ -10,6 +10,11 @@ class GeminiAuthException(message: String) : Exception(message)
 
 class GeminiApiException(message: String, val code: Int? = null) : Exception(message)
 
+data class ThinkingLevelOption(
+    val code: Int,
+    val label: String
+)
+
 data class DiscoveredModel(
     val id: String,
     val hash: String,
@@ -18,7 +23,8 @@ data class DiscoveredModel(
     val modelNumber: Int,
     val tierCode: Int = 1,
     val thinkingLevel: Int? = null,
-    val shortName: String = displayName
+    val shortName: String = displayName,
+    val supportedThinkingLevels: List<ThinkingLevelOption> = emptyList()
 )
 
 data class RemoteChatSummary(

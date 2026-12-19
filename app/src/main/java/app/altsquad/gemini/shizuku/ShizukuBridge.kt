@@ -334,6 +334,83 @@ class ShizukuBridge(context: Context) {
         if (combined.isEmpty()) null else combined.joinToString("; ")
     }
 
+    /**
+     * Converts a high-level gesture spec (`PATH x1,y1;x2,y2;... ms`, `HOLD x,y ms`, `DRAG x1,y1->x2,y2 ms`)
+     * into a single smooth Android `input motionevent DOWN / MOVE / UP` shell sequence.
+     */
+    fun buildGestureShellCommand(spec: String): String? {
+        val parts = spec.trim().split(Regex("\\s+"))
+        if (parts.size < 2) return null
+        val kind = parts[0].uppercase()
+        val coordToken = parts[1]
+        val durationMs = parts.getOrNull(2)?.toLongOrNull()?.coerceIn(150L, 4000L) ?: 650L
+
+        fun parsePair(raw: String): Pair<Float, Float>? {
+            val xy = raw.split(",")
+            val x = xy.getOrNull(0)?.toFloatOrNull() ?: return null
+            val y = xy.getOrNull(1)?.toFloatOrNull() ?: return null
+            return x to y
+        }
+
+        fun interpolate(pts: List<Pair<Float, Float>>, targetSamples: Int): List<Pair<Float, Float>> {
+            if (pts.size < 2) return pts
+            val out = mutableListOf<Pair<Float, Float>>()
+            val segs = pts.size - 1
+            val perSeg = (targetSamples / segs).coerceIn(2, 12)
+            for (i in 0 until segs) {
+                val (x1, y1) = pts[i]
+                val (x2, y2) = pts[i + 1]
+                val steps = if (i == segs - 1) perSeg else perSeg - 1
+                for (s in 0..steps) {
+                    val t = s.toFloat() / perSeg.toFloat()
+                    out.add((x1 + (x2 - x1) * t) to (y1 + (y2 - y1) * t))
+                }
+            }
+            return out
+        }
+
+        return when (kind) {
+            "HOLD" -> {
+                val (x, y) = parsePair(coordToken) ?: return null
+                val sec = String.format(java.util.Locale.US, "%.3f", durationMs / 1000.0)
+                "input motionevent DOWN ${x.toInt()} ${y.toInt()} && sleep $sec && input motionevent UP ${x.toInt()} ${y.toInt()}"
+            }
+            "DRAG" -> {
+                val ends = coordToken.split("->", ";")
+                if (ends.size < 2) return null
+                val p1 = parsePair(ends[0]) ?: return null
+                val p2 = parsePair(ends[1]) ?: return null
+                val sampled = interpolate(listOf(p1, p2), 14)
+                val stepSec = String.format(java.util.Locale.US, "%.3f", (durationMs / sampled.size.coerceAtLeast(1)) / 1000.0)
+                buildString {
+                    append("input motionevent DOWN ${p1.first.toInt()} ${p1.second.toInt()}; sleep 0.14; ")
+                    for (i in 1 until sampled.size) {
+                        val (mx, my) = sampled[i]
+                        append("input motionevent MOVE ${mx.toInt()} ${my.toInt()}; sleep $stepSec; ")
+                    }
+                    append("input motionevent UP ${p2.first.toInt()} ${p2.second.toInt()}")
+                }
+            }
+            "PATH", "DRAW", "CURVE" -> {
+                val pts = coordToken.split(";").mapNotNull(::parsePair)
+                if (pts.size < 2) return null
+                val sampled = interpolate(pts, (pts.size * 5).coerceIn(12, 36))
+                val stepSec = String.format(java.util.Locale.US, "%.3f", (durationMs / sampled.size.coerceAtLeast(1)) / 1000.0)
+                buildString {
+                    val first = sampled.first()
+                    val last = sampled.last()
+                    append("input motionevent DOWN ${first.first.toInt()} ${first.second.toInt()}; ")
+                    for (i in 1 until sampled.size) {
+                        val (mx, my) = sampled[i]
+                        append("input motionevent MOVE ${mx.toInt()} ${my.toInt()}; sleep $stepSec; ")
+                    }
+                    append("input motionevent UP ${last.first.toInt()} ${last.second.toInt()}")
+                }
+            }
+            else -> null
+        }
+    }
+
     suspend fun runShellWithScreenRecord(
         command: String,
         timeoutSeconds: Long = 14L,
