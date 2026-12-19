@@ -769,7 +769,7 @@ fun AssistantOverlayContent(
                     )
                 },
                 screenFrameProvider = {
-                    shizukuBridge.captureScreenJpeg(maxWidth = 512, quality = 55)
+                    shizukuBridge.captureFastScreenJpeg(maxWidth = 480, quality = 52)
                 }
             )
             true
