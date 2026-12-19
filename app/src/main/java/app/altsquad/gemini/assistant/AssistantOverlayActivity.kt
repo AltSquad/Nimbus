@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.RuntimeShader
-import android.graphics.RenderEffect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -126,7 +125,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ShaderBrush
-import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
@@ -798,7 +796,7 @@ fun AssistantOverlayContent(
         launch {
             enterProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 480, easing = EmphasizedDecelerateEasing)
+                animationSpec = tween(durationMillis = 360, easing = EmphasizedDecelerateEasing)
             )
         }
         launch {
@@ -1042,7 +1040,7 @@ fun AssistantOverlayContent(
                     else -> analyzerModel
                 }
                 val useTempChatForStep = isExecutorTurn
-                val effectiveThinkingOverride = if (shizukuReady) 0 else null
+                val effectiveThinkingOverride = if (shizukuReady) webClient.resolveFastestThinkingLevel(selectedAgentModel) else null
 
                 var receivedText = false
                 var finalResponseText = ""
@@ -1478,7 +1476,7 @@ fun AssistantOverlayContent(
                     uploadedAttachments = baseAttachments,
                     isTemporaryChat = false,
                     featureMode = selectedToolMode,
-                    thinkingLevelOverride = if (shizukuReady) 0 else null,
+                    thinkingLevelOverride = if (shizukuReady) webClient.resolveFastestThinkingLevel(audioAnalyzerModel) else null,
                     personalIntelligenceEnabled = personalAiEnabled
                 ).collect { chunk ->
                     if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
@@ -1946,14 +1944,6 @@ fun AssistantOverlayContent(
 
         var pillBounds by remember { mutableStateOf<Rect?>(null) }
         var chipBounds by remember { mutableStateOf<Rect?>(null) }
-        val panelMaterializeShader = remember {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                runCatching { RuntimeShader(PANEL_MATERIALIZE_AGSL) }.getOrNull()
-            } else {
-                null
-            }
-        }
-
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1964,26 +1954,12 @@ fun AssistantOverlayContent(
                 .graphicsLayer {
                     val p = enterProgress.value.coerceIn(0f, 1f)
                     val inv = 1f - p
-                    val smooth = p * p * (3f - 2f * p)
-                    translationY = inv * inv * (slideDistancePx * 0.42f) + dragDownPx
-                    alpha = (p * 1.18f).coerceIn(0f, 1f)
-                    scaleX = 0.93f + 0.07f * smooth
-                    scaleY = 0.88f + 0.12f * smooth
+                    translationY = inv * (slideDistancePx * 0.55f) + dragDownPx
+                    alpha = p
+                    val s = 0.94f + 0.06f * p
+                    scaleX = s
+                    scaleY = s
                     transformOrigin = TransformOrigin(0.5f, 1f)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        panelMaterializeShader != null &&
-                        p > 0.005f && p < 0.985f &&
-                        size.width > 1f && size.height > 1f
-                    ) {
-                        panelMaterializeShader.setFloatUniform("uResolution", size.width, size.height)
-                        panelMaterializeShader.setFloatUniform("uProgress", p)
-                        renderEffect = RenderEffect.createRuntimeShaderEffect(
-                            panelMaterializeShader,
-                            "composable"
-                        ).asComposeRenderEffect()
-                    } else {
-                        renderEffect = null
-                    }
                 },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
