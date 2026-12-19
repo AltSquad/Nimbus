@@ -273,6 +273,7 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                         screenshotVersion = screenshotVersion,
                         voiceLanguage = settings.voiceLanguage,
                         ttsVoiceName = settings.ttsVoiceName,
+                        liveVoiceName = settings.liveVoiceName,
                         initialPersonalAi = settings.personalIntelligenceEnabled,
                         initialShizukuAi = settings.shizukuAiEnabled,
                         mapsEnabled = settings.mapsEnabled,

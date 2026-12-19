@@ -509,6 +509,9 @@ fun SettingsScreen(
                     },
                     onTtsVoiceNameChange = { voiceName ->
                         viewModel.updateSettings { it.copy(ttsVoiceName = voiceName) }
+                    },
+                    onLiveVoiceNameChange = { voiceName ->
+                        viewModel.updateSettings { it.copy(liveVoiceName = voiceName) }
                     }
                 )
 
@@ -2412,7 +2415,8 @@ private fun VoiceAssistantSubPage(
     webClient: app.altsquad.gemini.network.GeminiWebClient,
     onVoiceLanguageChange: (String) -> Unit,
     onVoiceAutoSendChange: (Boolean) -> Unit,
-    onTtsVoiceNameChange: (String) -> Unit
+    onTtsVoiceNameChange: (String) -> Unit,
+    onLiveVoiceNameChange: (String) -> Unit
 ) {
     val context = LocalContext.current
     val ttsController = remember(context) { LocalTtsController(context) }
@@ -2482,6 +2486,43 @@ private fun VoiceAssistantSubPage(
                 checked = settings.voiceAutoSend,
                 onCheckedChange = onVoiceAutoSendChange
             )
+        }
+
+        SettingsGroup(title = "Голос Gemini Live (3D-агент)") {
+            val liveVoices = app.altsquad.gemini.network.GeminiLiveClient.AVAILABLE_VOICES
+            val activeLiveVoice = settings.liveVoiceName.ifBlank {
+                app.altsquad.gemini.network.GeminiLiveClient.DEFAULT_VOICE
+            }
+            liveVoices.forEachIndexed { idx, voiceId ->
+                val pos = when {
+                    liveVoices.size == 1 -> SegmentedPosition.SINGLE
+                    idx == 0 -> SegmentedPosition.FIRST
+                    idx == liveVoices.lastIndex -> SegmentedPosition.LAST
+                    else -> SegmentedPosition.MIDDLE
+                }
+                val selected = activeLiveVoice.equals(voiceId, ignoreCase = true)
+                val desc = app.altsquad.gemini.network.GeminiLiveClient.VOICE_DESCRIPTIONS[voiceId]
+                    ?: "Голос Gemini Live"
+                SettingsActionCard(
+                    position = pos,
+                    icon = Icons.Rounded.RecordVoiceOver,
+                    title = voiceId,
+                    subtitle = if (selected) "Активный голос для Live и 3D-звезды · $desc" else desc,
+                    trailing = {
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Выбрано",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    },
+                    onClick = {
+                        NimbusHaptics.tick(context)
+                        onLiveVoiceNameChange(voiceId)
+                    }
+                )
+            }
         }
 
         SettingsGroup(title = "Голос ответа (Gemini TTS)") {

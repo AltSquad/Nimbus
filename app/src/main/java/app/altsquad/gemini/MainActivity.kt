@@ -210,6 +210,10 @@ class MainActivity : ComponentActivity() {
                                     apiKey = uiState.liveApiKey,
                                     accountEmail = uiState.accountEmail,
                                     isGuestMode = uiState.isGuestMode,
+                                    initialVoiceName = uiState.settings.liveVoiceName,
+                                    onVoiceNameChange = { voice ->
+                                        viewModel.updateSettings { it.copy(liveVoiceName = voice) }
+                                    },
                                     onPrepareWebViewCookies = viewModel::prepareWebViewCookies,
                                     onSaveApiKey = viewModel::saveLiveApiKey,
                                     onClearApiKey = viewModel::clearLiveApiKey,
