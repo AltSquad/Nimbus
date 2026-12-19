@@ -1,0 +1,198 @@
+package app.altsquad.gemini.network
+
+import android.content.Context
+import android.util.Base64
+import app.altsquad.gemini.data.LimitsAnalyticsStore
+import app.altsquad.gemini.shizuku.UiNode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+
+data class DiveDecisionResult(
+    val stepDone: Boolean,
+    val stepDoneProb: Double,
+    val nextAction: String,
+    val nextActionConfidence: Double,
+    val targetMarkId: Int?,
+    val targetMarkConfidence: Double,
+    val latencyMs: Long
+)
+
+/**
+ * Ultra-fast client for Google AI Studio Decisions API (gemini-decision-2).
+ * Evaluates Set-of-Mark screenshots + UI nodes in ~120-170 ms with 0 output tokens.
+ */
+class GeminiDecisionClient(
+    private val appContext: Context? = null,
+    private val accountIdProvider: () -> String? = { null }
+) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    private val okHttp = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun decideSoMStep(
+        apiKey: String,
+        goal: String,
+        somJpegBytes: ByteArray?,
+        nodes: List<UiNode>,
+        foregroundActivity: String?
+    ): Result<DiveDecisionResult> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("API key is empty"))
+        }
+
+        val cappedNodes = nodes.take(60)
+        val nodesText = buildString {
+            appendLine("Goal: $goal")
+            if (!foregroundActivity.isNullOrBlank()) {
+                appendLine("Foreground activity: $foregroundActivity")
+            }
+            if (cappedNodes.isNotEmpty()) {
+                appendLine("Numbered UI elements on screen:")
+                for (n in cappedNodes) {
+                    val tag = n.displayTag()
+                    appendLine("[${n.markId}] $tag")
+                }
+            }
+        }
+
+        val inputArray = buildJsonArray {
+            add(buildJsonObject {
+                put("type", "text")
+                put("text", nodesText)
+            })
+            if (somJpegBytes != null && somJpegBytes.isNotEmpty()) {
+                val b64 = Base64.encodeToString(somJpegBytes, Base64.NO_WRAP)
+                add(buildJsonObject {
+                    put("type", "image")
+                    put("data", b64)
+                    put("mime_type", "image/jpeg")
+                    put("resolution", "low")
+                })
+            }
+        }
+
+        val questionsObj = buildJsonObject {
+            put("step_done", buildJsonObject {
+                put("type", "noul")
+                put("instructions", "Is the user's goal already visibly achieved on this screen without needing another tap?")
+            })
+            put("next_action", buildJsonObject {
+                put("type", "choice")
+                put("instructions", "Choose the best single next action to achieve the goal.")
+                put("criteria", buildJsonObject {
+                    put("tap_mark", "Tap one of the numbered [1]..[N] UI elements visible on the screen.")
+                    put("scroll_down", "The target element is likely further down; scroll down.")
+                    put("scroll_up", "The target element is likely further up; scroll up.")
+                    put("back", "Current screen is wrong or a popup blocks the goal; press Back.")
+                    put("done", "The goal is already completed on this screen.")
+                    put("stuck", "Cannot proceed safely or requires user confirmation (e.g. payment, password, delete).")
+                })
+            })
+            if (cappedNodes.size >= 2) {
+                put("target_mark", buildJsonObject {
+                    put("type", "choice")
+                    put("instructions", "Which numbered mark [1]..[N] should be tapped to advance the goal?")
+                    put("criteria", buildJsonObject {
+                        for (n in cappedNodes) {
+                            put(n.markId.toString(), n.displayTag())
+                        }
+                    })
+                })
+            }
+        }
+
+        val bodyObj = buildJsonObject {
+            put("model", MODEL_ID)
+            put("input", inputArray)
+            put("questions", questionsObj)
+        }
+
+        val startMs = System.currentTimeMillis()
+        val request = Request.Builder()
+            .url(DECISIONS_ENDPOINT)
+            .header("x-goog-api-key", cleanKey)
+            .header("Content-Type", "application/json")
+            .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        runCatching {
+            okHttp.newCall(request).execute().use { resp ->
+                val latency = System.currentTimeMillis() - startMs
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val statusLabel = when (resp.code) {
+                        429 -> "Лимит 429"
+                        400, 403 -> "Ошибка ключа"
+                        else -> "Ошибка HTTP ${resp.code}"
+                    }
+                    appContext?.let { ctx ->
+                        LimitsAnalyticsStore.recordAiStudioStatus(ctx, accountIdProvider(), statusLabel)
+                    }
+                    throw IllegalStateException("Decisions API HTTP ${resp.code}: ${rawBody.take(180)}")
+                }
+
+                appContext?.let { ctx ->
+                    LimitsAnalyticsStore.recordAiStudioDecisionCall(
+                        context = ctx,
+                        accountId = accountIdProvider(),
+                        latencyMs = latency,
+                        statusLabel = "Активен"
+                    )
+                }
+
+                val root = json.parseToJsonElement(rawBody).jsonObject
+                val answers = root["answers"]?.jsonObject ?: root
+
+                val doneObj = answers["step_done"]?.jsonObject
+                val doneProb = doneObj?.get("noul")?.jsonPrimitive?.doubleOrNull ?: 0.0
+
+                val actionObj = answers["next_action"]?.jsonObject
+                val nextAction = actionObj?.get("choice")?.jsonPrimitive?.contentOrNull ?: "stuck"
+                val actionConf = actionObj?.get("confidence")?.jsonPrimitive?.doubleOrNull ?: 0.0
+
+                val markObj = answers["target_mark"]?.jsonObject
+                val markChoice = markObj?.get("choice")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                    ?: if (cappedNodes.size == 1 && nextAction == "tap_mark") cappedNodes.first().markId else null
+                val markConf = markObj?.get("confidence")?.jsonPrimitive?.doubleOrNull
+                    ?: if (cappedNodes.size == 1) actionConf else 0.0
+
+                DiveDecisionResult(
+                    stepDone = doneProb >= 0.72 || nextAction == "done",
+                    stepDoneProb = doneProb,
+                    nextAction = nextAction,
+                    nextActionConfidence = actionConf,
+                    targetMarkId = markChoice,
+                    targetMarkConfidence = markConf,
+                    latencyMs = latency
+                )
+            }
+        }
+    }
+
+    companion object {
+        private const val DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
+        private const val MODEL_ID = "gemini-decision-2"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}

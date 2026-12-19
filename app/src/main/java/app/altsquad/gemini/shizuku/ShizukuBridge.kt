@@ -2,8 +2,13 @@ package app.altsquad.gemini.shizuku
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -25,6 +30,34 @@ enum class ShizukuStatus {
 /**
  * Minimal Shizuku bridge for checking permission and executing ADB shell commands on-device.
  */
+data class UiNode(
+    val markId: Int,
+    val label: String,
+    val resourceId: String,
+    val className: String,
+    val x1: Int,
+    val y1: Int,
+    val x2: Int,
+    val y2: Int,
+    val clickable: Boolean,
+    val editable: Boolean,
+    val checked: Boolean,
+    val focused: Boolean
+) {
+    val centerX: Int get() = (x1 + x2) / 2
+    val centerY: Int get() = (y1 + y2) / 2
+
+    fun displayTag(): String = buildString {
+        if (label.isNotEmpty()) append("\"$label\"")
+        else if (resourceId.isNotEmpty()) append("#$resourceId")
+        else append(className.ifEmpty { "btn" })
+        if (editable) append("[input]")
+        else if (clickable) append("[click]")
+        if (checked) append("[on]")
+        if (focused) append("[focus]")
+    }
+}
+
 data class ShizukuRecordedResult(
     val output: String,
     val mediaBytes: ByteArray?,
@@ -221,6 +254,184 @@ class ShizukuBridge(context: Context) {
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
             if (scaled !== bmp) scaled.recycle()
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    suspend fun findPackageByAppName(query: String): String? = withContext(Dispatchers.IO) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return@withContext null
+        val pm = appContext.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
+        val exact = resolved.firstOrNull {
+            it.loadLabel(pm).toString().equals(q, ignoreCase = true) ||
+                it.activityInfo.packageName.equals(q, ignoreCase = true)
+        }
+        if (exact != null) return@withContext exact.activityInfo.packageName
+
+        val contains = resolved.firstOrNull {
+            val lbl = it.loadLabel(pm).toString().lowercase()
+            val pkg = it.activityInfo.packageName.lowercase()
+            lbl.contains(q) || pkg.contains(q)
+        }
+        if (contains != null) return@withContext contains.activityInfo.packageName
+
+        // Fallback via pm list packages for common Latin names
+        val pmOut = runShell("pm list packages | grep -i '${q.replace("'", "")}' | head -n 1", timeoutSeconds = 3L).getOrNull().orEmpty()
+        pmOut.lineSequence().firstOrNull()?.removePrefix("package:")?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    suspend fun dumpUiNodes(maxItems: Int = 60): List<UiNode> = withContext(Dispatchers.IO) {
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext emptyList()
+        val screen = getScreenResolution()
+        val screenW = screen?.first ?: 1080
+        val screenH = screen?.second ?: 2400
+
+        val xml = runShell(
+            "uiautomator dump /data/local/tmp/nimbus_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/nimbus_ui.xml && rm -f /data/local/tmp/nimbus_ui.xml",
+            timeoutSeconds = 5L
+        ).getOrNull().orEmpty()
+        if (!xml.contains("<node")) return@withContext emptyList()
+
+        val nodeRegex = Regex("<node\\b[^>]*>")
+        val attrPkg = Regex("\\bpackage=\"([^\"]+)\"")
+        val attrText = Regex("\\btext=\"([^\"]+)\"")
+        val attrDesc = Regex("\\bcontent-desc=\"([^\"]+)\"")
+        val attrResId = Regex("\\bresource-id=\"[^\"]*/([^\"/]+)\"")
+        val attrClickable = Regex("\\bclickable=\"true\"")
+        val attrEditable = Regex("\\bclass=\"[^\"]*EditText[^\"]*\"")
+        val attrChecked = Regex("\\bchecked=\"true\"")
+        val attrFocused = Regex("\\bfocused=\"true\"")
+        val attrBounds = Regex("\\bbounds=\"\\[(\\d+),(\\d+)]\\[(\\d+),(\\d+)]\"")
+        val attrClass = Regex("\\bclass=\"[^\"]*\\.([^.\"]+)\"")
+
+        val priority = mutableListOf<UiNode>()
+        val secondary = mutableListOf<UiNode>()
+        val seen = HashSet<String>()
+
+        for (m in nodeRegex.findAll(xml)) {
+            val node = m.value
+            val pkg = attrPkg.find(node)?.groupValues?.get(1).orEmpty()
+            if (pkg == "app.altsquad.gemini") continue
+            val b = attrBounds.find(node) ?: continue
+            val x1 = b.groupValues[1].toIntOrNull() ?: continue
+            val y1 = b.groupValues[2].toIntOrNull() ?: continue
+            val x2 = b.groupValues[3].toIntOrNull() ?: continue
+            val y2 = b.groupValues[4].toIntOrNull() ?: continue
+            val bw = x2 - x1
+            val bh = y2 - y1
+            if (bw <= 4 || bh <= 4) continue
+            if (bw > (screenW * 0.92f).toInt() && bh > (screenH * 0.55f).toInt()) continue
+            if (pkg == "com.android.systemui" && y2 <= 90) continue
+
+            val text = attrText.find(node)?.groupValues?.get(1)
+                ?.replace("&quot;", "\"")
+                ?.replace("&amp;", "&")
+                ?.replace("\n", " ")
+                ?.trim()
+                ?.take(44)
+                .orEmpty()
+            val desc = attrDesc.find(node)?.groupValues?.get(1)
+                ?.replace("&quot;", "\"")
+                ?.replace("&amp;", "&")
+                ?.replace("\n", " ")
+                ?.trim()
+                ?.take(44)
+                .orEmpty()
+            val resId = attrResId.find(node)?.groupValues?.get(1)?.take(24).orEmpty()
+            val clickable = attrClickable.containsMatchIn(node)
+            val editable = attrEditable.containsMatchIn(node)
+            val checked = attrChecked.containsMatchIn(node)
+            val focused = attrFocused.containsMatchIn(node)
+            val label = text.ifEmpty { desc }
+            if (label.isEmpty() && !clickable && !editable) continue
+            if (label.isEmpty() && resId.isEmpty() && !editable) continue
+
+            val kind = attrClass.find(node)?.groupValues?.get(1)?.take(14).orEmpty()
+            val dedupKey = "$label|$resId|${(x1 + x2) / 2}|${(y1 + y2) / 2}"
+            if (!seen.add(dedupKey)) continue
+
+            val item = UiNode(
+                markId = 0,
+                label = label,
+                resourceId = resId,
+                className = kind,
+                x1 = x1,
+                y1 = y1,
+                x2 = x2,
+                y2 = y2,
+                clickable = clickable,
+                editable = editable,
+                checked = checked,
+                focused = focused
+            )
+            if (clickable || editable) priority.add(item) else secondary.add(item)
+        }
+
+        (priority + secondary).take(maxItems).mapIndexed { idx, n -> n.copy(markId = idx + 1) }
+    }
+
+    suspend fun captureSetOfMarkJpeg(
+        nodes: List<UiNode>,
+        maxWidth: Int = 540,
+        quality: Int = 62
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val rawPng = runShellRawBytes("screencap -p", timeoutSeconds = 6L) ?: return@withContext null
+        if (rawPng.size <= 512) return@withContext null
+        val bmp = BitmapFactory.decodeByteArray(rawPng, 0, rawPng.size) ?: return@withContext null
+        try {
+            val scale = if (bmp.width > maxWidth && maxWidth > 0) {
+                maxWidth.toFloat() / bmp.width.toFloat()
+            } else 1f
+            val targetW = (bmp.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (bmp.height * scale).toInt().coerceAtLeast(1)
+            val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+            val mutable = scaled.copy(Bitmap.Config.ARGB_8888, true)
+            if (scaled !== bmp) scaled.recycle()
+
+            val canvas = Canvas(mutable)
+            val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2f
+                color = Color.argb(210, 255, 59, 48)
+            }
+            val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.argb(235, 220, 38, 38)
+            }
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 15f
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+
+            for (node in nodes.take(60)) {
+                val left = (node.x1 * scale).coerceIn(0f, targetW - 2f)
+                val top = (node.y1 * scale).coerceIn(0f, targetH - 2f)
+                val right = (node.x2 * scale).coerceIn(left + 2f, targetW.toFloat())
+                val bottom = (node.y2 * scale).coerceIn(top + 2f, targetH.toFloat())
+                canvas.drawRect(left, top, right, bottom, boxPaint)
+
+                val label = node.markId.toString()
+                val padX = 5f
+                val badgeW = textPaint.measureText(label) + padX * 2f
+                val badgeH = 19f
+                val bx = left.coerceIn(0f, (targetW - badgeW).coerceAtLeast(0f))
+                val by = top.coerceIn(0f, (targetH - badgeH).coerceAtLeast(0f))
+                canvas.drawRoundRect(RectF(bx, by, bx + badgeW, by + badgeH), 4f, 4f, badgeBgPaint)
+                canvas.drawText(label, bx + badgeW / 2f, by + badgeH - 4.5f, textPaint)
+            }
+
+            val out = ByteArrayOutputStream()
+            mutable.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            mutable.recycle()
             out.toByteArray().takeIf { it.isNotEmpty() }
         } catch (_: Throwable) {
             null

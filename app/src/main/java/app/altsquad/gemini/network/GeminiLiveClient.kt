@@ -1,6 +1,7 @@
 package app.altsquad.gemini.network
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -10,6 +11,8 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.util.Base64
 import android.util.Log
+import app.altsquad.gemini.data.LimitsAnalyticsStore
+import app.altsquad.gemini.widget.NimbusLimitsWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,7 +64,15 @@ data class LiveTranscriptItem(
     val isFinal: Boolean = false
 )
 
-class GeminiLiveClient {
+data class LiveToolCallResult(
+    val response: JsonObject,
+    val imageFrameJpeg: ByteArray? = null
+)
+
+class GeminiLiveClient(
+    private val appContext: Context? = null,
+    private val accountIdProvider: () -> String? = { null }
+) {
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -95,6 +106,9 @@ class GeminiLiveClient {
     private val _isModelSpeaking = MutableStateFlow(false)
     val isModelSpeaking: StateFlow<Boolean> = _isModelSpeaking.asStateFlow()
 
+    private val _isExecutingTool = MutableStateFlow(false)
+    val isExecutingTool: StateFlow<Boolean> = _isExecutingTool.asStateFlow()
+
     private val _inputLevel = MutableStateFlow(0f)
     val inputLevel: StateFlow<Float> = _inputLevel.asStateFlow()
 
@@ -120,9 +134,19 @@ class GeminiLiveClient {
 
     private var currentApiKey: String = ""
     private var currentVoiceName: String = DEFAULT_VOICE
+    private var currentSystemInstruction: String? = null
+    private var currentTools: JsonArray? = null
+    private var onToolCallHandler: (suspend (name: String, args: JsonObject) -> LiveToolCallResult)? = null
     private var currentModelIndex: Int = 0
+    private var sessionConnectedAtMs: Long = 0L
 
-    fun connect(apiKey: String, voiceName: String = DEFAULT_VOICE) {
+    fun connect(
+        apiKey: String,
+        voiceName: String = DEFAULT_VOICE,
+        systemInstruction: String? = null,
+        tools: JsonArray? = null,
+        onToolCall: (suspend (name: String, args: JsonObject) -> LiveToolCallResult)? = null
+    ) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             _connectionState.value = LiveConnectionState.ERROR
@@ -133,6 +157,9 @@ class GeminiLiveClient {
         disconnectInternal(keepTranscript = false)
         currentApiKey = cleanKey
         currentVoiceName = voiceName.ifBlank { DEFAULT_VOICE }
+        currentSystemInstruction = systemInstruction
+        currentTools = tools
+        onToolCallHandler = onToolCall
         currentModelIndex = 0
         intentionalClose.set(false)
         openSocketForCurrentModel()
@@ -156,6 +183,7 @@ class GeminiLiveClient {
         }
         if (_connectionState.value == LiveConnectionState.CONNECTED) {
             _statusText.value = when {
+                _isExecutingTool.value -> "Выполняю действие..."
                 _isModelSpeaking.value -> "Gemini отвечает..."
                 muted -> "Микрофон выключен"
                 else -> "Слушаю..."
@@ -167,6 +195,14 @@ class GeminiLiveClient {
         val next = !_isMuted.value
         setMuted(next)
         return next
+    }
+
+    fun sendImageFrame(jpegBytes: ByteArray) {
+        val ws = webSocket ?: return
+        if (!setupCompleted.get() || jpegBytes.isEmpty()) return
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val msg = """{"realtimeInput":{"mediaChunks":[{"mimeType":"image/jpeg","data":"$b64"}]}}"""
+        ws.send(msg)
     }
 
     fun sendTextPrompt(text: String) {
@@ -244,6 +280,7 @@ class GeminiLiveClient {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "WebSocket closed: code=$code reason=$reason")
+                recordSessionDurationIfActive()
                 if (intentionalClose.get()) return
 
                 if (!setupCompleted.get() && tryFallbackModel(reason)) {
@@ -263,12 +300,19 @@ class GeminiLiveClient {
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "WebSocket failure: ${t.message}", t)
+                recordSessionDurationIfActive()
                 if (intentionalClose.get()) return
 
                 val httpCode = response?.code
                 val msg = when {
-                    httpCode == 400 || httpCode == 403 -> "Неверный API-ключ или доступ ограничен (HTTP $httpCode)"
-                    httpCode == 429 -> "Превышен бесплатный лимит запросов (HTTP 429)"
+                    httpCode == 400 || httpCode == 403 -> {
+                        appContext?.let { LimitsAnalyticsStore.recordAiStudioStatus(it, accountIdProvider(), "Ошибка ключа") }
+                        "Неверный API-ключ или доступ ограничен (HTTP $httpCode)"
+                    }
+                    httpCode == 429 -> {
+                        appContext?.let { LimitsAnalyticsStore.recordAiStudioStatus(it, accountIdProvider(), "Лимит 429") }
+                        "Превышен бесплатный лимит запросов (HTTP 429)"
+                    }
                     else -> t.message ?: "Ошибка подключения к Gemini Live"
                 }
 
@@ -288,7 +332,7 @@ class GeminiLiveClient {
         val nextIdx = currentModelIndex + 1
         if (nextIdx >= DEFAULT_MODELS.size) return false
         val lower = reason.lowercase()
-        val isAuthFailure = lower.contains("api key") || lower.contains("invalid_argument") && lower.contains("key") ||
+        val isAuthFailure = lower.contains("api key") || (lower.contains("invalid_argument") && lower.contains("key")) ||
             lower.contains("permission") || lower.contains("quota") || lower.contains("403")
         if (isAuthFailure) return false
 
@@ -306,9 +350,14 @@ class GeminiLiveClient {
     private fun formatCloseError(code: Int, reason: String): String {
         val cleanReason = reason.trim()
         return when {
-            cleanReason.contains("API key", ignoreCase = true) -> "Недействительный API-ключ AI Studio"
-            cleanReason.contains("quota", ignoreCase = true) || cleanReason.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ->
+            cleanReason.contains("API key", ignoreCase = true) -> {
+                appContext?.let { LimitsAnalyticsStore.recordAiStudioStatus(it, accountIdProvider(), "Ошибка ключа") }
+                "Недействительный API-ключ AI Studio"
+            }
+            cleanReason.contains("quota", ignoreCase = true) || cleanReason.contains("RESOURCE_EXHAUSTED", ignoreCase = true) -> {
+                appContext?.let { LimitsAnalyticsStore.recordAiStudioStatus(it, accountIdProvider(), "Лимит 429") }
                 "Исчерпан лимит AI Studio. Попробуйте позже или переключите аккаунт."
+            }
             cleanReason.contains("not found", ignoreCase = true) || cleanReason.contains("not supported", ignoreCase = true) ->
                 "Модель временно недоступна ($cleanReason)"
             cleanReason.isNotEmpty() -> "$cleanReason (код $code)"
@@ -332,6 +381,18 @@ class GeminiLiveClient {
                         })
                     })
                 })
+                if (!currentSystemInstruction.isNullOrBlank()) {
+                    put("systemInstruction", buildJsonObject {
+                        put("parts", buildJsonArray {
+                            add(buildJsonObject {
+                                put("text", currentSystemInstruction!!)
+                            })
+                        })
+                    })
+                }
+                if (currentTools != null && currentTools!!.isNotEmpty()) {
+                    put("tools", currentTools!!)
+                }
                 put("inputAudioTranscription", buildJsonObject {})
                 put("outputAudioTranscription", buildJsonObject {})
             })
@@ -344,11 +405,24 @@ class GeminiLiveClient {
 
         if (root.containsKey("setupComplete")) {
             if (setupCompleted.compareAndSet(false, true)) {
+                sessionConnectedAtMs = System.currentTimeMillis()
+                appContext?.let { ctx ->
+                    LimitsAnalyticsStore.recordAiStudioLiveSessionStart(ctx, accountIdProvider())
+                    NimbusLimitsWidgetProvider.requestUpdate(ctx)
+                }
                 _connectionState.value = LiveConnectionState.CONNECTED
                 _errorMessage.value = null
                 _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
                 startAudioPipeline()
             }
+            return
+        }
+
+        // Handle Function Calling toolCall from Gemini Live
+        val toolCall = root["toolCall"]?.jsonObject
+        val functionCalls = toolCall?.get("functionCalls")?.jsonArray
+        if (functionCalls != null && functionCalls.isNotEmpty()) {
+            handleToolCalls(functionCalls)
             return
         }
 
@@ -397,27 +471,66 @@ class GeminiLiveClient {
         }
     }
 
+    private fun handleToolCalls(functionCalls: JsonArray) {
+        val handler = onToolCallHandler ?: return
+        scope.launch {
+            _isExecutingTool.value = true
+            _statusText.value = "Выполняю действие..."
+            try {
+                val responses = buildJsonArray {
+                    for (callEl in functionCalls) {
+                        val callObj = callEl as? JsonObject ?: continue
+                        val callId = callObj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val name = callObj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val args = callObj["args"]?.jsonObject ?: buildJsonObject {}
+                        val result = runCatching { handler(name, args) }.getOrElse { err ->
+                            LiveToolCallResult(
+                                response = buildJsonObject {
+                                    put("ok", false)
+                                    put("error", err.message ?: "Ошибка выполнения инструмента")
+                                }
+                            )
+                        }
+                        result.imageFrameJpeg?.let { sendImageFrame(it) }
+                        add(buildJsonObject {
+                            if (callId.isNotEmpty()) put("id", callId)
+                            put("name", name)
+                            put("response", result.response)
+                        })
+                    }
+                }
+
+                val payload = buildJsonObject {
+                    put("toolResponse", buildJsonObject {
+                        put("functionResponses", responses)
+                    })
+                }
+                webSocket?.send(payload.toString())
+            } finally {
+                _isExecutingTool.value = false
+                if (_connectionState.value == LiveConnectionState.CONNECTED) {
+                    _statusText.value = when {
+                        _isModelSpeaking.value -> "Gemini отвечает..."
+                        _isMuted.value -> "Микрофон выключен"
+                        else -> "Слушаю..."
+                    }
+                }
+            }
+        }
+    }
+
     private fun appendTranscript(isUser: Boolean, delta: String, replaceLast: Boolean, markFinal: Boolean) {
         val current = _transcript.value.toMutableList()
         val last = current.lastOrNull()
         if (replaceLast && last != null && last.isUser == isUser && !last.isFinal) {
-            val combined = if (last.text.endsWith(" ") || delta.startsWith(" ")) {
-                last.text + delta
-            } else {
-                last.text + delta
-            }
-            current[current.lastIndex] = last.copy(text = combined, isFinal = markFinal)
+            current[current.lastIndex] = last.copy(text = last.text + delta, isFinal = markFinal)
         } else {
             if (last != null && !last.isFinal) {
                 current[current.lastIndex] = last.copy(isFinal = true)
             }
             current.add(LiveTranscriptItem(isUser = isUser, text = delta.trimStart(), isFinal = markFinal))
         }
-        if (current.size > 60) {
-            _transcript.value = current.takeLast(60)
-        } else {
-            _transcript.value = current
-        }
+        _transcript.value = if (current.size > 60) current.takeLast(60) else current
     }
 
     private fun finalizeOpenTranscripts() {
@@ -465,11 +578,11 @@ class GeminiLiveClient {
             for (chunk in playbackChannel) {
                 if (!isActive) break
                 _isModelSpeaking.value = true
-                _statusText.value = "Gemini отвечает..."
-                _outputLevel.value = computePcm16Rms(chunk, chunk.size)
-                runCatching {
-                    track.write(chunk, 0, chunk.size)
+                if (!_isExecutingTool.value) {
+                    _statusText.value = "Gemini отвечает..."
                 }
+                _outputLevel.value = computePcm16Rms(chunk, chunk.size)
+                runCatching { track.write(chunk, 0, chunk.size) }
                 scheduleSpeakingDecay()
             }
         }
@@ -481,7 +594,7 @@ class GeminiLiveClient {
             delay(380)
             _isModelSpeaking.value = false
             _outputLevel.value = 0f
-            if (_connectionState.value == LiveConnectionState.CONNECTED) {
+            if (_connectionState.value == LiveConnectionState.CONNECTED && !_isExecutingTool.value) {
                 _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
             }
         }
@@ -612,9 +725,23 @@ class GeminiLiveClient {
         _inputLevel.value = 0f
         _outputLevel.value = 0f
         _isModelSpeaking.value = false
+        _isExecutingTool.value = false
+    }
+
+    private fun recordSessionDurationIfActive() {
+        val started = sessionConnectedAtMs
+        if (started > 0L) {
+            sessionConnectedAtMs = 0L
+            val secs = ((System.currentTimeMillis() - started) / 1000L).coerceAtLeast(1L)
+            appContext?.let { ctx ->
+                LimitsAnalyticsStore.recordAiStudioLiveDuration(ctx, accountIdProvider(), secs)
+                NimbusLimitsWidgetProvider.requestUpdate(ctx)
+            }
+        }
     }
 
     private fun disconnectInternal(keepTranscript: Boolean) {
+        recordSessionDurationIfActive()
         setupCompleted.set(false)
         stopAudioPipeline()
         runCatching { webSocket?.close(1000, "Client disconnect") }
@@ -660,5 +787,153 @@ class GeminiLiveClient {
             "models/gemini-4-live",
             "models/gemini-2.5-flash-native-audio-preview-12-2025"
         )
+
+        fun buildDiveShizukuSystemInstruction(): String = """
+            Ты — быстрый голосовой Android-ассистент Nimbus (3D-оверлей). Отвечай по-русски коротко, живо и по делу.
+            Правила управления телефоном:
+            1. НИКОГДА не угадывай координаты пикселей (x, y). Всегда используй инструменты.
+            2. Как только пользователь просит что-то сделать на телефоне — сразу коротко озвучь действие (2–5 слов) и вызови ОДИН атомарный инструмент.
+            3. Для открытия приложений используй open_app, для настроек (Wi-Fi, Bluetooth, яркость, громкость, DND) — device_control, для кнопок — press_key, для нажатий — tap_target (движок сам найдёт кнопку в UI-дереве за 0 мс или через Gemini Decision 2 + Set-of-Mark).
+            4. Для ввода текста передавай точный текст в type_text.
+            5. Выполняй строго по 1 шагу и проверяй ответ toolResponse перед следующим шагом.
+            6. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — обязательно спроси подтверждение голосом и не нажимай без согласия.
+        """.trimIndent()
+
+        fun buildDiveShizukuTools(): JsonArray = buildJsonArray {
+            add(buildJsonObject {
+                put("functionDeclarations", buildJsonArray {
+                    add(buildJsonObject {
+                        put("name", "open_app")
+                        put("description", "Открыть приложение на Android по его названию (например Telegram, YouTube, Настройки, Wi-Fi, Камера).")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("app_name", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "Название приложения или системного раздела.")
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("app_name")) })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "tap_target")
+                        put("description", "Нажать элемент на экране по названию/описанию (движок использует UI-дерево + Gemini Decision 2 SoM) или по номеру метки mark_id.")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("target", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "Название кнопки, текста или иконки, на которую нужно нажать.")
+                                })
+                                put("mark_id", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Опционально: номер метки [1]..[N] из предыдущего списка элементов.")
+                                })
+                                put("user_confirmed", buildJsonObject {
+                                    put("type", "BOOLEAN")
+                                    put("description", "true только если пользователь явно подтвердил чувствительное действие.")
+                                })
+                            })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "type_text")
+                        put("description", "Ввести текст в активное или указанное поле ввода.")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("text", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "Текст для ввода.")
+                                })
+                                put("target_field", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "Опционально: название поля ввода (например Поиск, Сообщение).")
+                                })
+                                put("submit", buildJsonObject {
+                                    put("type", "BOOLEAN")
+                                    put("description", "Нажать Enter/Отправить после ввода.")
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("text")) })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "device_control")
+                        put("description", "Мгновенно управлять системными настройками устройства.")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("setting", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "wifi, bluetooth, brightness, dnd, notifications, quick_settings, volume_up, volume_down, mute")
+                                })
+                                put("value", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "on, off, или процент яркости 5..100")
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("setting")) })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "press_key")
+                        put("description", "Нажать системную клавишу Android.")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("key", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "HOME, BACK, RECENTS, ENTER, VOLUME_UP, VOLUME_DOWN, MEDIA_PLAY_PAUSE, MEDIA_NEXT, MEDIA_PREV")
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("key")) })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "scroll")
+                        put("description", "Прокрутить экран в нужном направлении.")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("direction", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "DOWN, UP, LEFT, RIGHT")
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("direction")) })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "observe_screen")
+                        put("description", "Посмотреть текущий экран и получить список пронумерованных элементов [1]..[N] (с SoM-скриншотом).")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("with_som", buildJsonObject {
+                                    put("type", "BOOLEAN")
+                                    put("description", "Приложить сжатый SoM-скриншот экрана.")
+                                })
+                            })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "run_shell")
+                        put("description", "Выполнить безопасную ADB shell команду через Shizuku.")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("command", buildJsonObject {
+                                    put("type", "STRING")
+                                    put("description", "Команда shell.")
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("command")) })
+                        })
+                    })
+                })
+            })
+        }
     }
 }

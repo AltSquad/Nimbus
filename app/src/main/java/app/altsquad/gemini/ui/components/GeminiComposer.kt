@@ -1305,33 +1305,6 @@ fun GeminiComposer(
                         }
                     }
 
-                    if (!canSend && !isStreaming) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    NimbusHaptics.tick(context)
-                                    if (isListening) voiceController.stopListening()
-                                    onOpenLive()
-                                }
-                        ) {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.GraphicEq,
-                                    contentDescription = "Gemini Live",
-                                    modifier = Modifier.size(21.dp)
-                                )
-                            }
-                        }
-                    }
-
                     Surface(
                         shape = CircleShape,
                         color = actionBgColor,

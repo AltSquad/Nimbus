@@ -482,9 +482,7 @@ private fun AiStudioKeyWebViewOverlay(
     var isLoading by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    LaunchedEffect(Unit) {
-        onPrepareWebViewCookies()
-    }
+    // Cookies are synced synchronously inside AndroidView factory before loadUrl
 
     val bridge = remember {
         object {
@@ -581,10 +579,12 @@ private fun AiStudioKeyWebViewOverlay(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
+                    onPrepareWebViewCookies()
                     WebView(ctx).apply {
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
                         cm.setAcceptThirdPartyCookies(this, true)
+                        cm.flush()
                         settings.apply {
                             javaScriptEnabled = true
                             domStorageEnabled = true
