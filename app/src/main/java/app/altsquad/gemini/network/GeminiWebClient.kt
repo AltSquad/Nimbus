@@ -364,7 +364,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val _supportsPersonalIntelligence = MutableStateFlow(false)
     val supportsPersonalIntelligence: StateFlow<Boolean> = _supportsPersonalIntelligence.asStateFlow()
 
-    private val _toolOptionGroups = MutableStateFlow<Map<Int, List<ToolOptionGroup>>>(emptyMap())
+    private val _toolOptionGroups = MutableStateFlow<Map<Int, List<ToolOptionGroup>>>(DEFAULT_TOOL_OPTION_GROUPS)
     val toolOptionGroups: StateFlow<Map<Int, List<ToolOptionGroup>>> = _toolOptionGroups.asStateFlow()
 
     private val _imageStyles = MutableStateFlow<List<ImageStyleItem>>(emptyList())
@@ -1009,6 +1009,13 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         return when {
             1 in supported -> 1
             else -> null
+        }
+    }
+
+    suspend fun ensureModelsDiscovered() {
+        ensureSessionReady()
+        if (!_isGuestSession.value && !modelsDiscovered) {
+            runCatching { discoverModels() }
         }
     }
 
@@ -4661,6 +4668,90 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private val IMAGE_RESOLUTION_MAP = mapOf(80 to "1K", 81 to "2K")
         private val MUSIC_LENGTH_MAP = mapOf(23 to 1, 24 to 2, 25 to 3, 42 to 4, 43 to 5)
         private val MUSIC_VOCALS_MAP = mapOf(26 to 1, 27 to 2, 69 to 3)
+        private val DEFAULT_TOOL_OPTION_GROUPS: Map<Int, List<ToolOptionGroup>> = mapOf(
+            14 to listOf(
+                ToolOptionGroup(
+                    featureMode = 14, groupId = 19, label = "Соотношение",
+                    options = listOf(
+                        ToolSubOption(61, "1:1", isDefault = true),
+                        ToolSubOption(59, "9:16"),
+                        ToolSubOption(60, "3:4"),
+                        ToolSubOption(62, "4:3"),
+                        ToolSubOption(63, "16:9")
+                    )
+                ),
+                ToolOptionGroup(
+                    featureMode = 14, groupId = 20, label = "Формат",
+                    options = listOf(
+                        ToolSubOption(65, "Картинка", isDefault = true),
+                        ToolSubOption(64, "GIF")
+                    )
+                ),
+                ToolOptionGroup(
+                    featureMode = 14, groupId = 23, label = "Качество",
+                    options = listOf(
+                        ToolSubOption(80, "1K", isDefault = true),
+                        ToolSubOption(81, "2K")
+                    )
+                )
+            ),
+            11 to listOf(
+                ToolOptionGroup(
+                    featureMode = 11, groupId = 12, label = "Соотношение",
+                    options = listOf(
+                        ToolSubOption(16, "Альбомная (16:9)", isDefault = true),
+                        ToolSubOption(17, "Портретная (9:16)")
+                    )
+                ),
+                ToolOptionGroup(
+                    featureMode = 11, groupId = 21, label = "Формат",
+                    options = listOf(
+                        ToolSubOption(67, "Видео", isDefault = true),
+                        ToolSubOption(66, "GIF")
+                    )
+                )
+            ),
+            21 to listOf(
+                ToolOptionGroup(
+                    featureMode = 21, groupId = 16, label = "Длина",
+                    options = listOf(
+                        ToolSubOption(42, "Короткий", isDefault = true),
+                        ToolSubOption(43, "Стандартный")
+                    )
+                ),
+                ToolOptionGroup(
+                    featureMode = 21, groupId = 17, label = "Вокал",
+                    options = listOf(
+                        ToolSubOption(69, "Свой", isDefault = true),
+                        ToolSubOption(27, "С вокалом"),
+                        ToolSubOption(26, "Инструментал")
+                    )
+                ),
+                ToolOptionGroup(
+                    featureMode = 21, groupId = 18, label = "Жанр",
+                    options = listOf(
+                        ToolSubOption(41, "Свой", isDefault = true),
+                        ToolSubOption(44, "Pop"),
+                        ToolSubOption(45, "Hip-hop & rap"),
+                        ToolSubOption(46, "Rock"),
+                        ToolSubOption(40, "K-pop"),
+                        ToolSubOption(55, "Latin"),
+                        ToolSubOption(47, "Electronic"),
+                        ToolSubOption(48, "R&B"),
+                        ToolSubOption(49, "Country"),
+                        ToolSubOption(56, "Afrobeats"),
+                        ToolSubOption(57, "Reggae"),
+                        ToolSubOption(50, "Jazz & blues"),
+                        ToolSubOption(52, "Classical"),
+                        ToolSubOption(54, "Folk"),
+                        ToolSubOption(51, "Lo-fi"),
+                        ToolSubOption(53, "Acoustic"),
+                        ToolSubOption(36, "Cinematic"),
+                        ToolSubOption(68, "Ambient")
+                    )
+                )
+            )
+        )
         private val MUSIC_GENRE_MAP = mapOf(
             28 to 1, 29 to 2, 30 to 3, 31 to 4, 32 to 5, 33 to 6, 34 to 7,
             35 to 8, 36 to 9, 37 to 10, 38 to 11, 39 to 12, 40 to 13

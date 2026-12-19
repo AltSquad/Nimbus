@@ -154,6 +154,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -3522,6 +3523,67 @@ private fun UserMessageBubble(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if (message.toolMode != null || message.toolOptionLabels.isNotEmpty()) {
+            val modeCode = message.toolMode
+            val modeLabel = activeToolLabel(modeCode)
+            val modeIcon = when (modeCode) {
+                14 -> Icons.Rounded.Image
+                11 -> Icons.Rounded.Movie
+                21 -> Icons.Rounded.MusicNote
+                2 -> Icons.Rounded.DashboardCustomize
+                1 -> Icons.Rounded.TravelExplore
+                24 -> Icons.Rounded.School
+                40 -> Icons.Rounded.TaskAlt
+                else -> Icons.Rounded.AutoAwesome
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!modeLabel.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = modeIcon,
+                                contentDescription = modeLabel,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = modeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                message.toolOptionLabels.forEach { paramLabel ->
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    ) {
+                        Text(
+                            text = paramLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            maxLines = 1
+                        )
                     }
                 }
             }
