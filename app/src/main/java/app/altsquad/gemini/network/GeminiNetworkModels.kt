@@ -15,6 +15,29 @@ data class ThinkingLevelOption(
     val label: String
 )
 
+data class ToolSubOption(
+    val id: Int,
+    val label: String,
+    val shortLabel: String = label,
+    val subtitle: String? = null,
+    val isDefault: Boolean = false
+)
+
+data class ToolOptionGroup(
+    val featureMode: Int,
+    val groupId: Int,
+    val label: String,
+    val options: List<ToolSubOption>
+)
+
+data class ImageStyleItem(
+    val id: String,
+    val name: String,
+    val handle: String,
+    val previewUrl: String,
+    val category: String = ""
+)
+
 data class DiscoveredModel(
     val id: String,
     val hash: String,

@@ -364,6 +364,12 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
     private val _supportsPersonalIntelligence = MutableStateFlow(false)
     val supportsPersonalIntelligence: StateFlow<Boolean> = _supportsPersonalIntelligence.asStateFlow()
 
+    private val _toolOptionGroups = MutableStateFlow<Map<Int, List<ToolOptionGroup>>>(emptyMap())
+    val toolOptionGroups: StateFlow<Map<Int, List<ToolOptionGroup>>> = _toolOptionGroups.asStateFlow()
+
+    private val _imageStyles = MutableStateFlow<List<ImageStyleItem>>(emptyList())
+    val imageStyles: StateFlow<List<ImageStyleItem>> = _imageStyles.asStateFlow()
+
     @Volatile
     private var snlm0e: String? = null
 
@@ -645,6 +651,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             if (_isGuestSession.value || snlm0e.isNullOrBlank()) {
                 _hasProSubscription.value = false
                 _supportsPersonalIntelligence.value = false
+                _toolOptionGroups.value = emptyMap()
+                _imageStyles.value = emptyList()
                 _availableModels.value = listOf(GUEST_MODEL)
                 return@runCatching listOf(GUEST_MODEL)
             }
@@ -654,6 +662,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             val rootProFlag = (root?.flagAt(2) == true) || (root?.arrAt(1)?.flagAt(0) == true)
             val personalIntelSlot = root?.getOrNull(21)
             _supportsPersonalIntelligence.value = personalIntelSlot != null && personalIntelSlot !is JsonNull
+            val parsedToolGroups = parseToolOptionGroups(root?.arrAt(19))
+            if (parsedToolGroups.isNotEmpty()) {
+                _toolOptionGroups.value = parsedToolGroups
+            }
 
             val policyThinkingByModelNumber = extractPolicyThinkingConfigs(root)
 
@@ -782,6 +794,112 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
      * exact per-model thinking level descriptors:
      * `[[[ "", modelNumber, ... ], [[code, "Low", ...], [4, "Medium", ...], [2, "High", ...]], defaultCode, [contextCode]], ...]`
      */
+    suspend fun fetchImageStyles(): Result<List<ImageStyleItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (_isGuestSession.value || snlm0e.isNullOrBlank()) {
+                _imageStyles.value = emptyList()
+                return@runCatching emptyList()
+            }
+            val payload = executeBatchRpc(RPC_IMAGE_STYLES, "[null,null,null,null,null,1,1]")
+            val root = payload as? JsonArray
+            val items = root?.arrAt(0) ?: return@runCatching emptyList()
+            val parsed = mutableListOf<ImageStyleItem>()
+            val seenHandles = linkedSetOf<String>()
+            for (el in items) {
+                val arr = el as? JsonArray ?: continue
+                val id = arr.strAt(0)?.takeIf { it.isNotBlank() } ?: continue
+                val name = arr.strAt(2)?.trim()?.takeIf { it.isNotBlank() } ?: continue
+                val handle = arr.strAt(3)?.trim()?.takeIf {
+                    it.isNotBlank() && !it.equals("untitledstyle", ignoreCase = true)
+                } ?: continue
+                if (!seenHandles.add(handle.lowercase(Locale.US))) continue
+                val previewContainer = arr.arrAt(7)?.arrAt(0)?.getOrNull(5) as? JsonObject
+                val previewUrl = (previewContainer?.get("102") as? JsonArray)?.strAt(3)?.takeIf { it.startsWith("http") }
+                val category = arr.arrAt(13)?.strAt(0)?.trim()?.takeIf { it.isNotBlank() }
+                parsed.add(
+                    ImageStyleItem(
+                        id = id,
+                        name = name,
+                        handle = handle,
+                        previewUrl = previewUrl,
+                        category = category
+                    )
+                )
+            }
+            if (parsed.isNotEmpty()) {
+                _imageStyles.value = parsed
+            }
+            parsed
+        }
+    }
+
+    private fun localizeToolGroupLabel(groupId: Int, raw: String): String = when (groupId) {
+        12, 19 -> "Соотношение"
+        16 -> "Длина"
+        17 -> "Вокал"
+        18 -> "Жанр"
+        20, 21 -> "Формат"
+        23 -> "Качество"
+        else -> raw
+    }
+
+    private fun localizeToolOptionLabel(optionId: Int, raw: String): String = when (optionId) {
+        16 -> "Альбомная (16:9)"
+        17 -> "Портретная (9:16)"
+        26 -> "Инструментал"
+        27 -> "С вокалом"
+        41, 69 -> "Свой"
+        42 -> "Короткий"
+        43 -> "Стандартный"
+        65 -> "Картинка"
+        67 -> "Видео"
+        else -> raw
+    }
+
+    private fun parseToolOptionGroups(slot19: JsonArray?): Map<Int, List<ToolOptionGroup>> {
+        if (slot19 == null) return emptyMap()
+        val result = linkedMapOf<Int, MutableList<ToolOptionGroup>>()
+        for (toolEntryEl in slot19) {
+            val toolEntry = toolEntryEl as? JsonArray ?: continue
+            val featureMode = toolEntry.intAt(0) ?: continue
+            val rawGroups = toolEntry.arrAt(3) ?: continue
+            val groups = mutableListOf<ToolOptionGroup>()
+            for (groupEl in rawGroups) {
+                val g = groupEl as? JsonArray ?: continue
+                val groupId = g.intAt(0) ?: continue
+                val rawGroupLabel = g.strAt(1)?.takeIf { it.isNotBlank() } ?: continue
+                val rawOptions = g.arrAt(2) ?: continue
+                val options = mutableListOf<ToolSubOption>()
+                for (optEl in rawOptions) {
+                    val o = optEl as? JsonArray ?: continue
+                    val optId = o.intAt(0) ?: continue
+                    val rawOptLabel = o.strAt(1)?.takeIf { it.isNotBlank() } ?: continue
+                    val isDefault = o.flagAt(2) == true
+                    options.add(
+                        ToolSubOption(
+                            id = optId,
+                            label = localizeToolOptionLabel(optId, rawOptLabel),
+                            isDefault = isDefault
+                        )
+                    )
+                }
+                if (options.isNotEmpty()) {
+                    groups.add(
+                        ToolOptionGroup(
+                            id = groupId,
+                            label = localizeToolGroupLabel(groupId, rawGroupLabel),
+                            options = options
+                        )
+                    )
+                }
+            }
+            if (groups.isNotEmpty()) {
+                result[featureMode] = groups
+            }
+        }
+        return result
+    }
+
     private fun extractPolicyThinkingConfigs(root: JsonArray?): Map<Int, ServerThinkingConfig> {
         val policyRoot = root?.arrAt(24) ?: return emptyMap()
         val entries = policyRoot.arrAt(1) ?: return emptyMap()
@@ -2761,6 +2879,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         uploadedAttachments: List<Pair<String, String>> = emptyList(),
         isTemporaryChat: Boolean = false,
         featureMode: Int? = null,
+        selectedToolOptions: Map<Int, Int> = emptyMap(),
         thinkingLevelOverride: Int? = null,
         personalIntelligenceEnabled: Boolean? = null,
         branchParentContext: Triple<String, String, String>? = null,
@@ -2813,6 +2932,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             uploadedAttachments = if (isGuest) emptyList() else uploadedAttachments,
             isTemporaryChat = effectiveTempChat,
             featureMode = if (isGuest) null else featureMode,
+            selectedToolOptions = if (isGuest) emptyMap() else selectedToolOptions,
             effectiveThinkingLevel = effectiveThinkingLevel,
             personalIntelligenceEnabled = if (isGuest) null else personalIntelligenceEnabled,
             branchParentContext = branchParentContext,
@@ -3988,7 +4108,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         for (entryEl in entries) {
             val entry = entryEl as? JsonArray ?: continue
             val cid = entry.strAt(0)?.takeIf { it.isNotBlank() } ?: continue
-            val title = entry.strAt(1)?.takeIf { it.isNotBlank() } ?: "Новый чат"
+            val title = cleanServerChatTitle(entry.strAt(1))
             val isPinned = entry.flagAt(2) ?: defaultPinned
             val updatedAtMs = entry.timestampMsAt(5) ?: System.currentTimeMillis()
             val hasUnreadUpdate = entry.arrAt(6) != null
@@ -4007,6 +4127,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         return result
     }
 
+    private fun cleanServerChatTitle(raw: String?): String {
+        val base = raw?.trim().orEmpty()
+        if (base.isBlank()) return "Новый чат"
+        if (!base.contains("<<<NIMBUS_SHIZUKU>>>", ignoreCase = true)) return base
+        val stripped = base
+            .replace(Regex("""<<<NIMBUS_SHIZUKU>>>[\s\S]*?<<<END_NIMBUS_SHIZUKU>>>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<<<NIMBUS_SHIZUKU>>>[\s\S]*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return stripped.ifBlank { "Команда Shizuku" }
+    }
+
     private fun buildInner81Payload(
         prompt: String,
         cid: String?,
@@ -4019,6 +4150,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         uploadedAttachments: List<Pair<String, String>>,
         isTemporaryChat: Boolean,
         featureMode: Int?,
+        selectedToolOptions: Map<Int, Int> = emptyMap(),
         effectiveThinkingLevel: Int?,
         personalIntelligenceEnabled: Boolean?,
         branchParentContext: Triple<String, String, String>? = null,
@@ -4046,7 +4178,19 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             JsonNull
         }
 
-        val isVideoMode = featureMode == 11
+        val isVideoMode = !isGuest && featureMode == 11
+        val effectiveToolOptionIds: List<Int> = if (isGuest) {
+            emptyList()
+        } else {
+            val fromMap = selectedToolOptions.values.distinct()
+            when (featureMode) {
+                11 -> fromMap.ifEmpty { listOf(16, 67) }
+                14 -> fromMap
+                21 -> fromMap.ifEmpty { listOf(42, 26, 68) }
+                else -> emptyList()
+            }
+        }
+        val toolProtoJh: JsonArray? = buildToolOptionsJhArray(featureMode, effectiveToolOptionIds)
         slots[0] = buildJsonArray {
             add(JsonPrimitive(prompt))
             add(JsonPrimitive(0))
@@ -4055,24 +4199,13 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             add(JsonNull)
             add(JsonNull)
             add(JsonPrimitive(0))
-            if (isVideoMode) {
+            if (toolProtoJh != null) {
                 add(JsonNull)
                 add(JsonNull)
                 add(
                     buildJsonArray {
                         repeat(6) { add(JsonNull) }
-                        add(
-                            buildJsonArray {
-                                add(
-                                    buildJsonArray {
-                                        add(JsonNull)
-                                        add(JsonNull)
-                                        add(JsonNull)
-                                        add(JsonPrimitive(1))
-                                    }
-                                )
-                            }
-                        )
+                        add(toolProtoJh)
                     }
                 )
             }
@@ -4135,8 +4268,17 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
             JsonNull
         } else {
             when (featureMode) {
-                11 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(16)) }) }
-                21 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(26)); add(JsonPrimitive(68)); add(JsonPrimitive(42)) }) }
+                11, 14, 21 -> if (effectiveToolOptionIds.isNotEmpty()) {
+                    buildJsonArray {
+                        add(
+                            buildJsonArray {
+                                effectiveToolOptionIds.forEach { add(JsonPrimitive(it)) }
+                            }
+                        )
+                    }
+                } else {
+                    JsonNull
+                }
                 1 -> buildJsonArray { add(buildJsonArray { add(JsonPrimitive(1)) }) }
                 else -> JsonNull
             }
@@ -4174,6 +4316,64 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         }
 
         return JsonArray(slots.toList())
+    }
+
+    private fun buildToolOptionsJhArray(featureMode: Int?, optionIds: List<Int>): JsonArray? {
+        if (featureMode == null || optionIds.isEmpty()) return null
+        return when (featureMode) {
+            11 -> {
+                val oee = optionIds.firstNotNullOfOrNull { VIDEO_ASPECT_MAP[it] }
+                val pee = optionIds.firstNotNullOfOrNull { VIDEO_FORMAT_MAP[it] }
+                if (oee == null && pee == null) return null
+                buildJsonArray {
+                    add(
+                        buildJsonArray {
+                            add(JsonNull)
+                            add(JsonNull)
+                            add(JsonNull)
+                            add(oee?.let { JsonPrimitive(it) } ?: JsonNull)
+                            if (pee != null) add(JsonPrimitive(pee))
+                        }
+                    )
+                }
+            }
+            14 -> {
+                val see = optionIds.firstNotNullOfOrNull { IMAGE_ASPECT_MAP[it] }
+                val ree = optionIds.firstNotNullOfOrNull { IMAGE_FORMAT_MAP[it] }
+                val uee = optionIds.firstNotNullOfOrNull { IMAGE_RESOLUTION_MAP[it] }
+                if (see == null && ree == null && uee == null) return null
+                buildJsonArray {
+                    add(JsonNull)
+                    add(
+                        buildJsonArray {
+                            add(JsonNull)
+                            add(see?.let { JsonPrimitive(it) } ?: JsonNull)
+                            add(ree?.let { JsonPrimitive(it) } ?: JsonNull)
+                            add(JsonNull)
+                            if (uee != null) add(JsonPrimitive(uee))
+                        }
+                    )
+                }
+            }
+            21 -> {
+                val wee = optionIds.firstNotNullOfOrNull { MUSIC_LENGTH_MAP[it] }
+                val xee = optionIds.firstNotNullOfOrNull { MUSIC_VOCALS_MAP[it] }
+                val yee = optionIds.firstNotNullOfOrNull { MUSIC_GENRE_MAP[it] }
+                if (wee == null && xee == null && yee == null) return null
+                buildJsonArray {
+                    add(JsonNull)
+                    add(JsonNull)
+                    add(
+                        buildJsonArray {
+                            add(wee?.let { JsonPrimitive(it) } ?: JsonNull)
+                            add(xee?.let { JsonPrimitive(it) } ?: JsonNull)
+                            if (yee != null) add(JsonPrimitive(yee))
+                        }
+                    )
+                }
+            }
+            else -> null
+        }
     }
 
     private fun buildBaseExtHeader(): String {
@@ -4452,6 +4652,18 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         private const val COOKIE_ROTATION_MIN_INTERVAL_MS = 60_000L
 
         private const val RPC_DISCOVER_MODELS = "otAQ7b"
+        private const val RPC_IMAGE_STYLES = "xsWV3"
+        private val VIDEO_ASPECT_MAP = mapOf(16 to 1, 17 to 2)
+        private val VIDEO_FORMAT_MAP = mapOf(66 to 1, 67 to 2)
+        private val IMAGE_ASPECT_MAP = mapOf(61 to "1:1", 59 to "9:16", 60 to "3:4", 62 to "4:3", 63 to "16:9")
+        private val IMAGE_FORMAT_MAP = mapOf(64 to 1, 65 to 2)
+        private val IMAGE_RESOLUTION_MAP = mapOf(80 to "1K", 81 to "2K")
+        private val MUSIC_LENGTH_MAP = mapOf(23 to 1, 24 to 2, 25 to 3, 42 to 4, 43 to 5)
+        private val MUSIC_VOCALS_MAP = mapOf(26 to 1, 27 to 2, 69 to 3)
+        private val MUSIC_GENRE_MAP = mapOf(
+            28 to 1, 29 to 2, 30 to 3, 31 to 4, 32 to 5, 33 to 6, 34 to 7,
+            35 to 8, 36 to 9, 37 to 10, 38 to 11, 39 to 12, 40 to 13
+        )
         private const val RPC_USAGE_LIMITS = "jSf9Qc"
         private const val RPC_LIST_CHATS = "MaZiqc"
         private const val RPC_LOAD_CHAT = "hNvQHb"

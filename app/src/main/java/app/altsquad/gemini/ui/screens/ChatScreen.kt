@@ -114,6 +114,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DashboardCustomize
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.SmartToy
@@ -405,6 +407,7 @@ fun ChatScreen(
     onSetTaskMode: (Boolean) -> Unit,
     onToggleTemporaryChat: () -> Unit,
     onSetToolMode: (Int?) -> Unit,
+    onSelectToolSubOption: (Int, Int, Int) -> Unit = { _, _, _ -> },
     onSetThinkingLevel: (Int?) -> Unit,
     onAddAttachments: (List<Uri>) -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -1475,15 +1478,16 @@ fun ChatScreen(
                                         exit = fadeOut(expressiveEffectsSpring()) + shrinkHorizontally(expressiveFastSpatialSpring())
                                     ) {
                                         val toolIcon = when (activeToolCode) {
-                                            14 -> Icons.Rounded.Palette
+                                            14 -> Icons.Rounded.Image
                                             11 -> Icons.Rounded.Movie
                                             21 -> Icons.Rounded.MusicNote
-                                            2 -> Icons.Rounded.Brush
+                                            2 -> Icons.Rounded.DashboardCustomize
                                             1 -> Icons.Rounded.TravelExplore
                                             24 -> Icons.Rounded.School
                                             40 -> Icons.Rounded.TaskAlt
                                             else -> Icons.Rounded.AutoAwesome
                                         }
+                                        val pillLabel = headerToolLabel ?: "Режим"
                                         Surface(
                                             onClick = {
                                                 NimbusHaptics.tick(context)
@@ -1493,18 +1497,36 @@ fun ChatScreen(
                                                     snackbarHostState.showSnackbar("Режим отключён")
                                                 }
                                             },
-                                            shape = CircleShape,
+                                            shape = RoundedCornerShape(999.dp),
                                             color = MaterialTheme.colorScheme.secondaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                             modifier = Modifier
                                                 .padding(end = 4.dp)
-                                                .size(28.dp)
+                                                .height(30.dp)
                                         ) {
-                                            Box(contentAlignment = Alignment.Center) {
+                                            Row(
+                                                modifier = Modifier.padding(start = 9.dp, end = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
                                                 Icon(
                                                     imageVector = toolIcon,
-                                                    contentDescription = headerToolLabel ?: "Режим",
+                                                    contentDescription = pillLabel,
                                                     tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                    modifier = Modifier.size(16.dp)
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Text(
+                                                    text = pillLabel,
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Отключить режим",
+                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.72f),
+                                                    modifier = Modifier.size(13.dp)
                                                 )
                                             }
                                         }
@@ -2239,6 +2261,16 @@ fun ChatScreen(
                         isTemporaryChat = uiState.isTemporaryChat,
                         selectedToolMode = uiState.selectedToolMode,
                         onSelectToolMode = onSetToolMode,
+                        activeToolOptionGroups = uiState.selectedToolMode?.let { uiState.toolOptionGroups[it] }.orEmpty(),
+                        selectedToolSubOptions = uiState.selectedToolMode?.let { uiState.selectedToolOptions[it] }.orEmpty(),
+                        onSelectToolSubOption = { groupId, optionId ->
+                            uiState.selectedToolMode?.let { mode ->
+                                onSelectToolSubOption(mode, groupId, optionId)
+                            }
+                        },
+                        imageStyles = uiState.imageStyles,
+                        isLoadingImageStyles = uiState.isLoadingImageStyles,
+                        imageLoader = authenticatedImageLoader,
                         isStreaming = uiState.isStreaming,
                         onSend = {
                             val toSend = inputText
@@ -5432,7 +5464,15 @@ private fun GeneratedVideosList(
                 .replace("\"", "&quot;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")
-            val html = remember(video.url) {
+            val posterAttr = video.coverUrl
+                ?.takeIf { it.isNotBlank() }
+                ?.replace("&", "&amp;")
+                ?.replace("\"", "&quot;")
+                ?.replace("<", "&lt;")
+                ?.replace(">", "&gt;")
+                ?.let { " poster=\"$it\"" }
+                .orEmpty()
+            val html = remember(video.url, video.coverUrl) {
                 """
                 <!DOCTYPE html>
                 <html>
@@ -5445,7 +5485,7 @@ private fun GeneratedVideosList(
                 </style>
                 </head>
                 <body>
-                  <video controls playsinline preload="metadata" src="$escapedUrl"></video>
+                  <video controls playsinline preload="metadata"$posterAttr src="$escapedUrl"></video>
                 </body>
                 </html>
                 """.trimIndent()

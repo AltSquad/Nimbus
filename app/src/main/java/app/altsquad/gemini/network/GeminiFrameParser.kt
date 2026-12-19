@@ -46,6 +46,10 @@ internal object GeminiFrameParser {
 
     private val CARD_CONTENT_REGEX = Regex("^https?://googleusercontent\\.com/card_content/\\d+")
     private val PLACEHOLDER_URL_REGEX = Regex("https?://googleusercontent\\.com/(?:\\w+/)+\\d+\\n*")
+    private val GENERATED_MEDIA_PLACEHOLDER_REGEX = Regex(
+        "https?://googleusercontent\\.com/(?:generated_video_content|image_generation_content|music_generation_content)/[^\\s)]*\\n*",
+        RegexOption.IGNORE_CASE
+    )
     private val IMMERSIVE_CHIP_REGEX = Regex(
         "https?://googleusercontent\\.com/(?:action_card_content|immersive_entry_chip)/[^\\s)]*\\n*",
         RegexOption.IGNORE_CASE
@@ -54,7 +58,7 @@ internal object GeminiFrameParser {
         "(?m)^[0-9a-fA-F]{4,8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[ \\t]*\\r?\\n?"
     )
     private val IMAGE_TAG_REGEX = Regex(
-        "<Image\\b[^>]*?/?>",
+        "<Image\\b[^>]*?(?:/>|>\\s*</Image>|>)",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
     private val IMMERSIVE_TAG_REGEX = Regex(
@@ -423,7 +427,8 @@ internal object GeminiFrameParser {
             fileName: String? = null,
             durationSeconds: Int? = null,
             width: Int? = null,
-            height: Int? = null
+            height: Int? = null,
+            coverUrl: String? = null
         ) {
             val clean = url?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: return
             if (!seenUrls.add(clean)) return
@@ -434,20 +439,24 @@ internal object GeminiFrameParser {
                     fileName = fileName?.takeIf { it.isNotBlank() } ?: "video.mp4",
                     durationSeconds = durationSeconds,
                     width = width,
-                    height = height
+                    height = height,
+                    coverUrl = coverUrl?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
                 )
             )
         }
 
         // Official Veo video payload: candidate[12] sparse key "60" -> [0][0][0][0]
-        // [2] = fileName, [7][1] = downloadUrl, [11] = mimeType, [17] = [[seconds], width, height]
+        // [2] = fileName, [7][0] = previewThumbnailUrl, [7][1] = downloadUrl, [11] = mimeType, [17] = [[seconds], width, height]
         val card60 = sparseField(richContent, arrayIndex = 59, objectKey = "60")
         val videoRoot = (card60 as? JsonArray)?.arrAt(0)?.arrAt(0)?.arrAt(0)
         if (videoRoot != null) {
             for (itemEl in videoRoot) {
                 val item = itemEl as? JsonArray ?: continue
                 val fileName = item.strAt(2)
-                val downloadUrl = item.arrAt(7)?.strAt(1) ?: item.arrAt(7)?.strAt(0)
+                val media7 = item.arrAt(7)
+                val previewUrl = media7?.strAt(0)
+                val downloadUrl = media7?.strAt(1) ?: previewUrl
+                val coverUrl = previewUrl?.takeIf { it != downloadUrl }
                 val mime = item.strAt(11)
                 val meta17 = item.arrAt(17)
                 val duration = meta17?.arrAt(0)?.intAt(0) ?: meta17?.intAt(0)
@@ -460,7 +469,8 @@ internal object GeminiFrameParser {
                         fileName = fileName,
                         durationSeconds = duration,
                         width = width,
-                        height = height
+                        height = height,
+                        coverUrl = coverUrl
                     )
                 }
             }
@@ -983,8 +993,9 @@ internal object GeminiFrameParser {
         var text = IMAGE_TAG_REGEX.replace(rawText, "")
         text = IMMERSIVE_TAG_REGEX.replace(text, "")
         text = STANDALONE_UUID_LINE_REGEX.replace(IMMERSIVE_CHIP_REGEX.replace(text, ""), "")
+        text = GENERATED_MEDIA_PLACEHOLDER_REGEX.replace(text, "")
         text = PLACEHOLDER_URL_REGEX.replace(text, "")
-        text = Regex("https?://googleusercontent\\.com/generated_music_content/\\d+").replace(text, "")
+        text = Regex("https?://googleusercontent\\.com/generated_music_content/[^\\s)]*\\n*", RegexOption.IGNORE_CASE).replace(text, "")
         text = text
             .replace("\\[", "[")
             .replace("\\]", "]")

@@ -905,14 +905,8 @@ fun AssistantOverlayContent(
                 appendLine("3) Если экран не соответствует плану или нужного элемента нет — выведи [[REPLAN: кратко причина]].")
                 appendLine("4) Без объяснений, без воды, без [cite: ...].")
             } else {
-                appendLine("РОЛЬ: АНАЛИЗАТОР И ПЛАНИРОВЩИК Shizuku (ADB shell). $visionLine$resLine$fgLine$uiLine")
-                appendLine("Правила:")
-                appendLine("1) Для простого действия на 1 шаг сразу выведи [[SHIZUKU:команда]] или [[GESTURE:...]].")
-                appendLine("2) Для сложной многошаговой задачи (или рисования) выведи короткий план [[PLAN: шаг 1 | шаг 2 | шаг 3 ...]] и сразу первую команду [[SHIZUKU:...]] или [[GESTURE:...]].")
-                appendLine("3) Доступны сложные жесты и рисование: [[GESTURE:PATH x1,y1;x2,y2;x3,y3... ms]] (кривая/рисование по точкам), [[GESTURE:HOLD x,y ms]] (удержание), [[GESTURE:DRAG x1,y1->x2,y2 ms]] (перетаскивание).")
-                appendLine("4) Выполняй ПО ОДНОМУ UI-шагу за раз (НЕ склеивай monkey/am start с input tap через &&). Всегда бери точные физические X,Y из списка элементов.")
-                appendLine("5) Поиск пакетов: pm list packages -3 | grep -i <имя>. Запуск: monkey -p <pkg> -c android.intent.category.LAUNCHER 1. input text только ASCII (пробел = %s).")
-                appendLine("6) Лимита шагов нет. ЗАПРЕЩЕНО выдумывать успех: подтверждай «готово» только если свежий скриншот реально показывает результат. Без тегов [cite: ...].")
+                appendLine("КОНТЕКСТ ЭКРАНА Shizuku (ADB shell). $visionLine$resLine$fgLine$uiLine")
+                appendLine("Используй скилл nimbus-shizuku-adb: выведи [[SHIZUKU:команда]] или [[GESTURE:...]] (для многошаговой задачи сначала [[PLAN: шаг 1 | шаг 2 ...]]). По одному UI-шагу за раз, точные физические X,Y, без [cite: ...].")
             }
             appendLine("<<<END_NIMBUS_SHIZUKU>>>")
         }
@@ -1020,6 +1014,9 @@ fun AssistantOverlayContent(
                         }
                     }
                     effectivePrompt = buildString {
+                        append(prompt)
+                        appendLine()
+                        appendLine()
                         append(
                             buildShizukuRulesBlock(
                                 hasScreenAttachment = hasScreenAttachment,
@@ -1029,8 +1026,6 @@ fun AssistantOverlayContent(
                                 isExecutorRole = false
                             )
                         )
-                        appendLine()
-                        append(prompt)
                     }
                 }
 
@@ -1457,9 +1452,10 @@ fun AssistantOverlayContent(
 
                 val audioPromptText = if (shizukuReady) {
                     buildString {
-                        append(buildShizukuRulesBlock(hasScreenAttachment, screenRes, fgActivity, uiSummary))
-                        appendLine()
                         append("Прослушай голосовое сообщение и ответь кратко, естественно и по делу на том же языке.")
+                        appendLine()
+                        appendLine()
+                        append(buildShizukuRulesBlock(hasScreenAttachment, screenRes, fgActivity, uiSummary))
                     }
                 } else {
                     "Прослушай голосовое сообщение пользователя и ответь кратко, естественно и по делу на том же языке (без тегов [cite: ...])."
