@@ -15,9 +15,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -30,66 +31,45 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 
-data class AiCursorState(
-    val visible: Boolean = false,
-    val targetX: Float = 0f,
-    val targetY: Float = 0f,
-    val startX: Float? = null,
-    val startY: Float? = null,
-    val isSwiping: Boolean = false,
-    val clickSeq: Int = 0,
-    val actionToken: Long = 0L
-)
+sealed class AiCursorEvent(val timestampMs: Long = System.currentTimeMillis()) {
+    data class Tap(val x: Float, val y: Float) : AiCursorEvent()
+    data class Swipe(val x1: Float, val y1: Float, val x2: Float, val y2: Float) : AiCursorEvent()
+    data object Hide : AiCursorEvent()
+}
 
 /**
- * Global controller driving the AOSP-CURSORS AI pointer overlay.
- * Parses coordinates directly from Shizuku `input tap` / `input swipe` commands.
+ * Global one-shot event controller driving the AOSP-CURSORS AI pointer overlay.
+ * Uses replay = 0 SharedFlow so newly opened sessions or overlay mode switches
+ * NEVER replay ghost cursors from earlier sessions.
  */
 object AiCursorController {
-    private val _state = MutableStateFlow(AiCursorState())
-    val state: StateFlow<AiCursorState> = _state.asStateFlow()
+    private val _events = MutableSharedFlow<AiCursorEvent>(
+        replay = 0,
+        extraBufferCapacity = 16
+    )
+    val events: SharedFlow<AiCursorEvent> = _events.asSharedFlow()
 
     private val tapRegex = Regex("""\binput\s+(?:touchscreen\s+)?tap\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
     private val swipeRegex = Regex("""\binput\s+(?:touchscreen\s+)?swipe\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
 
     fun showTap(x: Float, y: Float) {
-        val prev = _state.value
-        _state.value = prev.copy(
-            visible = true,
-            targetX = x,
-            targetY = y,
-            startX = null,
-            startY = null,
-            isSwiping = false,
-            clickSeq = prev.clickSeq + 1,
-            actionToken = System.nanoTime()
-        )
+        _events.tryEmit(AiCursorEvent.Tap(x, y))
     }
 
     fun showSwipe(x1: Float, y1: Float, x2: Float, y2: Float) {
-        val prev = _state.value
-        _state.value = prev.copy(
-            visible = true,
-            startX = x1,
-            startY = y1,
-            targetX = x2,
-            targetY = y2,
-            isSwiping = true,
-            clickSeq = prev.clickSeq + 1,
-            actionToken = System.nanoTime()
-        )
+        _events.tryEmit(AiCursorEvent.Swipe(x1, y1, x2, y2))
     }
 
     fun hide() {
-        _state.value = _state.value.copy(visible = false, isSwiping = false)
+        _events.tryEmit(AiCursorEvent.Hide)
     }
 
     fun triggerFromShellCommand(command: String) {
@@ -168,12 +148,10 @@ half4 main(float2 fragCoord) {
     float3 lightFill = normalize(float3(0.15, -0.10, 1.0));
     float3 lightFleck = normalize(float3(0.28, -0.48, 0.86));
 
-    // Domed 3D normal across the AOSP pointer body
     float2 d = (uv - float2(0.38, 0.48)) * float2(2.4, 2.1);
     float nz = sqrt(max(0.16, 1.0 - dot(d, d) * 0.52));
     float3 normal = normalize(float3(d.x, -d.y, nz));
 
-    // Monet metallic gradient matching Hero3DBadgeView
     float mixVal = clamp(length(uv - float2(0.82, 0.16)) * 1.12, 0.0, 1.0);
     float3 baseGrad = mix(uColor1, uColor2, mixVal);
 
@@ -182,20 +160,17 @@ half4 main(float2 fragCoord) {
     float diffuse = mix(0.48, 1.0, 0.55 * ndv + 0.45 * ndl);
     float3 shadedBase = mix(baseGrad * 0.38, baseGrad, diffuse);
 
-    // Dual directional specular highlights
     float3 halfKey = normalize(viewDir + lightKey);
     float specKey = pow(max(dot(normal, halfKey), 0.0), 54.0) * 0.62;
 
     float3 halfFill = normalize(viewDir + lightFill);
     float specFill = pow(max(dot(normal, halfFill), 0.0), 16.0) * 0.24;
 
-    // Animated parallax micro-flecks glitter inside the metallic body
     float2 fleckUv = uv + uParallax + float2(-uTime * 0.045, uTime * 0.035);
     float f1 = microFleckLayer(fleckUv, 26.0, lightFleck, viewDir, uTime);
     float f2 = microFleckLayer(fleckUv * 1.35 + float2(3.7, 1.9), 34.0, lightKey, viewDir, uTime * 1.25);
     float fleckGlow = (f1 * 1.15 + f2 * 0.95);
 
-    // Fresnel metallic rim sheen
     float fresnel = pow(1.0 - ndv, 2.4);
     float3 rimTint = mix(uColor1, float3(1.0), 0.58);
     float3 rimGlow = rimTint * (fresnel * 0.44);
@@ -224,7 +199,7 @@ fun AiCursorOverlay(
     secondaryColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val state by AiCursorController.state.collectAsState()
+    var isActive by remember { mutableStateOf(false) }
     val cursorX = remember { Animatable(0f) }
     val cursorY = remember { Animatable(0f) }
     val visibilityAlpha = remember { Animatable(0f) }
@@ -247,7 +222,6 @@ fun AiCursorOverlay(
         }
     }
 
-    // Fallback deterministic micro-fleck coordinates inside the 24x24 AOSP arrow body (API < 33)
     val fallbackFlecks = remember {
         listOf(
             Triple(6.4f, 6.2f, 0.0f),
@@ -273,48 +247,65 @@ fun AiCursorOverlay(
         label = "shimmerTime"
     )
 
-    LaunchedEffect(state.actionToken, state.visible) {
-        if (!state.visible) {
-            visibilityAlpha.animateTo(0f, tween(220))
-            return@LaunchedEffect
+    LaunchedEffect(Unit) {
+        var animJob: Job? = null
+        AiCursorController.events.collect { event ->
+            if (event !is AiCursorEvent.Hide && System.currentTimeMillis() - event.timestampMs > 1200L) {
+                return@collect
+            }
+            animJob?.cancel()
+            animJob = launch {
+                when (event) {
+                    is AiCursorEvent.Hide -> {
+                        visibilityAlpha.animateTo(0f, tween(160))
+                        isActive = false
+                    }
+                    is AiCursorEvent.Swipe -> {
+                        val wasHidden = !isActive || visibilityAlpha.value < 0.05f
+                        isActive = true
+                        if (wasHidden) {
+                            cursorX.snapTo(event.x1)
+                            cursorY.snapTo(event.y1)
+                        } else {
+                            launch { cursorX.animateTo(event.x1, spring(dampingRatio = 0.78f, stiffness = 520f)) }
+                            cursorY.animateTo(event.y1, spring(dampingRatio = 0.78f, stiffness = 520f))
+                        }
+                        visibilityAlpha.animateTo(1f, tween(130))
+                        pressScale.animateTo(0.88f, tween(80))
+                        rippleProgress.snapTo(0f)
+                        launch { rippleProgress.animateTo(1f, tween(460, easing = FastOutSlowInEasing)) }
+                        launch { cursorX.animateTo(event.x2, tween(340, easing = FastOutSlowInEasing)) }
+                        cursorY.animateTo(event.y2, tween(340, easing = FastOutSlowInEasing))
+                        pressScale.animateTo(1f, spring(dampingRatio = 0.58f, stiffness = 560f))
+                        delay(1500)
+                        visibilityAlpha.animateTo(0f, tween(280))
+                        isActive = false
+                    }
+                    is AiCursorEvent.Tap -> {
+                        val wasHidden = !isActive || visibilityAlpha.value < 0.05f
+                        isActive = true
+                        if (wasHidden) {
+                            cursorX.snapTo(event.x - 28f)
+                            cursorY.snapTo(event.y - 36f)
+                        }
+                        launch { visibilityAlpha.animateTo(1f, tween(120)) }
+                        launch { cursorX.animateTo(event.x, spring(dampingRatio = 0.76f, stiffness = 480f)) }
+                        cursorY.animateTo(event.y, spring(dampingRatio = 0.76f, stiffness = 480f))
+                        pressScale.animateTo(0.86f, tween(70))
+                        rippleProgress.snapTo(0f)
+                        launch { rippleProgress.animateTo(1f, tween(460, easing = FastOutSlowInEasing)) }
+                        delay(55)
+                        pressScale.animateTo(1f, spring(dampingRatio = 0.56f, stiffness = 540f))
+                        delay(1500)
+                        visibilityAlpha.animateTo(0f, tween(280))
+                        isActive = false
+                    }
+                }
+            }
         }
-        val isFirstAppear = visibilityAlpha.value < 0.05f
-        if (state.isSwiping && state.startX != null && state.startY != null) {
-            if (isFirstAppear) {
-                cursorX.snapTo(state.startX!!)
-                cursorY.snapTo(state.startY!!)
-            } else {
-                launch { cursorX.animateTo(state.startX!!, spring(dampingRatio = 0.78f, stiffness = 520f)) }
-                cursorY.animateTo(state.startY!!, spring(dampingRatio = 0.78f, stiffness = 520f))
-            }
-            visibilityAlpha.animateTo(1f, tween(140))
-            pressScale.animateTo(0.88f, tween(85))
-            rippleProgress.snapTo(0f)
-            launch { rippleProgress.animateTo(1f, tween(480, easing = FastOutSlowInEasing)) }
-            launch { cursorX.animateTo(state.targetX, tween(340, easing = FastOutSlowInEasing)) }
-            cursorY.animateTo(state.targetY, tween(340, easing = FastOutSlowInEasing))
-            pressScale.animateTo(1f, spring(dampingRatio = 0.58f, stiffness = 560f))
-        } else {
-            if (isFirstAppear) {
-                cursorX.snapTo(state.targetX - 32f)
-                cursorY.snapTo(state.targetY - 42f)
-            }
-            launch { visibilityAlpha.animateTo(1f, tween(130)) }
-            launch {
-                cursorX.animateTo(state.targetX, spring(dampingRatio = 0.76f, stiffness = 480f))
-            }
-            cursorY.animateTo(state.targetY, spring(dampingRatio = 0.76f, stiffness = 480f))
-            pressScale.animateTo(0.86f, tween(70))
-            rippleProgress.snapTo(0f)
-            launch { rippleProgress.animateTo(1f, tween(480, easing = FastOutSlowInEasing)) }
-            delay(60)
-            pressScale.animateTo(1f, spring(dampingRatio = 0.56f, stiffness = 540f))
-        }
-        delay(2100)
-        visibilityAlpha.animateTo(0f, tween(320))
     }
 
-    if (!state.visible && visibilityAlpha.value <= 0.01f) return
+    if (!isActive && visibilityAlpha.value <= 0.01f) return
 
     Canvas(modifier = modifier.fillMaxSize()) {
         val alpha = visibilityAlpha.value.coerceIn(0f, 1f)
@@ -322,7 +313,6 @@ fun AiCursorOverlay(
 
         val tip = Offset(cursorX.value, cursorY.value)
 
-        // Subtle crisp tap pulse at the exact (4.5, 3.5) AOSP hotspot
         val rp = rippleProgress.value
         if (rp in 0.005f..0.995f) {
             val fade = (1f - rp) * alpha
@@ -340,7 +330,6 @@ fun AiCursorOverlay(
             )
         }
 
-        // Exact AOSP 24x24 cursor scaled to crisp 34dp nominal size
         val s = (34.dp.toPx() / 24f) * pressScale.value
 
         withTransform({
@@ -350,7 +339,6 @@ fun AiCursorOverlay(
             )
             scale(scaleX = s, scaleY = s, pivot = Offset.Zero)
         }) {
-            // Soft AOSP-CURSORS drop shadow behind the exact outer contour
             withTransform({
                 translate(left = 0.25f, top = 1.15f)
             }) {
@@ -364,7 +352,6 @@ fun AiCursorOverlay(
                 )
             }
 
-            // Fill interior with 3D Gemini star metallic accent + micro-flecks glitter
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && glitterShader != null) {
                 glitterShader.setFloatUniform("uColor1", primaryColor.red, primaryColor.green, primaryColor.blue)
                 glitterShader.setFloatUniform("uColor2", secondaryColor.red, secondaryColor.green, secondaryColor.blue)
@@ -400,7 +387,6 @@ fun AiCursorOverlay(
                 }
             }
 
-            // Exact AOSP-CURSORS white/specular outer border (`pointer_arrow_vector.xml` stroke path)
             val rimBrush = Brush.linearGradient(
                 colors = listOf(
                     Color.White.copy(alpha = 0.96f * alpha),

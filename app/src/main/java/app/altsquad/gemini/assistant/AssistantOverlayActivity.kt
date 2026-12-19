@@ -736,6 +736,7 @@ fun AssistantOverlayContent(
     val isSpeaking by ttsController.isSpeaking.collectAsState()
     DisposableEffect(ttsController) {
         onDispose {
+            AiCursorController.hide()
             onMinimizedTouchBoundsChanged(null)
             ttsController.destroy()
         }
@@ -782,6 +783,7 @@ fun AssistantOverlayContent(
 
     // Exact 8625.mp4 entrance choreography: 0..270ms EmphasizedDecelerate pill + sweep, +100ms chip stagger, 680ms glow decay to 0%
     LaunchedEffect(showTrigger) {
+        AiCursorController.hide()
         isDismissing = false
         dragOffsetPx.snapTo(0f)
         enterProgress.snapTo(0f)
@@ -794,7 +796,7 @@ fun AssistantOverlayContent(
         launch {
             enterProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 540, easing = EmphasizedDecelerateEasing)
+                animationSpec = tween(durationMillis = 620, easing = EmphasizedDecelerateEasing)
             )
         }
         launch {
@@ -822,6 +824,7 @@ fun AssistantOverlayContent(
     fun smoothDismiss() {
         if (isDismissing) return
         isDismissing = true
+        AiCursorController.hide()
         activeStreamJob?.cancel()
         activeStreamJob = null
         scope.launch {
@@ -833,13 +836,55 @@ fun AssistantOverlayContent(
         }
     }
 
+    fun isUiInteractionCommand(cmd: String): Boolean {
+        val lower = cmd.lowercase()
+        return lower.contains("input ") ||
+            lower.contains("monkey ") ||
+            lower.contains("am start")
+    }
+
+    fun buildShizukuRulesBlock(
+        hasScreenAttachment: Boolean,
+        screenRes: Pair<Int, Int>?,
+        foregroundActivity: String?,
+        uiSummary: String?
+    ): String {
+        val resLine = screenRes?.let { (w, h) ->
+            " Физическое разрешение экрана: ${w}x${h} (координаты input tap/swipe ТОЛЬКО в физических пикселях ${w}x${h}, НЕ в масштабе сжатого скриншота!)."
+        }.orEmpty()
+        val fgLine = foregroundActivity?.let { " Активное окно: $it." }.orEmpty()
+        val visionLine = if (hasScreenAttachment) {
+            "К сообщению прикреплён актуальный скриншот экрана."
+        } else {
+            "Скриншот экрана сейчас не прикреплён, ориентируйся на список элементов ниже."
+        }
+        val uiLine = if (!uiSummary.isNullOrBlank()) {
+            "
+Элементы экрана (точные физические X,Y): $uiSummary"
+        } else ""
+        return buildString {
+            appendLine("<<<NIMBUS_SHIZUKU>>>")
+            appendLine("На клиенте Nimbus работает Shizuku (ADB shell). $visionLine$resLine$fgLine$uiLine")
+            appendLine("Правила агента:")
+            appendLine("1) Если нужно действие на телефоне — выведи на отдельной строке [[SHIZUKU:команда]] без префикса adb shell.")
+            appendLine("2) Выполняй ПО ОДНОМУ UI-шагу за раз (НЕ объединяй monkey/am start с input tap через && — дождись свежего скриншота и новых координат после открытия экрана!). Объединять через && можно только не-UI команды чтения (wm size && dumpsys).")
+            appendLine("3) Для нажатий ВСЕГДА бери точные физические координаты (X,Y) из списка элементов выше. Если нужной кнопки нет — прокрути экран (input swipe) или нажми Back (input keyevent 4).")
+            appendLine("4) Поиск пакетов: pm list packages -3 | grep -i <имя>. Запуск: monkey -p <package> -c android.intent.category.LAUNCHER 1 или am start -a android.intent.action.VIEW -d <url>.")
+            appendLine("5) input text работает только с ASCII (пробелы заменяй на %s). Для настроек предпочитай прямые команды settings put / cmd.")
+            appendLine("6) ЗАПРЕЩЕНО выдумывать успех: сообщай «готово» только если свежий скриншот и активное окно реально подтверждают результат. Без тегов [cite: ...].")
+            appendLine("<<<END_NIMBUS_SHIZUKU>>>")
+        }
+    }
+
     fun submitInlinePrompt(
         rawPrompt: String,
         includeScreenshot: Boolean,
         mediaUrisSnapshot: List<Uri> = attachedMediaUris,
         speakReply: Boolean = false,
         extraUploadedAttachments: List<Pair<String, String>> = emptyList(),
-        shizukuStepCount: Int = 0
+        shizukuStepCount: Int = 0,
+        previousCommands: List<String> = emptyList(),
+        previousUiHash: Int? = null
     ) {
         val prompt = rawPrompt.trim().ifEmpty {
             when {
@@ -870,7 +915,7 @@ fun AssistantOverlayContent(
 
         activeStreamJob = scope.launch {
             try {
-                val uploadedAttachments = uploadOverlayAttachments(
+                val uploadedAttachments = (uploadOverlayAttachments(
                     context = context,
                     webClient = webClient,
                     includeScreenshot = includeScreenshot,
@@ -882,12 +927,43 @@ fun AssistantOverlayContent(
                         } else t
                     }
                     return@launch
-                } + extraUploadedAttachments
+                } + extraUploadedAttachments).toMutableList()
+
+                var effectivePrompt = prompt
+                var initialUiHash = previousUiHash
+                if (shizukuStepCount == 0 && shizukuAiEnabled &&
+                    shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY
+                ) {
+                    var hasScreenAttachment = uploadedAttachments.any {
+                        it.second.endsWith(".jpg", true) || it.second.endsWith(".png", true)
+                    }
+                    val liveScreenBytes = if (!hasScreenAttachment) {
+                        shizukuBridge.captureScreenJpeg(maxWidth = 720, quality = 72)
+                    } else null
+                    val screenRes = shizukuBridge.getScreenResolution()
+                    val fgActivity = shizukuBridge.getForegroundActivity()
+                    val uiSummary = shizukuBridge.dumpUiElementsSummary()
+                    initialUiHash = (fgActivity.orEmpty() + "|" + uiSummary.orEmpty()).hashCode()
+                    if (liveScreenBytes != null) {
+                        val uploadedScreen = withContext(Dispatchers.IO) {
+                            webClient.uploadFile(liveScreenBytes, "screen_now.jpg", "image/jpeg")
+                        }.getOrNull()
+                        if (uploadedScreen != null) {
+                            uploadedAttachments += (uploadedScreen to "screen_now.jpg")
+                            hasScreenAttachment = true
+                        }
+                    }
+                    effectivePrompt = buildString {
+                        append(buildShizukuRulesBlock(hasScreenAttachment, screenRes, fgActivity, uiSummary))
+                        appendLine()
+                        append(prompt)
+                    }
+                }
 
                 var receivedText = false
                 var finalResponseText = ""
                 webClient.streamGenerate(
-                    prompt = prompt,
+                    prompt = effectivePrompt,
                     cid = sessionCid,
                     rid = sessionRid,
                     rcid = sessionRcid,
@@ -945,46 +1021,81 @@ fun AssistantOverlayContent(
                             }
                             .toList()
                     } else emptyList()
-                    if (shizukuCmds.isNotEmpty() && shizukuStepCount < 6) {
+                    if (shizukuCmds.isNotEmpty() && shizukuStepCount < 12) {
                         val combinedCmd = shizukuCmds.joinToString(" && ")
                             .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
                             .trim()
-                        val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
-                        turns = turns.map { t ->
-                            if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
-                        }
-                        scope.launch {
-                            AiCursorController.triggerFromShellCommand(combinedCmd)
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 12L)
-                            val outText = recorded.output.take(3000)
-                            val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
-                                withContext(Dispatchers.IO) {
-                                    webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
-                                }.getOrNull()?.let { url -> url to recorded.mediaFileName }
-                            } else null
-                            submitInlinePrompt(
-                                rawPrompt = buildString {
-                                    appendLine("[Вывод Shizuku ADB]")
-                                    appendLine("Команда: `$combinedCmd`")
-                                    appendLine("Результат:")
-                                    appendLine("```")
-                                    appendLine(outText)
-                                    appendLine("```")
-                                    if (!recorded.uiSummary.isNullOrBlank()) {
-                                        appendLine("Элементы экрана (точные координаты X,Y): ${recorded.uiSummary}")
-                                    }
-                                    if (mediaPair != null) {
-                                        append("К сообщению прикреплён свежий скриншот экрана после команды. Если нужен следующий шаг — выведи [[SHIZUKU:...]] (используй точные X,Y выше). Если готово — ответь кратко, без команд и тегов [cite: ...].")
-                                    } else {
-                                        append("Ответь кратко по результату, без команд и тегов [cite: ...].")
-                                    }
-                                },
-                                includeScreenshot = false,
-                                mediaUrisSnapshot = emptyList(),
-                                speakReply = shouldSpeak,
-                                extraUploadedAttachments = listOfNotNull(mediaPair),
-                                shizukuStepCount = shizukuStepCount + 1
-                            )
+                        val repeatedStreak = previousCommands.takeLast(2).count { it == combinedCmd }
+                        if (repeatedStreak >= 2) {
+                            val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
+                            turns = turns.map { t ->
+                                if (t.id == turnId) {
+                                    t.copy(
+                                        responseText = cleanReply.ifBlank {
+                                            "Остановил цикл: команда `$combinedCmd` повторялась без изменения экрана."
+                                        },
+                                        isStreaming = false
+                                    )
+                                } else t
+                            }
+                        } else {
+                            val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
+                            turns = turns.map { t ->
+                                if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                            }
+                            scope.launch {
+                                val needsUiPassThrough = isUiInteractionCommand(combinedCmd)
+                                if (needsUiPassThrough && !isMinimizedToStar) {
+                                    isMinimizedToStar = true
+                                    delay(240)
+                                }
+                                AiCursorController.triggerFromShellCommand(combinedCmd)
+                                val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 14L)
+                                val outText = recorded.output.take(3000)
+                                val newUiHash = (recorded.foregroundActivity.orEmpty() + "|" + recorded.uiSummary.orEmpty()).hashCode()
+                                val uiUnchanged = needsUiPassThrough && initialUiHash != null && newUiHash == initialUiHash
+                                val sameAsPrev = previousCommands.lastOrNull() == combinedCmd
+                                val screenRes = shizukuBridge.getScreenResolution()
+                                val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
+                                    withContext(Dispatchers.IO) {
+                                        webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
+                                    }.getOrNull()?.let { url -> url to recorded.mediaFileName }
+                                } else null
+                                submitInlinePrompt(
+                                    rawPrompt = buildString {
+                                        appendLine("[Вывод Shizuku ADB — шаг ${shizukuStepCount + 1}/12]")
+                                        appendLine("Команда: `$combinedCmd`")
+                                        if (!recorded.foregroundActivity.isNullOrBlank()) {
+                                            appendLine("Активное окно: ${recorded.foregroundActivity}")
+                                        }
+                                        screenRes?.let { (w, h) ->
+                                            appendLine("Физическое разрешение: ${w}x${h} (используй только эти физические X,Y)")
+                                        }
+                                        appendLine("Результат:")
+                                        appendLine("```")
+                                        appendLine(outText)
+                                        appendLine("```")
+                                        if (!recorded.uiSummary.isNullOrBlank()) {
+                                            appendLine("Элементы экрана (точные физические X,Y): ${recorded.uiSummary}")
+                                        }
+                                        if (uiUnchanged || sameAsPrev) {
+                                            appendLine("[ВНИМАНИЕ: Экран/UI не изменился после прошлой команды! НЕ повторяй ту же команду. Выбери другой элемент по координатам выше, прокрути экран (input swipe), нажми Back (input keyevent 4) или честно скажи пользователю, что застрял.]")
+                                        }
+                                        if (mediaPair != null) {
+                                            append("К сообщению прикреплён свежий скриншот после команды. Делай ПО ОДНОМУ UI-шагу за раз через [[SHIZUKU:...]] (точные X,Y из списка выше). Если задача реально подтверждена на скриншоте — ответь кратко, без команд и тегов [cite: ...].")
+                                        } else {
+                                            append("Ответь кратко по реальному результату, без выдумок, команд и тегов [cite: ...].")
+                                        }
+                                    },
+                                    includeScreenshot = false,
+                                    mediaUrisSnapshot = emptyList(),
+                                    speakReply = shouldSpeak,
+                                    extraUploadedAttachments = listOfNotNull(mediaPair),
+                                    shizukuStepCount = shizukuStepCount + 1,
+                                    previousCommands = (previousCommands + combinedCmd).takeLast(6),
+                                    previousUiHash = newUiHash
+                                )
+                            }
                         }
                     } else if (shouldSpeak) {
                         speakNextReply = false
@@ -1086,13 +1197,17 @@ fun AssistantOverlayContent(
                     it.second.endsWith(".jpg", true) || it.second.endsWith(".png", true)
                 }
                 var screenRes: Pair<Int, Int>? = null
+                var fgActivity: String? = null
                 var uiSummary: String? = null
+                var initialAudioUiHash: Int? = null
                 if (shizukuReady) {
                     val liveScreenBytes = if (!hasScreenAttachment) {
                         shizukuBridge.captureScreenJpeg(maxWidth = 720, quality = 72)
                     } else null
                     screenRes = shizukuBridge.getScreenResolution()
+                    fgActivity = shizukuBridge.getForegroundActivity()
                     uiSummary = shizukuBridge.dumpUiElementsSummary()
+                    initialAudioUiHash = (fgActivity.orEmpty() + "|" + uiSummary.orEmpty()).hashCode()
                     if (liveScreenBytes != null) {
                         val uploadedScreen = withContext(Dispatchers.IO) {
                             webClient.uploadFile(liveScreenBytes, "screen_now.jpg", "image/jpeg")
@@ -1104,22 +1219,9 @@ fun AssistantOverlayContent(
                     }
                 }
 
-                val resLine = screenRes?.let { (w, h) ->
-                    " Экран: ${w}x${h}."
-                }.orEmpty()
-                val visionLine = if (hasScreenAttachment) {
-                    "К сообщению прикреплён скриншот экрана."
-                } else {
-                    "Скриншот экрана сейчас не прикреплён, ориентируйся на список элементов ниже."
-                }
-                val uiLine = if (!uiSummary.isNullOrBlank()) {
-                    " Элементы экрана (точные X,Y): $uiSummary."
-                } else ""
                 val audioPromptText = if (shizukuReady) {
                     buildString {
-                        appendLine("<<<NIMBUS_SHIZUKU>>>")
-                        appendLine("На клиенте Nimbus работает Shizuku (ADB shell). $visionLine$resLine$uiLine Если нужно действие на телефоне — выведи на отдельной строке [[SHIZUKU:команда]] без adb shell. Правила: 1) Для поиска сторонних пакетов: pm list packages -3 | grep -i <имя>. 2) Для запуска: monkey -p <package> -c android.intent.category.LAUNCHER 1. 3) Для нажатий используй точные X,Y из списка элементов выше. 4) Объединяй шаги через &&. 5) Не пиши [cite: ...].")
-                        appendLine("<<<END_NIMBUS_SHIZUKU>>>")
+                        append(buildShizukuRulesBlock(hasScreenAttachment, screenRes, fgActivity, uiSummary))
                         appendLine()
                         append("Прослушай голосовое сообщение и ответь кратко, естественно и по делу на том же языке.")
                     }
@@ -1196,9 +1298,17 @@ fun AssistantOverlayContent(
                             if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
                         }
                         scope.launch {
+                            val needsUiPassThrough = isUiInteractionCommand(combinedCmd)
+                            if (needsUiPassThrough && !isMinimizedToStar) {
+                                isMinimizedToStar = true
+                                delay(240)
+                            }
                             AiCursorController.triggerFromShellCommand(combinedCmd)
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 12L)
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 14L)
                             val outText = recorded.output.take(3000)
+                            val newUiHash = (recorded.foregroundActivity.orEmpty() + "|" + recorded.uiSummary.orEmpty()).hashCode()
+                            val uiUnchanged = needsUiPassThrough && initialAudioUiHash != null && newUiHash == initialAudioUiHash
+                            val curRes = shizukuBridge.getScreenResolution()
                             val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
                                 withContext(Dispatchers.IO) {
                                     webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
@@ -1206,26 +1316,37 @@ fun AssistantOverlayContent(
                             } else null
                             submitInlinePrompt(
                                 rawPrompt = buildString {
-                                    appendLine("[Вывод Shizuku ADB]")
+                                    appendLine("[Вывод Shizuku ADB — шаг 1/12]")
                                     appendLine("Команда: `$combinedCmd`")
+                                    if (!recorded.foregroundActivity.isNullOrBlank()) {
+                                        appendLine("Активное окно: ${recorded.foregroundActivity}")
+                                    }
+                                    curRes?.let { (w, h) ->
+                                        appendLine("Физическое разрешение: ${w}x${h} (используй только эти физические X,Y)")
+                                    }
                                     appendLine("Результат:")
                                     appendLine("```")
                                     appendLine(outText)
                                     appendLine("```")
                                     if (!recorded.uiSummary.isNullOrBlank()) {
-                                        appendLine("Элементы экрана (точные координаты X,Y): ${recorded.uiSummary}")
+                                        appendLine("Элементы экрана (точные физические X,Y): ${recorded.uiSummary}")
+                                    }
+                                    if (uiUnchanged) {
+                                        appendLine("[ВНИМАНИЕ: Экран/UI не изменился после прошлой команды! НЕ повторяй ту же команду. Попробуй другой элемент, прокрути экран или сообщи пользователю.]")
                                     }
                                     if (mediaPair != null) {
-                                        append("К сообщению прикреплён свежий скриншот экрана после команды. Если нужен следующий шаг — выведи [[SHIZUKU:...]] (используй точные X,Y выше). Если готово — ответь кратко, без команд и тегов [cite: ...].")
+                                        append("К сообщению прикреплён свежий скриншот после команды. Делай ПО ОДНОМУ UI-шагу за раз через [[SHIZUKU:...]] (точные X,Y из списка выше). Если задача реально подтверждена на скриншоте — ответь кратко, без команд и тегов [cite: ...].")
                                     } else {
-                                        append("Ответь кратко по результату, без команд и тегов [cite: ...].")
+                                        append("Ответь кратко по реальному результату, без выдумок, команд и тегов [cite: ...].")
                                     }
                                 },
                                 includeScreenshot = false,
                                 mediaUrisSnapshot = emptyList(),
                                 speakReply = shouldSpeak,
                                 extraUploadedAttachments = listOfNotNull(mediaPair),
-                                shizukuStepCount = 1
+                                shizukuStepCount = 1,
+                                previousCommands = listOf(combinedCmd),
+                                previousUiHash = newUiHash
                             )
                         }
                     } else if (shouldSpeak) {
@@ -1566,12 +1687,12 @@ fun AssistantOverlayContent(
                 .padding(bottom = 14.dp)
                 .graphicsLayer {
                     val p = enterProgress.value.coerceIn(0f, 1f)
-                    // Panel materializes out of the converging dot matrix (0.28..0.74)
-                    val panelReveal = ((p - 0.28f) / 0.46f).coerceIn(0f, 1f)
+                    // Silky crossfade as the assembling dots settle into the panel (0.24..0.74)
+                    val panelReveal = ((p - 0.24f) / 0.50f).coerceIn(0f, 1f)
                     val easedReveal = panelReveal * panelReveal * (3f - 2f * panelReveal)
-                    translationY = (1f - easedReveal) * (slideDistancePx * 0.28f) + dragDownPx
+                    translationY = (1f - easedReveal) * (slideDistancePx * 0.22f) + dragDownPx
                     alpha = easedReveal
-                    val s = 0.965f + 0.035f * easedReveal
+                    val s = 0.955f + 0.045f * easedReveal
                     scaleX = s
                     scaleY = s
                     transformOrigin = TransformOrigin(0.5f, 1f)
@@ -2844,15 +2965,18 @@ private fun OverlayVoiceWaveBars(color: Color) {
 private data class AssemblyDot(
     val u: Float,
     val v: Float,
-    val isPerimeter: Boolean,
     val scatterAngle: Float,
     val scatterDistFactor: Float,
     val stagger: Float,
-    val phase: Float,
     val radiusDp: Float,
     val toneIdx: Int
 )
 
+/**
+ * Smooth one-shot dot-matrix entrance animation: crisp micro-dots converge into the exact
+ * rounded-pill & screen-chip silhouettes, then dissolve completely into the appearing panel.
+ * Zero particles remain once the panel has appeared (enterProgress >= 0.86f).
+ */
 @Composable
 private fun OverlayDotAssemblyField(
     enterProgress: Float,
@@ -2863,72 +2987,40 @@ private fun OverlayDotAssemblyField(
     colorTertiary: Color,
     modifier: Modifier = Modifier
 ) {
-    val infinite = rememberInfiniteTransition(label = "overlayDotDrift")
-    val driftPhase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 7600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "driftPhase"
-    )
+    val p = enterProgress.coerceIn(0f, 1f)
+    // Completely hide & stop drawing once entrance finishes — zero idle particles after appearance
+    if (p <= 0.005f || p >= 0.86f) return
 
     val pillDots = remember {
-        val list = ArrayList<AssemblyDot>(132)
-        // 1) Crisp dot-matrix grid covering the rounded pill body (18 cols x 5 rows)
+        val list = ArrayList<AssemblyDot>(110)
         val cols = 18
         val rows = 5
         var idx = 0
         for (r in 0 until rows) {
-            val v = -0.82f + (r.toFloat() / (rows - 1)) * 1.64f
+            val v = -0.80f + (r.toFloat() / (rows - 1)) * 1.60f
             for (c in 0 until cols) {
                 val u = -0.94f + (c.toFloat() / (cols - 1)) * 1.88f
-                // Pill corner rounded mask so the dot cloud literally has the rounded-pill silhouette
                 val cornerX = (kotlin.math.abs(u) - 0.72f).coerceAtLeast(0f) / 0.28f
                 val cornerY = kotlin.math.abs(v)
-                if (cornerX * cornerX + cornerY * cornerY > 1.08f) continue
+                if (cornerX * cornerX + cornerY * cornerY > 1.06f) continue
 
                 val h1 = ((idx * 2654435761L + 17L) and 0xFFFFL).toFloat() / 65535f
                 val h2 = ((idx * 1597334677L + 1013L) and 0xFFFFL).toFloat() / 65535f
                 val h3 = ((idx * 3812015801L + 7919L) and 0xFFFFL).toFloat() / 65535f
-                val radialFromCenter = kotlin.math.abs(u) * 0.65f + kotlin.math.abs(v) * 0.35f
+                val radial = kotlin.math.abs(u) * 0.65f + kotlin.math.abs(v) * 0.35f
                 list.add(
                     AssemblyDot(
                         u = u,
                         v = v,
-                        isPerimeter = false,
                         scatterAngle = (h1 * 2.0 * Math.PI).toFloat(),
-                        scatterDistFactor = 0.45f + h2 * 0.95f,
-                        stagger = (radialFromCenter * 0.24f + h3 * 0.10f).coerceIn(0f, 0.32f),
-                        phase = h1 * 6.28318f,
-                        radiusDp = 1.25f + h2 * 0.75f,
+                        scatterDistFactor = 0.35f + h2 * 0.75f,
+                        stagger = (radial * 0.22f + h3 * 0.08f).coerceIn(0f, 0.28f),
+                        radiusDp = 1.15f + h2 * 0.65f,
                         toneIdx = idx % 4
                     )
                 )
                 idx++
             }
-        }
-        // 2) 24 crisp micro-dots evenly distributed around the pill outer contour (subtle floating dust, NOT fireflies)
-        val perimCount = 24
-        for (i in 0 until perimCount) {
-            val t = i.toFloat() / perimCount.toFloat()
-            val angle = t * (2.0 * Math.PI)
-            val h1 = (((i + 200) * 2654435761L) and 0xFFFFL).toFloat() / 65535f
-            val h2 = (((i + 200) * 1597334677L + 331L) and 0xFFFFL).toFloat() / 65535f
-            list.add(
-                AssemblyDot(
-                    u = kotlin.math.cos(angle).toFloat(),
-                    v = kotlin.math.sin(angle).toFloat(),
-                    isPerimeter = true,
-                    scatterAngle = angle.toFloat() + (h1 - 0.5f) * 0.7f,
-                    scatterDistFactor = 0.55f + h2 * 0.75f,
-                    stagger = 0.10f + h1 * 0.20f,
-                    phase = h1 * 6.28318f,
-                    radiusDp = 0.95f + h2 * 0.65f,
-                    toneIdx = i % 3
-                )
-            )
         }
         list
     }
@@ -2939,7 +3031,7 @@ private fun OverlayDotAssemblyField(
         val rows = 3
         var idx = 0
         for (r in 0 until rows) {
-            val v = -0.70f + (r.toFloat() / (rows - 1)) * 1.40f
+            val v = -0.68f + (r.toFloat() / (rows - 1)) * 1.36f
             for (c in 0 until cols) {
                 val u = -0.90f + (c.toFloat() / (cols - 1)) * 1.80f
                 val h1 = (((idx + 500) * 2654435761L) and 0xFFFFL).toFloat() / 65535f
@@ -2948,12 +3040,10 @@ private fun OverlayDotAssemblyField(
                     AssemblyDot(
                         u = u,
                         v = v,
-                        isPerimeter = false,
                         scatterAngle = (h1 * 2.0 * Math.PI).toFloat(),
-                        scatterDistFactor = 0.40f + h2 * 0.80f,
-                        stagger = (kotlin.math.abs(u) * 0.20f + h2 * 0.08f).coerceIn(0f, 0.28f),
-                        phase = h1 * 6.28318f,
-                        radiusDp = 1.15f + h2 * 0.55f,
+                        scatterDistFactor = 0.32f + h2 * 0.65f,
+                        stagger = (kotlin.math.abs(u) * 0.18f + h2 * 0.08f).coerceIn(0f, 0.24f),
+                        radiusDp = 1.05f + h2 * 0.50f,
                         toneIdx = idx % 3
                     )
                 )
@@ -2964,13 +3054,9 @@ private fun OverlayDotAssemblyField(
     }
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        val p = enterProgress.coerceIn(0f, 1f)
-        if (p <= 0.005f) return@Canvas
-
         val w = size.width
         val h = size.height
 
-        // Exact measured pill bounds (with clean fallback on frame 0 before layout callback)
         val pRect = pillBounds ?: Rect(
             left = 16.dp.toPx(),
             top = h - 98.dp.toPx(),
@@ -2981,99 +3067,64 @@ private fun OverlayDotAssemblyField(
         val pCy = (pRect.top + pRect.bottom) * 0.5f
         val pHalfW = (pRect.width * 0.5f).coerceAtLeast(80.dp.toPx())
         val pHalfH = (pRect.height * 0.5f).coerceAtLeast(24.dp.toPx())
-
-        val maxScatterPx = 86.dp.toPx()
+        val maxScatterPx = 68.dp.toPx()
 
         for (dot in pillDots) {
-            // Per-dot staggered arrival: locks onto the pill shape between 0.0 and 0.62
-            val localP = ((p - dot.stagger * 0.55f) / (0.62f - dot.stagger * 0.35f)).coerceIn(0f, 1f)
-            // Cubic ease-out for snappy magnetic lock-in
+            val localP = ((p - dot.stagger * 0.48f) / (0.58f - dot.stagger * 0.28f)).coerceIn(0f, 1f)
             val inv = 1f - localP
-            val scatter = inv * inv * inv
+            // Quartic ease-out for ultra-smooth deceleration into the pill shape
+            val scatter = inv * inv * inv * inv
 
-            if (!dot.isPerimeter) {
-                // Interior assembly dots: form the pill silhouette, then dissolve into the materialized surface
-                val dissolve = ((p - 0.52f) / 0.32f).coerceIn(0f, 1f)
-                val dotAlpha = (localP * 1.4f).coerceIn(0f, 1f) * (1f - dissolve)
-                if (dotAlpha <= 0.02f) continue
+            val fadeIn = (localP * 1.6f).coerceIn(0f, 1f)
+            val dissolveRaw = ((p - 0.44f) / 0.38f).coerceIn(0f, 1f)
+            val dissolve = dissolveRaw * dissolveRaw * (3f - 2f * dissolveRaw)
+            val dotAlpha = fadeIn * (1f - dissolve)
+            if (dotAlpha <= 0.015f) continue
 
-                val targetX = pCx + dot.u * pHalfW
-                val targetY = pCy + dot.v * pHalfH
+            val targetX = pCx + dot.u * pHalfW
+            val targetY = pCy + dot.v * pHalfH
 
-                // Slight swirl as dots pull inward from below/sides into the pill grid
-                val swirlAngle = dot.scatterAngle + scatter * 0.75f
-                val dist = maxScatterPx * dot.scatterDistFactor * scatter
-                val cx = targetX + kotlin.math.cos(swirlAngle).toFloat() * dist
-                val cy = targetY + kotlin.math.sin(swirlAngle).toFloat() * dist + scatter * 28.dp.toPx()
+            val swirlAngle = dot.scatterAngle + scatter * 0.55f
+            val dist = maxScatterPx * dot.scatterDistFactor * scatter
+            val cx = targetX + kotlin.math.cos(swirlAngle).toFloat() * dist
+            val cy = targetY + kotlin.math.sin(swirlAngle).toFloat() * dist + scatter * 32.dp.toPx()
 
-                val dotColor = when (dot.toneIdx) {
-                    0 -> Color.White
-                    1 -> colorPrimary
-                    2 -> colorTertiary
-                    else -> colorSecondary
-                }
-                val r = dot.radiusDp.dp.toPx() * (0.65f + 0.35f * localP) * (1f - dissolve * 0.55f)
-                // Crisp solid dot — no blurry firefly halo
-                drawCircle(
-                    color = dotColor.copy(alpha = (dotAlpha * 0.88f).coerceIn(0f, 1f)),
-                    radius = r,
-                    center = Offset(cx, cy)
-                )
-            } else {
-                // Subtle perimeter micro-dots: hug the rounded-pill contour and drift gently around it
-                val marginPx = (7.dp.toPx() + (dot.scatterDistFactor * 11.dp.toPx()))
-                // Project (u, v) onto a rounded-rectangle perimeter around the pill
-                val baseOffsetX = dot.u * (pHalfW + marginPx)
-                val baseOffsetY = dot.v * (pHalfH + marginPx)
-                val targetX = pCx + baseOffsetX
-                val targetY = pCy + baseOffsetY
-
-                val dist = maxScatterPx * 0.85f * dot.scatterDistFactor * scatter
-                val driftScale = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
-                val driftX = kotlin.math.sin(driftPhase + dot.phase) * 4.5.dp.toPx() * driftScale
-                val driftY = kotlin.math.cos(driftPhase * 0.85f + dot.phase * 1.3f) * 3.5.dp.toPx() * driftScale
-
-                val cx = targetX + kotlin.math.cos(dot.scatterAngle).toFloat() * dist + driftX
-                val cy = targetY + kotlin.math.sin(dot.scatterAngle).toFloat() * dist + scatter * 22.dp.toPx() + driftY
-
-                val breathe = 0.55f + 0.45f * kotlin.math.sin(driftPhase * 1.4f + dot.phase)
-                val dotAlpha = (localP * 0.58f * breathe).coerceIn(0f, 0.62f)
-                if (dotAlpha <= 0.02f) continue
-
-                val dotColor = when (dot.toneIdx) {
-                    0 -> Color.White
-                    1 -> colorPrimary
-                    else -> colorTertiary
-                }
-                drawCircle(
-                    color = dotColor.copy(alpha = dotAlpha),
-                    radius = dot.radiusDp.dp.toPx(),
-                    center = Offset(cx, cy)
-                )
+            val dotColor = when (dot.toneIdx) {
+                0 -> Color.White
+                1 -> colorPrimary
+                2 -> colorTertiary
+                else -> colorSecondary
             }
+            val r = dot.radiusDp.dp.toPx() * (0.72f + 0.28f * localP) * (1f - dissolve * 0.48f)
+            drawCircle(
+                color = dotColor.copy(alpha = (dotAlpha * 0.82f).coerceIn(0f, 1f)),
+                radius = r,
+                center = Offset(cx, cy)
+            )
         }
 
-        // Screen context chip dot-assembly (only during entrance/exit dissolve)
-        if (chipBounds != null && p < 0.88f) {
+        if (chipBounds != null) {
             val cCx = (chipBounds.left + chipBounds.right) * 0.5f
             val cCy = (chipBounds.top + chipBounds.bottom) * 0.5f
             val cHalfW = (chipBounds.width * 0.5f).coerceAtLeast(48.dp.toPx())
             val cHalfH = (chipBounds.height * 0.5f).coerceAtLeast(14.dp.toPx())
-            val chipScatterPx = 56.dp.toPx()
+            val chipScatterPx = 46.dp.toPx()
 
             for (dot in chipDots) {
-                val localP = ((p - 0.08f - dot.stagger * 0.45f) / 0.52f).coerceIn(0f, 1f)
+                val localP = ((p - 0.06f - dot.stagger * 0.42f) / 0.52f).coerceIn(0f, 1f)
                 val inv = 1f - localP
-                val scatter = inv * inv * inv
-                val dissolve = ((p - 0.54f) / 0.30f).coerceIn(0f, 1f)
-                val dotAlpha = (localP * 1.35f).coerceIn(0f, 1f) * (1f - dissolve)
-                if (dotAlpha <= 0.02f) continue
+                val scatter = inv * inv * inv * inv
+                val fadeIn = (localP * 1.5f).coerceIn(0f, 1f)
+                val dissolveRaw = ((p - 0.46f) / 0.36f).coerceIn(0f, 1f)
+                val dissolve = dissolveRaw * dissolveRaw * (3f - 2f * dissolveRaw)
+                val dotAlpha = fadeIn * (1f - dissolve)
+                if (dotAlpha <= 0.015f) continue
 
                 val targetX = cCx + dot.u * cHalfW
                 val targetY = cCy + dot.v * cHalfH
                 val dist = chipScatterPx * dot.scatterDistFactor * scatter
                 val cx = targetX + kotlin.math.cos(dot.scatterAngle).toFloat() * dist
-                val cy = targetY + kotlin.math.sin(dot.scatterAngle).toFloat() * dist + scatter * 16.dp.toPx()
+                val cy = targetY + kotlin.math.sin(dot.scatterAngle).toFloat() * dist + scatter * 18.dp.toPx()
 
                 val dotColor = when (dot.toneIdx) {
                     0 -> Color.White
@@ -3081,8 +3132,8 @@ private fun OverlayDotAssemblyField(
                     else -> colorTertiary
                 }
                 drawCircle(
-                    color = dotColor.copy(alpha = (dotAlpha * 0.82f).coerceIn(0f, 1f)),
-                    radius = dot.radiusDp.dp.toPx() * (1f - dissolve * 0.5f),
+                    color = dotColor.copy(alpha = (dotAlpha * 0.78f).coerceIn(0f, 1f)),
+                    radius = dot.radiusDp.dp.toPx() * (1f - dissolve * 0.45f),
                     center = Offset(cx, cy)
                 )
             }

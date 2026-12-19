@@ -28,7 +28,8 @@ data class ShizukuRecordedResult(
     val mediaBytes: ByteArray?,
     val mediaFileName: String?,
     val mediaMimeType: String?,
-    val uiSummary: String? = null
+    val uiSummary: String? = null,
+    val foregroundActivity: String? = null
 )
 
 class ShizukuBridge(context: Context) {
@@ -150,14 +151,20 @@ class ShizukuBridge(context: Context) {
         }
     }
 
-    private fun buildRecordSizeArg(screenSize: Pair<Int, Int>?): String {
-        val (w, h) = screenSize ?: return ""
-        val targetW = 540
-        if (w <= targetW) return ""
-        val rawH = (h.toFloat() * targetW / w.toFloat()).toInt()
-        val alignedW = ((targetW + 8) / 16) * 16
-        val alignedH = (((rawH + 8) / 16) * 16).coerceAtLeast(256)
-        return "--size ${alignedW}x${alignedH} "
+    suspend fun getForegroundActivity(): String? = withContext(Dispatchers.IO) {
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val out = runShell(
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 2",
+            timeoutSeconds = 3L
+        ).getOrNull().orEmpty()
+        val compRegex = Regex("""([a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+)""")
+        compRegex.findAll(out)
+            .map { it.groupValues[1] }
+            .firstOrNull { !it.startsWith("app.altsquad.gemini/") }
+            ?: run {
+                val win = runShell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2", timeoutSeconds = 3L).getOrNull().orEmpty()
+                compRegex.findAll(win).map { it.groupValues[1] }.firstOrNull { !it.startsWith("app.altsquad.gemini/") }
+            }
     }
 
     private fun sharedShellCacheDir(): File {
@@ -220,58 +227,117 @@ class ShizukuBridge(context: Context) {
         }
     }
 
-    suspend fun dumpUiElementsSummary(maxItems: Int = 40): String? = withContext(Dispatchers.IO) {
+    suspend fun dumpUiElementsSummary(maxItems: Int = 65): String? = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val screen = getScreenResolution()
+        val screenW = screen?.first ?: 1080
+        val screenH = screen?.second ?: 2400
+
         val xml = runShell(
             "uiautomator dump /data/local/tmp/nimbus_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/nimbus_ui.xml && rm -f /data/local/tmp/nimbus_ui.xml",
-            timeoutSeconds = 4L
+            timeoutSeconds = 5L
         ).getOrNull().orEmpty()
         if (!xml.contains("<node")) return@withContext null
 
         val nodeRegex = Regex("<node\\b[^>]*>")
+        val attrPkg = Regex("\\bpackage=\"([^\"]+)\"")
         val attrText = Regex("\\btext=\"([^\"]+)\"")
         val attrDesc = Regex("\\bcontent-desc=\"([^\"]+)\"")
+        val attrResId = Regex("\\bresource-id=\"[^\"]*/([^\"/]+)\"")
         val attrClickable = Regex("\\bclickable=\"true\"")
+        val attrEditable = Regex("\\bclass=\"[^\"]*EditText[^\"]*\"")
+        val attrChecked = Regex("\\bchecked=\"true\"")
+        val attrFocused = Regex("\\bfocused=\"true\"")
         val attrBounds = Regex("\\bbounds=\"\\[(\\d+),(\\d+)]\\[(\\d+),(\\d+)]\"")
         val attrClass = Regex("\\bclass=\"[^\"]*\\.([^.\"]+)\"")
 
-        val lines = mutableListOf<String>()
+        val priorityLines = mutableListOf<String>()
+        val secondaryLines = mutableListOf<String>()
         val seen = HashSet<String>()
+
         for (m in nodeRegex.findAll(xml)) {
             val node = m.value
-            val label = (attrText.find(node)?.groupValues?.get(1)
-                ?: attrDesc.find(node)?.groupValues?.get(1))
-                ?.replace("&quot;", "\"")
-                ?.replace("&amp;", "&")
-                ?.replace("\n", " ")
-                ?.trim()
-                ?.take(42)
-                .orEmpty()
-            val clickable = attrClickable.containsMatchIn(node)
-            if (label.isEmpty() && !clickable) continue
+            val pkg = attrPkg.find(node)?.groupValues?.get(1).orEmpty()
+            // Skip Nimbus's own overlay nodes & status/nav chrome noise
+            if (pkg == "app.altsquad.gemini") continue
+
             val b = attrBounds.find(node) ?: continue
             val x1 = b.groupValues[1].toIntOrNull() ?: continue
             val y1 = b.groupValues[2].toIntOrNull() ?: continue
             val x2 = b.groupValues[3].toIntOrNull() ?: continue
             val y2 = b.groupValues[4].toIntOrNull() ?: continue
-            if (x2 <= x1 || y2 <= y1) continue
+            val bw = x2 - x1
+            val bh = y2 - y1
+            if (bw <= 4 || bh <= 4) continue
+            // Skip giant full-screen container wrappers so Gemini doesn't tap dead center (540,1200)
+            if (bw > (screenW * 0.92f).toInt() && bh > (screenH * 0.55f).toInt()) continue
+            // Skip top status bar icons (y2 <= 75) unless systemui is actually expanded (notifications/QS)
+            if (pkg == "com.android.systemui" && y2 <= 90) continue
+
+            val text = attrText.find(node)?.groupValues?.get(1)
+                ?.replace("&quot;", "\"")
+                ?.replace("&amp;", "&")
+                ?.replace("\n", " ")
+                ?.trim()
+                ?.take(44)
+                .orEmpty()
+            val desc = attrDesc.find(node)?.groupValues?.get(1)
+                ?.replace("&quot;", "\"")
+                ?.replace("&amp;", "&")
+                ?.replace("\n", " ")
+                ?.trim()
+                ?.take(44)
+                .orEmpty()
+            val resId = attrResId.find(node)?.groupValues?.get(1)?.take(24).orEmpty()
+            val clickable = attrClickable.containsMatchIn(node)
+            val editable = attrEditable.containsMatchIn(node)
+            val checked = attrChecked.containsMatchIn(node)
+            val focused = attrFocused.containsMatchIn(node)
+
+            val label = when {
+                text.isNotEmpty() -> text
+                desc.isNotEmpty() -> desc
+                else -> ""
+            }
+            if (label.isEmpty() && !clickable && !editable) continue
+            // Skip anonymous non-labeled containers that don't even have a resource-id
+            if (label.isEmpty() && resId.isEmpty() && !editable) continue
+
             val cx = (x1 + x2) / 2
             val cy = (y1 + y2) / 2
             val kind = attrClass.find(node)?.groupValues?.get(1)?.take(14).orEmpty()
-            val tag = if (label.isNotEmpty()) "\"$label\"" else kind.ifEmpty { "btn" }
-            val line = "$tag ($cx,$cy)"
-            if (seen.add(line)) {
-                lines.add(line)
-                if (lines.size >= maxItems) break
+
+            val tag = buildString {
+                if (label.isNotEmpty()) append("\"$label\"")
+                else if (resId.isNotEmpty()) append("#$resId")
+                else append(kind.ifEmpty { "btn" })
+
+                if (label.isNotEmpty() && resId.isNotEmpty() && (clickable || editable)) {
+                    append("(#$resId)")
+                }
+                if (editable) append("[input]")
+                else if (clickable) append("[click]")
+                if (checked) append("[on]")
+                if (focused) append("[focus]")
+            }
+
+            val entry = "$tag ($cx,$cy)"
+            if (!seen.add(entry)) continue
+            if (clickable || editable) {
+                priorityLines.add(entry)
+            } else {
+                secondaryLines.add(entry)
             }
         }
-        if (lines.isEmpty()) null else lines.joinToString("; ")
+
+        val combined = (priorityLines + secondaryLines).take(maxItems)
+        if (combined.isEmpty()) null else combined.joinToString("; ")
     }
 
     suspend fun runShellWithScreenRecord(
         command: String,
-        timeoutSeconds: Long = 12L,
-        postSettleMs: Long = 450L
+        timeoutSeconds: Long = 14L,
+        postSettleMs: Long? = null
     ): ShizukuRecordedResult = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) {
             return@withContext ShizukuRecordedResult(
@@ -281,25 +347,32 @@ class ShizukuBridge(context: Context) {
                 mediaMimeType = null
             )
         }
+        val lower = command.lowercase()
+        val effectiveSettleMs = postSettleMs ?: when {
+            lower.contains("monkey ") || lower.contains("am start") -> 1400L
+            lower.contains("input ") -> 850L
+            else -> 250L
+        }
         // IMPORTANT: never redirect $command stdout/stderr directly to a FUSE/app_data file!
         // Piping through `</dev/null 2>&1 | cat` keeps stdout as shell:fifo_file (pipefs),
         // preventing SELinux Binder Failed transaction errors on input/pm/am/cmd.
-        val settleSec = (postSettleMs.coerceIn(250L, 1500L) / 1000.0)
+        val settleSec = (effectiveSettleMs.coerceIn(200L, 2500L) / 1000.0)
         val wrapped = "( $command ) </dev/null 2>&1 | cat; sleep $settleSec"
         val res = runShell(wrapped, timeoutSeconds = timeoutSeconds)
         val textOut = res.getOrElse { err ->
             "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}"
         }.ifBlank { "(пустой вывод)" }
 
-        // Instant post-action JPEG + exact UI center coordinates (much faster & more reliable than MP4 transcoding)
         val afterShot = captureScreenJpeg(maxWidth = 720, quality = 72)
         val uiSummary = dumpUiElementsSummary()
+        val fg = getForegroundActivity()
         ShizukuRecordedResult(
             output = textOut,
             mediaBytes = afterShot,
             mediaFileName = if (afterShot != null) "screen_after.jpg" else null,
             mediaMimeType = if (afterShot != null) "image/jpeg" else null,
-            uiSummary = uiSummary
+            uiSummary = uiSummary,
+            foregroundActivity = fg
         )
     }
 
