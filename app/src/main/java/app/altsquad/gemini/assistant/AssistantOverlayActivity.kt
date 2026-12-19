@@ -284,6 +284,7 @@ class AssistantOverlayActivity : ComponentActivity() {
                     screenshotVersion = 0,
                     voiceLanguage = settings.voiceLanguage,
                     ttsVoiceName = settings.ttsVoiceName,
+                    liveVoiceName = settings.liveVoiceName,
                     initialPersonalAi = settings.personalIntelligenceEnabled,
                     initialShizukuAi = settings.shizukuAiEnabled,
                     mapsEnabled = settings.mapsEnabled,
@@ -681,6 +682,7 @@ fun AssistantOverlayContent(
     screenshotVersion: Int = 0,
     voiceLanguage: String,
     ttsVoiceName: String = "",
+    liveVoiceName: String = GeminiLiveClient.DEFAULT_VOICE,
     initialPersonalAi: Boolean,
     initialShizukuAi: Boolean = false,
     mapsEnabled: Boolean = false,
@@ -750,23 +752,34 @@ fun AssistantOverlayContent(
         )
     }
     fun startLiveDiveAgent(): Boolean {
-        val key = cookieVault.getLiveApiKey()?.trim().orEmpty()
-        if (key.isEmpty()) return false
-        isLiveDiveActive = true
-        liveClient.connect(
-            apiKey = key,
-            voiceName = GeminiLiveClient.DEFAULT_VOICE,
-            systemInstruction = GeminiLiveClient.buildDiveShizukuSystemInstruction(),
-            tools = GeminiLiveClient.buildDiveShizukuTools(),
-            onToolCall = { name, args ->
-                val outcome = diveEngine.executeToolCall(name, args)
-                LiveToolCallResult(
-                    response = outcome.toolResponse,
-                    imageFrameJpeg = outcome.somFrameToStream
-                )
+        return runCatching {
+            val key = cookieVault.getLiveApiKey()?.trim().orEmpty()
+            if (key.isEmpty()) return false
+            isLiveDiveActive = true
+            liveClient.connect(
+                apiKey = key,
+                voiceName = liveVoiceName.ifBlank { GeminiLiveClient.DEFAULT_VOICE },
+                systemInstruction = GeminiLiveClient.buildDiveShizukuSystemInstruction(),
+                tools = GeminiLiveClient.buildDiveShizukuTools(),
+                onToolCall = { name, args ->
+                    val outcome = diveEngine.executeToolCall(name, args)
+                    LiveToolCallResult(
+                        response = outcome.toolResponse,
+                        imageFrameJpeg = outcome.somFrameToStream
+                    )
+                }
+            )
+            true
+        }.onFailure { err ->
+            isLiveDiveActive = false
+            runCatching {
+                Toast.makeText(
+                    context.applicationContext,
+                    "Ошибка запуска Live: ${err.message ?: err.javaClass.simpleName}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-        )
-        return true
+        }.getOrDefault(false)
     }
     var showAttachSheet by remember(showTrigger) { mutableStateOf(false) }
     var attachScreenToNext by remember(showTrigger) { mutableStateOf(false) }
@@ -1835,7 +1848,7 @@ fun AssistantOverlayContent(
         LaunchedEffect(liveErrorMsg) {
             val err = liveErrorMsg?.trim().orEmpty()
             if (err.isNotEmpty() && isLiveDiveActive) {
-                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                runCatching { Toast.makeText(context.applicationContext, err, Toast.LENGTH_LONG).show() }
             }
         }
 
@@ -1974,10 +1987,10 @@ fun AssistantOverlayContent(
                     onTap = {
                         if (isLiveDiveActive) {
                             NimbusHaptics.tick(context)
-                            if (liveConnState == LiveConnectionState.CONNECTED) {
-                                liveClient.toggleMute()
-                            } else {
-                                startLiveDiveAgent()
+                            when {
+                                liveSpeaking -> liveClient.interruptModel()
+                                liveConnState == LiveConnectionState.CONNECTED -> liveClient.toggleMute()
+                                else -> startLiveDiveAgent()
                             }
                         } else {
                             when {

@@ -139,6 +139,8 @@ class GeminiLiveClient(
     private var onToolCallHandler: (suspend (name: String, args: JsonObject) -> LiveToolCallResult)? = null
     private var currentModelIndex: Int = 0
     private var sessionConnectedAtMs: Long = 0L
+    @Volatile
+    private var suppressMicUntilMs: Long = 0L
 
     fun connect(
         apiKey: String,
@@ -198,6 +200,19 @@ class GeminiLiveClient(
         val next = !_isMuted.value
         setMuted(next)
         return next
+    }
+
+    fun interruptModel() {
+        flushPlaybackAudio()
+        suppressMicUntilMs = 0L
+        _isModelSpeaking.value = false
+        _outputLevel.value = 0f
+        if (_isMuted.value) {
+            _isMuted.value = false
+        }
+        if (_connectionState.value == LiveConnectionState.CONNECTED && !_isExecutingTool.value) {
+            _statusText.value = "Слушаю..."
+        }
     }
 
     fun sendImageFrame(jpegBytes: ByteArray) {
@@ -404,73 +419,80 @@ class GeminiLiveClient(
     }
 
     private fun handleServerJson(raw: String) {
-        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        runCatching {
+            val root = json.parseToJsonElement(raw) as? JsonObject ?: return
 
-        if (root.containsKey("setupComplete")) {
-            if (setupCompleted.compareAndSet(false, true)) {
-                sessionConnectedAtMs = System.currentTimeMillis()
-                appContext?.let { ctx ->
-                    LimitsAnalyticsStore.recordAiStudioLiveSessionStart(ctx, accountIdProvider())
-                    NimbusLimitsWidgetProvider.requestUpdate(ctx)
+            if (root.containsKey("setupComplete")) {
+                if (setupCompleted.compareAndSet(false, true)) {
+                    sessionConnectedAtMs = System.currentTimeMillis()
+                    appContext?.let { ctx ->
+                        runCatching {
+                            LimitsAnalyticsStore.recordAiStudioLiveSessionStart(ctx, accountIdProvider())
+                            NimbusLimitsWidgetProvider.requestUpdate(ctx)
+                        }
+                    }
+                    _connectionState.value = LiveConnectionState.CONNECTED
+                    _errorMessage.value = null
+                    _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
+                    startAudioPipeline()
                 }
-                _connectionState.value = LiveConnectionState.CONNECTED
-                _errorMessage.value = null
-                _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
-                startAudioPipeline()
+                return
             }
-            return
-        }
 
-        // Handle Function Calling toolCall from Gemini Live
-        val toolCall = root["toolCall"]?.jsonObject
-        val functionCalls = toolCall?.get("functionCalls")?.jsonArray
-        if (functionCalls != null && functionCalls.isNotEmpty()) {
-            handleToolCalls(functionCalls)
-            return
-        }
+            // Handle Function Calling toolCall from Gemini Live
+            val toolCall = root["toolCall"] as? JsonObject
+            val functionCalls = toolCall?.get("functionCalls") as? JsonArray
+            if (functionCalls != null && functionCalls.isNotEmpty()) {
+                handleToolCalls(functionCalls)
+                return
+            }
 
-        val serverContent = root["serverContent"]?.jsonObject ?: return
+            val serverContent = root["serverContent"] as? JsonObject ?: return
 
-        if (serverContent["interrupted"]?.jsonPrimitive?.booleanOrNull == true) {
-            flushPlaybackAudio()
-            _isModelSpeaking.value = false
-            _outputLevel.value = 0f
-            _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
-        }
+            if ((serverContent["interrupted"] as? JsonPrimitive)?.booleanOrNull == true) {
+                flushPlaybackAudio()
+                suppressMicUntilMs = 0L
+                _isModelSpeaking.value = false
+                _outputLevel.value = 0f
+                _statusText.value = if (_isMuted.value) "Микрофон выключен" else "Слушаю..."
+            }
 
-        val inputTranscription = serverContent["inputTranscription"]?.jsonObject
-            ?.get("text")?.jsonPrimitive?.contentOrNull
-        if (!inputTranscription.isNullOrBlank()) {
-            appendTranscript(isUser = true, delta = inputTranscription, replaceLast = true, markFinal = false)
-        }
+            val inputTranscription = (serverContent["inputTranscription"] as? JsonObject)
+                ?.get("text")?.let { it as? JsonPrimitive }?.contentOrNull
+            if (!inputTranscription.isNullOrBlank()) {
+                appendTranscript(isUser = true, delta = inputTranscription, replaceLast = true, markFinal = false)
+            }
 
-        val outputTranscription = serverContent["outputTranscription"]?.jsonObject
-            ?.get("text")?.jsonPrimitive?.contentOrNull
-        if (!outputTranscription.isNullOrBlank()) {
-            appendTranscript(isUser = false, delta = outputTranscription, replaceLast = true, markFinal = false)
-        }
+            val outputTranscription = (serverContent["outputTranscription"] as? JsonObject)
+                ?.get("text")?.let { it as? JsonPrimitive }?.contentOrNull
+            if (!outputTranscription.isNullOrBlank()) {
+                appendTranscript(isUser = false, delta = outputTranscription, replaceLast = true, markFinal = false)
+            }
 
-        val modelTurn = serverContent["modelTurn"]?.jsonObject
-        val parts: JsonArray? = modelTurn?.get("parts")?.jsonArray
-        if (parts != null) {
-            for (partEl in parts) {
-                val partObj = partEl as? JsonObject ?: continue
-                val inlineData = partObj["inlineData"]?.jsonObject
-                if (inlineData != null) {
-                    val mime = inlineData["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val b64 = inlineData["data"]?.jsonPrimitive?.contentOrNull
-                    if (mime.startsWith("audio/pcm", ignoreCase = true) && !b64.isNullOrEmpty()) {
-                        val pcmBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
-                        if (pcmBytes != null && pcmBytes.isNotEmpty()) {
-                            enqueuePlaybackAudio(pcmBytes)
+            val modelTurn = serverContent["modelTurn"] as? JsonObject
+            val parts = modelTurn?.get("parts") as? JsonArray
+            if (parts != null) {
+                for (partEl in parts) {
+                    val partObj = partEl as? JsonObject ?: continue
+                    val inlineData = partObj["inlineData"] as? JsonObject
+                    if (inlineData != null) {
+                        val mime = (inlineData["mimeType"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                        val b64 = (inlineData["data"] as? JsonPrimitive)?.contentOrNull
+                        if (mime.startsWith("audio/pcm", ignoreCase = true) && !b64.isNullOrEmpty()) {
+                            val pcmBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                            if (pcmBytes != null && pcmBytes.isNotEmpty()) {
+                                enqueuePlaybackAudio(pcmBytes)
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if (serverContent["turnComplete"]?.jsonPrimitive?.booleanOrNull == true) {
-            finalizeOpenTranscripts()
+            if ((serverContent["turnComplete"] as? JsonPrimitive)?.booleanOrNull == true) {
+                finalizeOpenTranscripts()
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "handleServerJson failure: ${err.message}", err)
         }
     }
 
@@ -550,42 +572,51 @@ class GeminiLiveClient(
     }
 
     private fun startAudioPlayback() {
-        val minBuf = AudioTrack.getMinBufferSize(
-            OUTPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4800)
+        val track = runCatching {
+            val minBuf = AudioTrack.getMinBufferSize(
+                OUTPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4800)
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(OUTPUT_SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(OUTPUT_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .also { it.play() }
+        }.onFailure { err ->
+            Log.e(TAG, "AudioTrack init failed: ${err.message}", err)
+            _errorMessage.value = "Ошибка динамика: ${err.message ?: "не удалось запустить аудио"}"
+        }.getOrNull() ?: return
 
         audioTrack = track
-        track.play()
 
         playbackJob = scope.launch {
             for (chunk in playbackChannel) {
                 if (!isActive) break
                 _isModelSpeaking.value = true
+                // Gate mic capture during playback + acoustic tail so Gemini never hears itself
+                val chunkDurationMs = (chunk.size.toLong() * 1000L) / (OUTPUT_SAMPLE_RATE * 2L)
+                suppressMicUntilMs = maxOf(suppressMicUntilMs, System.currentTimeMillis() + chunkDurationMs + 520L)
                 if (!_isExecutingTool.value) {
                     _statusText.value = "Gemini отвечает..."
                 }
                 _outputLevel.value = computePcm16Rms(chunk, chunk.size)
                 runCatching { track.write(chunk, 0, chunk.size) }
+                suppressMicUntilMs = maxOf(suppressMicUntilMs, System.currentTimeMillis() + 520L)
                 scheduleSpeakingDecay()
             }
         }
@@ -653,7 +684,17 @@ class GeminiLiveClient(
             }
         }
 
-        record.startRecording()
+        val started = runCatching {
+            record.startRecording()
+            true
+        }.onFailure { err ->
+            Log.e(TAG, "AudioRecord startRecording failed: ${err.message}", err)
+            runCatching { record.release() }
+            audioRecord = null
+            _errorMessage.value = "Нет доступа к микрофону в оверлее (${err.javaClass.simpleName})"
+            _statusText.value = "Ошибка микрофона"
+        }.getOrDefault(false)
+        if (!started) return
 
         captureJob = scope.launch {
             val buffer = ByteArray(INPUT_CHUNK_BYTES)
@@ -663,7 +704,8 @@ class GeminiLiveClient(
                     delay(10)
                     continue
                 }
-                if (_isMuted.value) {
+                val now = System.currentTimeMillis()
+                if (_isMuted.value || _isModelSpeaking.value || now < suppressMicUntilMs) {
                     _inputLevel.value = 0f
                     continue
                 }
@@ -777,13 +819,24 @@ class GeminiLiveClient(
 
         val AVAILABLE_VOICES = listOf(
             "Aoede",
+            "Kore",
+            "Leda",
+            "Zephyr",
             "Puck",
             "Charon",
-            "Kore",
             "Fenrir",
-            "Leda",
-            "Orus",
-            "Zephyr"
+            "Orus"
+        )
+
+        val VOICE_DESCRIPTIONS: Map<String, String> = mapOf(
+            "Aoede" to "Мягкий и тёплый (жен.)",
+            "Kore" to "Уверенный и чёткий (жен.)",
+            "Leda" to "Лёгкий и живой (жен.)",
+            "Zephyr" to "Яркий и спокойный (жен.)",
+            "Puck" to "Энергичный и дружелюбный (муж.)",
+            "Charon" to "Глубокий и ровный (муж.)",
+            "Fenrir" to "Выразительный и динамичный (муж.)",
+            "Orus" to "Спокойный и деловой (муж.)"
         )
 
         val DEFAULT_MODELS = listOf(

@@ -126,6 +126,8 @@ fun GeminiLiveScreen(
     apiKey: String?,
     accountEmail: String?,
     isGuestMode: Boolean,
+    initialVoiceName: String = GeminiLiveClient.DEFAULT_VOICE,
+    onVoiceNameChange: (String) -> Unit = {},
     onPrepareWebViewCookies: () -> Unit,
     onSaveApiKey: (String) -> Unit,
     onClearApiKey: () -> Unit,
@@ -135,7 +137,9 @@ fun GeminiLiveScreen(
     val context = LocalContext.current
     var showSetup by remember(apiKey) { mutableStateOf(apiKey.isNullOrBlank()) }
     var showAiStudioWebView by remember { mutableStateOf(false) }
-    var selectedVoice by remember { mutableStateOf(GeminiLiveClient.DEFAULT_VOICE) }
+    var selectedVoice by remember(initialVoiceName) {
+        mutableStateOf(initialVoiceName.ifBlank { GeminiLiveClient.DEFAULT_VOICE })
+    }
     var setupStatusMessage by remember { mutableStateOf<String?>(null) }
 
     val liveClient = remember { GeminiLiveClient() }
@@ -227,6 +231,7 @@ fun GeminiLiveScreen(
         selectedVoice = selectedVoice,
         onSelectVoice = { voice ->
             selectedVoice = voice
+            onVoiceNameChange(voice)
             liveClient.setVoiceAndReconnect(voice)
         },
         onOpenKeySetup = {
