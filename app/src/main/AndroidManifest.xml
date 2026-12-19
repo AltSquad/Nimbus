@@ -19,6 +19,7 @@
     </queries>
 
     <application
+        android:name=".NimbusApp"
         android:allowBackup="true"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
