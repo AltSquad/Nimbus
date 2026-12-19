@@ -134,6 +134,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -792,7 +794,7 @@ fun AssistantOverlayContent(
         launch {
             enterProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 380, easing = EmphasizedDecelerateEasing)
+                animationSpec = tween(durationMillis = 540, easing = EmphasizedDecelerateEasing)
             )
         }
         launch {
@@ -1552,13 +1554,8 @@ fun AssistantOverlayContent(
             )
         }
 
-        OverlayDotAssemblyField(
-            enterProgress = enterProgress.value,
-            colorPrimary = colorPrimary,
-            colorSecondary = colorSecondary,
-            colorTertiary = colorTertiary,
-            modifier = Modifier.fillMaxSize()
-        )
+        var pillBounds by remember { mutableStateOf<Rect?>(null) }
+        var chipBounds by remember { mutableStateOf<Rect?>(null) }
 
         Column(
             modifier = Modifier
@@ -1568,10 +1565,13 @@ fun AssistantOverlayContent(
                 .windowInsetsPadding(if (applyImePadding) WindowInsets.navigationBars.union(WindowInsets.ime) else WindowInsets.navigationBars)
                 .padding(bottom = 14.dp)
                 .graphicsLayer {
-                    val p = enterProgress.value
-                    translationY = (1f - p) * slideDistancePx + dragDownPx
-                    alpha = p.coerceIn(0f, 1f)
-                    val s = 0.95f + 0.05f * p
+                    val p = enterProgress.value.coerceIn(0f, 1f)
+                    // Panel materializes out of the converging dot matrix (0.28..0.74)
+                    val panelReveal = ((p - 0.28f) / 0.46f).coerceIn(0f, 1f)
+                    val easedReveal = panelReveal * panelReveal * (3f - 2f * panelReveal)
+                    translationY = (1f - easedReveal) * (slideDistancePx * 0.28f) + dragDownPx
+                    alpha = easedReveal
+                    val s = 0.965f + 0.035f * easedReveal
                     scaleX = s
                     scaleY = s
                     transformOrigin = TransformOrigin(0.5f, 1f)
@@ -1725,6 +1725,12 @@ fun AssistantOverlayContent(
                 enter = fadeIn(tween(170, easing = EmphasizedDecelerateEasing)) + slideInVertically(initialOffsetY = { it / 2 }),
                 exit = fadeOut(tween(120, easing = EmphasizedAccelerateEasing))
             ) {
+                Box(
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        val b = coords.boundsInRoot()
+                        if (b.width > 10f && b.height > 10f) chipBounds = b
+                    }
+                ) {
                 OverlayScreenContextChip(
                     attachScreenToNext = attachScreenToNext,
                     baseHorizontalMarginDp = baseHorizontalMarginDp,
@@ -1741,8 +1747,15 @@ fun AssistantOverlayContent(
                         }
                     }
                 )
+                }
             }
 
+            Box(
+                modifier = Modifier.onGloballyPositioned { coords ->
+                    val b = coords.boundsInRoot()
+                    if (b.width > 10f && b.height > 10f) pillBounds = b
+                }
+            ) {
             OverlayComposerPill(
                 inputText = inputText,
                 onInputTextChange = { inputText = it },
@@ -1842,7 +1855,18 @@ fun AssistantOverlayContent(
                     }
                 }
             )
+            }
         }
+
+        OverlayDotAssemblyField(
+            enterProgress = enterProgress.value,
+            pillBounds = pillBounds,
+            chipBounds = if (turns.isEmpty() && !showAttachSheet && !isHoldingQuickMedia && (hasScreenshot || attachScreenToNext) && dragUpProgress < 0.08f) chipBounds else null,
+            colorPrimary = colorPrimary,
+            colorSecondary = colorSecondary,
+            colorTertiary = colorTertiary,
+            modifier = Modifier.fillMaxSize()
+        )
 
         AiCursorOverlay(
             primaryColor = colorPrimary,
@@ -2817,85 +2841,251 @@ private fun OverlayVoiceWaveBars(color: Color) {
  * Lively dot-assembly & ambient floating particle field around the overlay input pill:
  * particles converge inward as the panel reveals, then softly orbit/drift around its perimeter.
  */
+private data class AssemblyDot(
+    val u: Float,
+    val v: Float,
+    val isPerimeter: Boolean,
+    val scatterAngle: Float,
+    val scatterDistFactor: Float,
+    val stagger: Float,
+    val phase: Float,
+    val radiusDp: Float,
+    val toneIdx: Int
+)
+
 @Composable
 private fun OverlayDotAssemblyField(
     enterProgress: Float,
+    pillBounds: Rect?,
+    chipBounds: Rect?,
     colorPrimary: Color,
     colorSecondary: Color,
     colorTertiary: Color,
     modifier: Modifier = Modifier
 ) {
-    val infinite = rememberInfiniteTransition(label = "overlayDots")
+    val infinite = rememberInfiniteTransition(label = "overlayDotDrift")
     val driftPhase by infinite.animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * Math.PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 6800, easing = LinearEasing),
+            animation = tween(durationMillis = 7600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "driftPhase"
     )
 
-    val seeds = remember {
-        List(30) { idx ->
-            val h1 = ((idx * 2654435761L) and 0xFFFFL).toFloat() / 65535f
-            val h2 = ((idx * 1597334677L + 1013L) and 0xFFFFL).toFloat() / 65535f
-            val h3 = ((idx * 3812015801L + 7919L) and 0xFFFFL).toFloat() / 65535f
-            Triple(h1, h2, h3)
+    val pillDots = remember {
+        val list = ArrayList<AssemblyDot>(132)
+        // 1) Crisp dot-matrix grid covering the rounded pill body (18 cols x 5 rows)
+        val cols = 18
+        val rows = 5
+        var idx = 0
+        for (r in 0 until rows) {
+            val v = -0.82f + (r.toFloat() / (rows - 1)) * 1.64f
+            for (c in 0 until cols) {
+                val u = -0.94f + (c.toFloat() / (cols - 1)) * 1.88f
+                // Pill corner rounded mask so the dot cloud literally has the rounded-pill silhouette
+                val cornerX = (kotlin.math.abs(u) - 0.72f).coerceAtLeast(0f) / 0.28f
+                val cornerY = kotlin.math.abs(v)
+                if (cornerX * cornerX + cornerY * cornerY > 1.08f) continue
+
+                val h1 = ((idx * 2654435761L + 17L) and 0xFFFFL).toFloat() / 65535f
+                val h2 = ((idx * 1597334677L + 1013L) and 0xFFFFL).toFloat() / 65535f
+                val h3 = ((idx * 3812015801L + 7919L) and 0xFFFFL).toFloat() / 65535f
+                val radialFromCenter = kotlin.math.abs(u) * 0.65f + kotlin.math.abs(v) * 0.35f
+                list.add(
+                    AssemblyDot(
+                        u = u,
+                        v = v,
+                        isPerimeter = false,
+                        scatterAngle = (h1 * 2.0 * Math.PI).toFloat(),
+                        scatterDistFactor = 0.45f + h2 * 0.95f,
+                        stagger = (radialFromCenter * 0.24f + h3 * 0.10f).coerceIn(0f, 0.32f),
+                        phase = h1 * 6.28318f,
+                        radiusDp = 1.25f + h2 * 0.75f,
+                        toneIdx = idx % 4
+                    )
+                )
+                idx++
+            }
         }
+        // 2) 24 crisp micro-dots evenly distributed around the pill outer contour (subtle floating dust, NOT fireflies)
+        val perimCount = 24
+        for (i in 0 until perimCount) {
+            val t = i.toFloat() / perimCount.toFloat()
+            val angle = t * (2.0 * Math.PI)
+            val h1 = (((i + 200) * 2654435761L) and 0xFFFFL).toFloat() / 65535f
+            val h2 = (((i + 200) * 1597334677L + 331L) and 0xFFFFL).toFloat() / 65535f
+            list.add(
+                AssemblyDot(
+                    u = kotlin.math.cos(angle).toFloat(),
+                    v = kotlin.math.sin(angle).toFloat(),
+                    isPerimeter = true,
+                    scatterAngle = angle.toFloat() + (h1 - 0.5f) * 0.7f,
+                    scatterDistFactor = 0.55f + h2 * 0.75f,
+                    stagger = 0.10f + h1 * 0.20f,
+                    phase = h1 * 6.28318f,
+                    radiusDp = 0.95f + h2 * 0.65f,
+                    toneIdx = i % 3
+                )
+            )
+        }
+        list
+    }
+
+    val chipDots = remember {
+        val list = ArrayList<AssemblyDot>(30)
+        val cols = 10
+        val rows = 3
+        var idx = 0
+        for (r in 0 until rows) {
+            val v = -0.70f + (r.toFloat() / (rows - 1)) * 1.40f
+            for (c in 0 until cols) {
+                val u = -0.90f + (c.toFloat() / (cols - 1)) * 1.80f
+                val h1 = (((idx + 500) * 2654435761L) and 0xFFFFL).toFloat() / 65535f
+                val h2 = (((idx + 500) * 1597334677L + 701L) and 0xFFFFL).toFloat() / 65535f
+                list.add(
+                    AssemblyDot(
+                        u = u,
+                        v = v,
+                        isPerimeter = false,
+                        scatterAngle = (h1 * 2.0 * Math.PI).toFloat(),
+                        scatterDistFactor = 0.40f + h2 * 0.80f,
+                        stagger = (kotlin.math.abs(u) * 0.20f + h2 * 0.08f).coerceIn(0f, 0.28f),
+                        phase = h1 * 6.28318f,
+                        radiusDp = 1.15f + h2 * 0.55f,
+                        toneIdx = idx % 3
+                    )
+                )
+                idx++
+            }
+        }
+        list
     }
 
     Canvas(modifier = modifier.fillMaxSize()) {
+        val p = enterProgress.coerceIn(0f, 1f)
+        if (p <= 0.005f) return@Canvas
+
         val w = size.width
         val h = size.height
-        val p = enterProgress.coerceIn(0f, 1f)
-        val scatter = (1f - p) * (1f - p)
-        val pillCenterX = w * 0.5f
-        val pillCenterY = h - 78.dp.toPx()
-        val halfPillW = (w * 0.44f).coerceAtLeast(120.dp.toPx())
-        val halfPillH = 38.dp.toPx()
 
-        for (i in seeds.indices) {
-            val (sx, sy, sp) = seeds[i]
-            val angle = sx * (2.0 * Math.PI)
-            val isAmbient = i < 16
-            val rx = halfPillW * (0.72f + sy * 0.42f)
-            val ry = halfPillH * (1.05f + sp * 1.15f)
-            val targetX = pillCenterX + kotlin.math.cos(angle).toFloat() * rx
-            val targetY = pillCenterY + kotlin.math.sin(angle).toFloat() * ry - (if (i % 3 == 0) 24.dp.toPx() else 0f)
+        // Exact measured pill bounds (with clean fallback on frame 0 before layout callback)
+        val pRect = pillBounds ?: Rect(
+            left = 16.dp.toPx(),
+            top = h - 98.dp.toPx(),
+            right = w - 16.dp.toPx(),
+            bottom = h - 34.dp.toPx()
+        )
+        val pCx = (pRect.left + pRect.right) * 0.5f
+        val pCy = (pRect.top + pRect.bottom) * 0.5f
+        val pHalfW = (pRect.width * 0.5f).coerceAtLeast(80.dp.toPx())
+        val pHalfH = (pRect.height * 0.5f).coerceAtLeast(24.dp.toPx())
 
-            val burstDist = (70.dp.toPx() + sp * 150.dp.toPx()) * scatter
-            val startX = targetX + kotlin.math.cos(angle + sy * 1.2).toFloat() * burstDist
-            val startY = targetY + kotlin.math.sin(angle + sy * 1.2).toFloat() * burstDist + scatter * 36.dp.toPx()
+        val maxScatterPx = 86.dp.toPx()
 
-            val driftX = kotlin.math.sin(driftPhase + i * 1.13f) * (5.dp.toPx() + sp * 7.dp.toPx()) * p
-            val driftY = kotlin.math.cos(driftPhase * (0.8f + sy * 0.4f) + i * 0.91f) * (4.dp.toPx() + sx * 6.dp.toPx()) * p
+        for (dot in pillDots) {
+            // Per-dot staggered arrival: locks onto the pill shape between 0.0 and 0.62
+            val localP = ((p - dot.stagger * 0.55f) / (0.62f - dot.stagger * 0.35f)).coerceIn(0f, 1f)
+            // Cubic ease-out for snappy magnetic lock-in
+            val inv = 1f - localP
+            val scatter = inv * inv * inv
 
-            val cx = startX + driftX
-            val cy = startY + driftY
+            if (!dot.isPerimeter) {
+                // Interior assembly dots: form the pill silhouette, then dissolve into the materialized surface
+                val dissolve = ((p - 0.52f) / 0.32f).coerceIn(0f, 1f)
+                val dotAlpha = (localP * 1.4f).coerceIn(0f, 1f) * (1f - dissolve)
+                if (dotAlpha <= 0.02f) continue
 
-            val twinkle = 0.45f + 0.55f * kotlin.math.sin(driftPhase * 2f + i * 1.7f)
-            val assemblyAlpha = (0.35f + 0.65f * p) * (if (isAmbient) 0.58f else (1f - p * 0.85f).coerceAtLeast(0f))
-            val alpha = (assemblyAlpha * twinkle).coerceIn(0f, 0.85f)
-            if (alpha <= 0.03f) continue
+                val targetX = pCx + dot.u * pHalfW
+                val targetY = pCy + dot.v * pHalfH
 
-            val dotColor = when (i % 4) {
-                0 -> Color.White
-                1 -> colorPrimary
-                2 -> colorTertiary
-                else -> colorSecondary
+                // Slight swirl as dots pull inward from below/sides into the pill grid
+                val swirlAngle = dot.scatterAngle + scatter * 0.75f
+                val dist = maxScatterPx * dot.scatterDistFactor * scatter
+                val cx = targetX + kotlin.math.cos(swirlAngle).toFloat() * dist
+                val cy = targetY + kotlin.math.sin(swirlAngle).toFloat() * dist + scatter * 28.dp.toPx()
+
+                val dotColor = when (dot.toneIdx) {
+                    0 -> Color.White
+                    1 -> colorPrimary
+                    2 -> colorTertiary
+                    else -> colorSecondary
+                }
+                val r = dot.radiusDp.dp.toPx() * (0.65f + 0.35f * localP) * (1f - dissolve * 0.55f)
+                // Crisp solid dot — no blurry firefly halo
+                drawCircle(
+                    color = dotColor.copy(alpha = (dotAlpha * 0.88f).coerceIn(0f, 1f)),
+                    radius = r,
+                    center = Offset(cx, cy)
+                )
+            } else {
+                // Subtle perimeter micro-dots: hug the rounded-pill contour and drift gently around it
+                val marginPx = (7.dp.toPx() + (dot.scatterDistFactor * 11.dp.toPx()))
+                // Project (u, v) onto a rounded-rectangle perimeter around the pill
+                val baseOffsetX = dot.u * (pHalfW + marginPx)
+                val baseOffsetY = dot.v * (pHalfH + marginPx)
+                val targetX = pCx + baseOffsetX
+                val targetY = pCy + baseOffsetY
+
+                val dist = maxScatterPx * 0.85f * dot.scatterDistFactor * scatter
+                val driftScale = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                val driftX = kotlin.math.sin(driftPhase + dot.phase) * 4.5.dp.toPx() * driftScale
+                val driftY = kotlin.math.cos(driftPhase * 0.85f + dot.phase * 1.3f) * 3.5.dp.toPx() * driftScale
+
+                val cx = targetX + kotlin.math.cos(dot.scatterAngle).toFloat() * dist + driftX
+                val cy = targetY + kotlin.math.sin(dot.scatterAngle).toFloat() * dist + scatter * 22.dp.toPx() + driftY
+
+                val breathe = 0.55f + 0.45f * kotlin.math.sin(driftPhase * 1.4f + dot.phase)
+                val dotAlpha = (localP * 0.58f * breathe).coerceIn(0f, 0.62f)
+                if (dotAlpha <= 0.02f) continue
+
+                val dotColor = when (dot.toneIdx) {
+                    0 -> Color.White
+                    1 -> colorPrimary
+                    else -> colorTertiary
+                }
+                drawCircle(
+                    color = dotColor.copy(alpha = dotAlpha),
+                    radius = dot.radiusDp.dp.toPx(),
+                    center = Offset(cx, cy)
+                )
             }
-            val radius = (1.5f + sp * 2.1f).dp.toPx() * (0.85f + 0.25f * twinkle)
-            drawCircle(
-                color = dotColor.copy(alpha = alpha * 0.32f),
-                radius = radius * 2.3f,
-                center = Offset(cx, cy)
-            )
-            drawCircle(
-                color = dotColor.copy(alpha = alpha),
-                radius = radius,
-                center = Offset(cx, cy)
-            )
+        }
+
+        // Screen context chip dot-assembly (only during entrance/exit dissolve)
+        if (chipBounds != null && p < 0.88f) {
+            val cCx = (chipBounds.left + chipBounds.right) * 0.5f
+            val cCy = (chipBounds.top + chipBounds.bottom) * 0.5f
+            val cHalfW = (chipBounds.width * 0.5f).coerceAtLeast(48.dp.toPx())
+            val cHalfH = (chipBounds.height * 0.5f).coerceAtLeast(14.dp.toPx())
+            val chipScatterPx = 56.dp.toPx()
+
+            for (dot in chipDots) {
+                val localP = ((p - 0.08f - dot.stagger * 0.45f) / 0.52f).coerceIn(0f, 1f)
+                val inv = 1f - localP
+                val scatter = inv * inv * inv
+                val dissolve = ((p - 0.54f) / 0.30f).coerceIn(0f, 1f)
+                val dotAlpha = (localP * 1.35f).coerceIn(0f, 1f) * (1f - dissolve)
+                if (dotAlpha <= 0.02f) continue
+
+                val targetX = cCx + dot.u * cHalfW
+                val targetY = cCy + dot.v * cHalfH
+                val dist = chipScatterPx * dot.scatterDistFactor * scatter
+                val cx = targetX + kotlin.math.cos(dot.scatterAngle).toFloat() * dist
+                val cy = targetY + kotlin.math.sin(dot.scatterAngle).toFloat() * dist + scatter * 16.dp.toPx()
+
+                val dotColor = when (dot.toneIdx) {
+                    0 -> Color.White
+                    1 -> colorPrimary
+                    else -> colorTertiary
+                }
+                drawCircle(
+                    color = dotColor.copy(alpha = (dotAlpha * 0.82f).coerceIn(0f, 1f)),
+                    radius = dot.radiusDp.dp.toPx() * (1f - dissolve * 0.5f),
+                    center = Offset(cx, cy)
+                )
+            }
         }
     }
 }
