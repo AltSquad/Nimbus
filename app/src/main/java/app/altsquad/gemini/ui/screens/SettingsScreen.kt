@@ -69,6 +69,7 @@ import androidx.compose.material.icons.rounded.PersonOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
@@ -462,11 +463,15 @@ fun SettingsScreen(
                     }
                     SavedInfoSubPage(
                         items = uiState.savedInfoItems,
+                        isEnabled = uiState.savedInfoEnabled,
                         isLoading = uiState.isLoadingSavedInfo,
                         error = uiState.savedInfoError,
                         onRefresh = { viewModel.loadSavedInfo() },
+                        onToggleEnabled = { enabled -> viewModel.setSavedInfoEnabled(enabled) },
                         onAdd = { text -> viewModel.addSavedInfo(text) },
-                        onDelete = { id -> viewModel.deleteSavedInfo(id) }
+                        onEdit = { id, newText -> viewModel.updateSavedInfo(id, newText) },
+                        onDelete = { id -> viewModel.deleteSavedInfo(id) },
+                        onDeleteAll = { viewModel.deleteAllSavedInfo() }
                     )
                 }
 
@@ -477,9 +482,13 @@ fun SettingsScreen(
                     GeminiActivitySubPage(
                         summary = uiState.geminiActivitySummary,
                         isLoading = uiState.isLoadingGeminiActivity,
+                        isLoadingMore = uiState.isLoadingMoreGeminiActivity,
                         error = uiState.geminiActivityError,
                         onRefresh = { viewModel.loadGeminiActivity() },
+                        onLoadMore = { viewModel.loadMoreGeminiActivity() },
                         onToggleTracking = { enabled -> viewModel.setGeminiActivityEnabled(enabled) },
+                        onDeleteItem = { id -> viewModel.deleteGeminiActivityItem(id) },
+                        onDeleteAll = { viewModel.deleteAllGeminiActivity() },
                         onReauth = { viewModel.openAuthForAccountSwitch() }
                     )
                 }
@@ -1835,15 +1844,92 @@ private fun InAppGoogleWebSubPage(
 @Composable
 private fun SavedInfoSubPage(
     items: List<app.altsquad.gemini.network.SavedInfoItem>,
+    isEnabled: Boolean,
     isLoading: Boolean,
     error: String?,
     onRefresh: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
     onAdd: (String) -> Unit,
-    onDelete: (String) -> Unit
+    onEdit: (String, String) -> Unit,
+    onDelete: (String) -> Unit,
+    onDeleteAll: () -> Unit
 ) {
     var draft by rememberSaveable { mutableStateOf("") }
+    var editingItem by remember { mutableStateOf<app.altsquad.gemini.network.SavedInfoItem?>(null) }
+    var editDraft by remember { mutableStateOf("") }
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
+
+    if (editingItem != null) {
+        AlertDialog(
+            onDismissRequest = { editingItem = null },
+            title = { Text("Изменить инструкцию") },
+            text = {
+                OutlinedTextField(
+                    value = editDraft,
+                    onValueChange = { editDraft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    maxLines = 5,
+                    shape = RoundedCornerShape(16.dp)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = editingItem
+                        val trimmed = editDraft.trim()
+                        if (target != null && trimmed.isNotEmpty()) {
+                            onEdit(target.id, trimmed)
+                            editingItem = null
+                        }
+                    },
+                    enabled = editDraft.isNotBlank() && !isLoading
+                ) {
+                    Text("Сохранить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingItem = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (showDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllDialog = false },
+            title = { Text("Удалить все инструкции?") },
+            text = { Text("Все сохранённые факты в разделе «О вас» будут удалены из аккаунта Google.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteAllDialog = false
+                        onDeleteAll()
+                    }
+                ) {
+                    Text("Удалить всё")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
 
     SettingsScrollColumn {
+        SettingsGroup(title = "Память и контекст") {
+            SettingsToggleCard(
+                position = SegmentedPosition.SINGLE,
+                title = "Использовать сохранённую информацию",
+                subtitle = "Gemini будет учитывать ваши инструкции и прошлый контекст в ответах",
+                checked = isEnabled,
+                onCheckedChange = onToggleEnabled
+            )
+        }
+
         SettingsGroup(title = "Новая инструкция") {
             SegmentedCard(position = SegmentedPosition.SINGLE) {
                 Column(
@@ -1935,7 +2021,7 @@ private fun SavedInfoSubPage(
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
                                 text = item.text,
@@ -1943,6 +2029,19 @@ private fun SavedInfoSubPage(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f)
                             )
+                            IconButton(
+                                onClick = {
+                                    editingItem = item
+                                    editDraft = item.text
+                                },
+                                enabled = !isLoading
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Изменить инструкцию",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             IconButton(
                                 onClick = { onDelete(item.id) },
                                 enabled = !isLoading
@@ -1956,6 +2055,16 @@ private fun SavedInfoSubPage(
                         }
                     }
                 }
+                if (items.size > 1) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { showDeleteAllDialog = true },
+                        enabled = !isLoading,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Удалить все инструкции")
+                    }
+                }
             }
         }
     }
@@ -1965,11 +2074,40 @@ private fun SavedInfoSubPage(
 private fun GeminiActivitySubPage(
     summary: app.altsquad.gemini.network.GeminiActivitySummary?,
     isLoading: Boolean,
+    isLoadingMore: Boolean,
     error: String?,
     onRefresh: () -> Unit,
+    onLoadMore: () -> Unit,
     onToggleTracking: (Boolean) -> Unit,
+    onDeleteItem: (String) -> Unit,
+    onDeleteAll: () -> Unit,
     onReauth: () -> Unit
 ) {
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
+
+    if (showDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllDialog = false },
+            title = { Text("Очистить историю Gemini?") },
+            text = { Text("Все записи истории приложений Gemini будут удалены из Google Активности.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteAllDialog = false
+                        onDeleteAll()
+                    }
+                ) {
+                    Text("Удалить всё")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
     SettingsScrollColumn {
         if (isLoading) {
             Row(
@@ -2004,22 +2142,38 @@ private fun GeminiActivitySubPage(
             }
         }
 
+        val items = summary?.items.orEmpty()
+        val statusParts = listOfNotNull(
+            summary?.sinceLabel?.takeIf { it.isNotBlank() },
+            summary?.autoDeleteLabel?.takeIf { it.isNotBlank() }
+        )
+        val toggleSubtitle = statusParts.joinToString(" · ")
+            .ifBlank { "Сохранять историю запросов в аккаунте Google" }
+
         SettingsGroup(title = "Сохранение истории") {
             SettingsToggleCard(
                 position = SegmentedPosition.FIRST,
                 title = "История приложений Gemini",
-                subtitle = summary?.autoDeleteLabel?.ifBlank { "Сохранять историю запросов в аккаунте Google" }
-                    ?: "Сохранять историю запросов в аккаунте Google",
+                subtitle = toggleSubtitle,
                 checked = summary?.isTrackingEnabled ?: true,
                 onCheckedChange = onToggleTracking
             )
             SettingsActionCard(
-                position = SegmentedPosition.LAST,
+                position = if (items.isNotEmpty()) SegmentedPosition.MIDDLE else SegmentedPosition.LAST,
                 icon = Icons.Rounded.Refresh,
                 title = "Обновить список действий",
                 subtitle = "Загрузить свежие данные из Google Активности",
                 onClick = onRefresh
             )
+            if (items.isNotEmpty()) {
+                SettingsActionCard(
+                    position = SegmentedPosition.LAST,
+                    icon = Icons.Rounded.DeleteOutline,
+                    title = "Очистить историю Gemini",
+                    subtitle = "Удалить все записи из Google Активности",
+                    onClick = { showDeleteAllDialog = true }
+                )
+            }
         }
 
         if (!error.isNullOrBlank()) {
@@ -2035,7 +2189,6 @@ private fun GeminiActivitySubPage(
             }
         }
 
-        val items = summary?.items.orEmpty()
         SettingsGroup(title = "Недавние действия (${items.size})") {
             if (items.isEmpty() && !isLoading) {
                 SegmentedCard(position = SegmentedPosition.SINGLE) {
@@ -2055,29 +2208,73 @@ private fun GeminiActivitySubPage(
                         else -> SegmentedPosition.MIDDLE
                     }
                     SegmentedCard(position = pos) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = item.title,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val meta = listOf(item.subtitle, item.timeLabel)
-                                .filter { it.isNotBlank() }
-                                .joinToString(" · ")
-                            if (meta.isNotBlank()) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 Text(
-                                    text = meta,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = item.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                if (item.responseSnippet.isNotBlank()) {
+                                    Text(
+                                        text = item.responseSnippet,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                val meta = listOf(item.subtitle, item.timeLabel)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" · ")
+                                if (meta.isNotBlank()) {
+                                    Text(
+                                        text = meta,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
+                            if (!item.id.startsWith("act_")) {
+                                IconButton(
+                                    onClick = { onDeleteItem(item.id) },
+                                    enabled = !isLoading
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Удалить запись",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!summary?.nextPageToken.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onLoadMore,
+                        enabled = !isLoading && !isLoadingMore,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isLoadingMore) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Text("Загрузить ещё")
                         }
                     }
                 }
