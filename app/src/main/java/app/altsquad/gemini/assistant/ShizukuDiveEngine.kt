@@ -379,8 +379,18 @@ class ShizukuDiveEngine(
         val durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 700).coerceIn(300, 2500)
 
         val (w, h) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
-        val px = ((nx / 1000f) * w).toInt().coerceIn(1, w - 1)
-        val py = ((ny / 1000f) * h).toInt().coerceIn(1, h - 1)
+        var px = ((nx / 1000f) * w).toInt().coerceIn(1, w - 1)
+        var py = ((ny / 1000f) * h).toInt().coerceIn(1, h - 1)
+
+        // Magnetic UI-tree snapping: if (px, py) is inside or within ~95px of a real clickable button,
+        // snap to its exact center to eliminate VLM coordinate misses.
+        val nodes = shizukuBridge.dumpUiNodes(maxItems = 60).ifEmpty { lastNodes }
+        if (nodes.isNotEmpty()) lastNodes = nodes
+        val snappedNode = findNearestClickableNode(nodes, px, py, w, h)
+        if (snappedNode != null) {
+            px = snappedNode.centerX.coerceIn(1, w - 1)
+            py = snappedNode.centerY.coerceIn(1, h - 1)
+        }
 
         val res = when {
             longPress -> {
@@ -396,11 +406,12 @@ class ShizukuDiveEngine(
                 shizukuBridge.runShell("input tap $px $py", timeoutSeconds = 4L)
             }
         }
-        delay(280)
+        delay(260)
+        val snapSuffix = snappedNode?.let { " -> ${it.displayTag()}" }.orEmpty()
         val kind = when {
-            longPress -> "Удержание ($nx, $ny)"
-            doubleTap -> "Двойной тап ($nx, $ny)"
-            else -> "Нажатие ($nx, $ny)"
+            longPress -> "Удержание ($nx, $ny)$snapSuffix"
+            doubleTap -> "Двойной тап ($nx, $ny)$snapSuffix"
+            else -> "Нажатие ($nx, $ny)$snapSuffix"
         }
         return verifiedScreenOutcome(kind, shellOk = res.isSuccess)
     }
@@ -662,7 +673,7 @@ class ShizukuDiveEngine(
         val newSig = "$fg|${compact.take(240)}"
         val screenChanged = lastScreenSignature.isEmpty() || (newSig != lastScreenSignature)
         lastScreenSignature = newSig
-        val freshFrame = shizukuBridge.captureScreenJpeg(maxWidth = 540, quality = 60)
+        val freshFrame = shizukuBridge.captureFastScreenJpeg(maxWidth = 512, quality = 56)
         return DiveStepOutcome(
             toolResponse = buildJsonObject {
                 put("ok", shellOk)
@@ -678,32 +689,113 @@ class ShizukuDiveEngine(
     }
 
     private suspend fun captureSoMWithSelfExclusion(nodes: List<UiNode>): ByteArray? {
-        return try {
-            onHideOverlayForCapture(true)
-            delay(55)
-            shizukuBridge.captureSetOfMarkJpeg(nodes = nodes, maxWidth = 540, quality = 62)
-        } finally {
-            onHideOverlayForCapture(false)
+        // Capture directly without hiding the 3D star so the floating badge never flickers
+        return shizukuBridge.captureSetOfMarkJpeg(nodes = nodes, maxWidth = 540, quality = 62)
+    }
+
+    private fun findNearestClickableNode(
+        nodes: List<UiNode>,
+        px: Int,
+        py: Int,
+        screenW: Int,
+        screenH: Int
+    ): UiNode? {
+        val screenArea = (screenW.toLong() * screenH.toLong()).coerceAtLeast(1L)
+        val maxSnapDistPx = (maxOf(screenW, screenH) * 0.045f).coerceIn(64f, 115f)
+
+        val candidates = nodes.filter { n ->
+            val bw = (n.x2 - n.x1).coerceAtLeast(0)
+            val bh = (n.y2 - n.y1).coerceAtLeast(0)
+            val area = bw.toLong() * bh.toLong()
+            (n.clickable || n.editable) && bw >= 16 && bh >= 16 && area < (screenArea * 35L) / 100L
         }
+        if (candidates.isEmpty()) return null
+
+        // 1. Prefer smallest clickable node whose bounding box directly contains (px, py)
+        val containing = candidates.filter { px in it.x1..it.x2 && py in it.y1..it.y2 }
+        if (containing.isNotEmpty()) {
+            return containing.minByOrNull { (it.x2 - it.x1).toLong() * (it.y2 - it.y1).toLong() }
+        }
+
+        // 2. Otherwise snap to closest clickable node within maxSnapDistPx of its box edge
+        var best: UiNode? = null
+        var bestDist = Float.MAX_VALUE
+        for (n in candidates) {
+            val dx = when {
+                px < n.x1 -> (n.x1 - px).toFloat()
+                px > n.x2 -> (px - n.x2).toFloat()
+                else -> 0f
+            }
+            val dy = when {
+                py < n.y1 -> (n.y1 - py).toFloat()
+                py > n.y2 -> (py - n.y2).toFloat()
+                else -> 0f
+            }
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist <= maxSnapDistPx && dist < bestDist) {
+                bestDist = dist
+                best = n
+            }
+        }
+        return best
     }
 
     private fun findBestTreeMatch(nodes: List<UiNode>, query: String): UiNode? {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return null
 
-        // 1. Exact clickable label match
+        val synonymGroups = listOf(
+            setOf("поиск", "искать", "найти", "search", "find", "лупа"),
+            setOf("назад", "back", "вернуться", "navigate up"),
+            setOf("отправить", "send", "послать"),
+            setOf("настройки", "settings", "параметры"),
+            setOf("закрыть", "close", "крестик", "dismiss"),
+            setOf("меню", "menu", "more options", "ещё", "еще"),
+            setOf("удалить", "delete", "remove", "корзина"),
+            setOf("добавить", "add", "плюс", "создать", "new", "create"),
+            setOf("готово", "done", "ок", "ok", "подтвердить", "confirm", "сохранить", "save"),
+            setOf("играть", "воспроизвести", "play", "пауза", "pause")
+        )
+        val expandedQueries = buildSet {
+            add(q)
+            for (group in synonymGroups) {
+                if (group.any { q.contains(it) || it.contains(q) }) {
+                    addAll(group)
+                }
+            }
+        }
+
+        // 1. Exact clickable/editable label match
         nodes.firstOrNull { (it.clickable || it.editable) && it.label.equals(q, ignoreCase = true) }?.let { return it }
         // 2. Exact any label match
         nodes.firstOrNull { it.label.equals(q, ignoreCase = true) }?.let { return it }
-        // 3. Unique substring match on clickable/editable nodes
-        val clickableContains = nodes.filter {
-            (it.clickable || it.editable) &&
-                (it.label.lowercase().contains(q) || it.resourceId.lowercase().contains(q))
+
+        // 3. Score candidates by substring / synonym / token match, preferring smaller clickable targets
+        var bestNode: UiNode? = null
+        var bestScore = 0
+        for (n in nodes) {
+            val lbl = n.label.lowercase()
+            val rid = n.resourceId.lowercase()
+            if (lbl.isEmpty() && rid.isEmpty()) continue
+            var score = 0
+            if (lbl.startsWith(q)) score += 90
+            else if (lbl.contains(q)) score += 70
+            else if (rid.contains(q)) score += 55
+            else if (expandedQueries.any { eq -> lbl == eq }) score += 80
+            else if (expandedQueries.any { eq -> lbl.contains(eq) || rid.contains(eq) }) score += 50
+
+            if (score > 0) {
+                if (n.clickable || n.editable) score += 25
+                // Prefer more specific (smaller) controls over huge wrapper containers
+                val area = (n.x2 - n.x1).coerceAtLeast(1).toLong() * (n.y2 - n.y1).coerceAtLeast(1).toLong()
+                if (area < 250_000L) score += 10
+                if (score > bestScore) {
+                    bestScore = score
+                    bestNode = n
+                }
+            }
         }
-        if (clickableContains.size == 1) return clickableContains.first()
-        // 4. Starts-with match on clickable
-        clickableContains.firstOrNull { it.label.lowercase().startsWith(q) }?.let { return it }
-        return null
+        return if (bestScore >= 65) bestNode else null
     }
 
     private fun detectSensitiveScreen(nodes: List<UiNode>, target: String): String? {
@@ -720,8 +812,13 @@ class ShizukuDiveEngine(
         return null
     }
 
-    private fun formatCompactNodes(nodes: List<UiNode>, limit: Int): String {
-        return nodes.take(limit).joinToString("; ") { "[${it.markId}] ${it.displayTag()}" }
+    private suspend fun formatCompactNodes(nodes: List<UiNode>, limit: Int): String {
+        val (w, h) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
+        return nodes.take(limit).joinToString("; ") { n ->
+            val nx = ((n.centerX * 1000) / w.coerceAtLeast(1)).coerceIn(0, 1000)
+            val ny = ((n.centerY * 1000) / h.coerceAtLeast(1)).coerceIn(0, 1000)
+            "[${n.markId}] ${n.displayTag()}@($nx,$ny)"
+        }
     }
 
     private fun errorOutcome(msg: String): DiveStepOutcome = DiveStepOutcome(

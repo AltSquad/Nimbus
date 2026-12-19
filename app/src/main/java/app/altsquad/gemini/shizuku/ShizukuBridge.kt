@@ -225,6 +225,60 @@ class ShizukuBridge(context: Context) {
         }.getOrNull()
     }
 
+    /**
+     * Ultra-fast screen capture for high-FPS (up to 5 FPS) live video streaming.
+     * Uses raw uncompressed `screencap` (skipping heavy CPU PNG compression) and stride-subsamples
+     * directly into a compact Bitmap + JPEG in ~60-110 ms. Falls back to `screencap -p` if needed.
+     */
+    suspend fun captureFastScreenJpeg(maxWidth: Int = 480, quality: Int = 52): ByteArray? = withContext(Dispatchers.IO) {
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val raw = runShellRawBytes("screencap", timeoutSeconds = 2L)
+        if (raw != null && raw.size > 64) {
+            fun readIntLE(off: Int): Int {
+                return (raw[off].toInt() and 0xFF) or
+                    ((raw[off + 1].toInt() and 0xFF) shl 8) or
+                    ((raw[off + 2].toInt() and 0xFF) shl 16) or
+                    ((raw[off + 3].toInt() and 0xFF) shl 24)
+            }
+            val w = readIntLE(0)
+            val h = readIntLE(4)
+            val fmt = readIntLE(8)
+            if (w in 240..4096 && h in 240..4096 && (fmt == 1 || fmt == 2)) {
+                val pixelBytes = w.toLong() * h.toLong() * 4L
+                val headerSize = (raw.size.toLong() - pixelBytes).toInt()
+                if (headerSize == 12 || headerSize == 16) {
+                    val targetW = if (maxWidth > 0 && w > maxWidth) maxWidth else w
+                    val targetH = ((h.toLong() * targetW.toLong()) / w.toLong()).toInt().coerceAtLeast(1)
+                    val pixels = IntArray(targetW * targetH)
+                    var outIdx = 0
+                    for (ty in 0 until targetH) {
+                        val sy = ((ty.toLong() * h.toLong()) / targetH.toLong()).toInt().coerceIn(0, h - 1)
+                        val rowBase = headerSize + sy * w * 4
+                        for (tx in 0 until targetW) {
+                            val sx = ((tx.toLong() * w.toLong()) / targetW.toLong()).toInt().coerceIn(0, w - 1)
+                            val pOff = rowBase + sx * 4
+                            val r = raw[pOff].toInt() and 0xFF
+                            val g = raw[pOff + 1].toInt() and 0xFF
+                            val b = raw[pOff + 2].toInt() and 0xFF
+                            pixels[outIdx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    }
+                    val bmp = Bitmap.createBitmap(pixels, targetW, targetH, Bitmap.Config.ARGB_8888)
+                    return@withContext try {
+                        val out = ByteArrayOutputStream(24 * 1024)
+                        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                        out.toByteArray().takeIf { it.isNotEmpty() }
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+            }
+        }
+        captureScreenJpeg(maxWidth = maxWidth, quality = quality)
+    }
+
     suspend fun captureScreenJpeg(maxWidth: Int = 720, quality: Int = 72): ByteArray? = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) return@withContext null
         // Fast path: stream PNG directly over pipe (no FUSE disk I/O, no SELinux denial)

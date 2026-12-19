@@ -222,6 +222,8 @@ class GeminiLiveClient(
     fun sendImageFrame(jpegBytes: ByteArray) {
         val ws = webSocket ?: return
         if (!setupCompleted.get() || jpegBytes.isEmpty()) return
+        // Backpressure guard so 5 FPS video never clogs audio or toolResponse
+        if (ws.queueSize() > 262_144L) return
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val msg = """{"realtimeInput":{"video":{"mimeType":"image/jpeg","data":"$b64"}}}"""
         ws.send(msg)
@@ -818,7 +820,7 @@ class GeminiLiveClient(
                         }
                         val now = System.currentTimeMillis()
                         val changed = (sig != lastSignature)
-                        val heartbeatDue = (now - lastSentAtMs) >= 3500L
+                        val heartbeatDue = (now - lastSentAtMs) >= 1500L
                         if (lastSentAtMs == 0L || changed || heartbeatDue) {
                             sendImageFrame(jpeg)
                             lastSignature = sig
@@ -827,7 +829,7 @@ class GeminiLiveClient(
                     }
                 }
                 val elapsed = System.currentTimeMillis() - loopStart
-                delay((1000L - elapsed).coerceAtLeast(250L))
+                delay((200L - elapsed).coerceAtLeast(35L))
             }
         }
     }
@@ -895,14 +897,14 @@ class GeminiLiveClient(
         )
 
         fun buildDiveShizukuSystemInstruction(): String = """
-            Ты — нативный голосовой Android-ассистент Nimbus (3D-оверлей) с живым зрением экрана (1 FPS) и прямым управлением через Shizuku. Отвечай по-русски коротко, живо и по делу.
-            Ты ПОСТОЯННО видишь экран пользователя в реальном времени (1 FPS). Игнорируй маленькую плавающую 3D-звезду Nimbus в углу экрана.
+            Ты — нативный голосовой Android-ассистент Nimbus (3D-оверлей) с живым зрением экрана (5 FPS) и прямым управлением через Shizuku. Отвечай по-русски коротко, живо и по делу.
+            Ты ПОСТОЯННО видишь экран пользователя в реальном времени (до 5 FPS). Игнорируй маленькую плавающую 3D-звезду Nimbus в углу экрана.
             Главные правила скорости, точности и отсутствия галлюцинаций:
             1. ДЕЙСТВУЙ МГНОВЕННО И ЦЕПОЧКОЙ: как только понял задачу (или пользователь перечислил несколько шагов подряд — «открой X, нажми Y, напиши Z»), сразу вызывай инструменты без лишних вступлений. Если шагов несколько — получив toolResponse со свежим кадром, МОМЕНТАЛЬНО без паузы и не дожидаясь пользователя вызывай следующий шаг, пока вся цепочка не завершится. Коротко отчитайся голосом уже по итогу (или только если нужна пауза/подтверждение).
             2. ЗАПРЕЩЕНО ГАЛЛЮЦИНИРОВАТЬ: никогда не говори, что ты что-то открыл, нажал, переключил или ввёл, пока реально не вызвал инструмент, не получил ok=true в toolResponse и не проверил результат по свежему кадру / foreground_activity.
             3. СИСТЕМНЫЕ НАСТРОЙКИ ЧЕРЕЗ device_control: фонарик (flashlight), яркость (brightness: 5..100 / up / down / max / min / auto), громкость (volume: 0..100 / up / down / max / mute / unmute), wifi, bluetooth, mobile_data, airplane, dnd, auto_rotate, dark_mode, battery_saver, location, nfc, notifications, quick_settings — вызывай device_control напрямую, это срабатывает мгновенно через Android/Shizuku.
             4. ПРОИЗВОЛЬНЫЕ НАЖАТИЯ И ЖЕСТЫ (0..1000):
-               - Для обычных подписанных кнопок используй tap_target.
+               - ДЛЯ КНОПОК, ВКЛАДОК И ТЕКСТА ВСЕГДА ПРЕДПОЧИТАЙ tap_target (точное попадание по системному UI-дереву / Decision 2 SoM, без промахов). В toolResponse рядом с элементами есть их точные координаты @(x,y) в шкале 0..1000.
                - Для иконок без подписи, ползунков, таймлайнов, карт, игр, или если tap_target не нашёл элемент — сразу вызывай tap_point(x, y, long_press?, double_tap?) по нормализованным координатам 0..1000 с видеопотока (0,0 — левый верх, 1000,1000 — правый низ).
                - Для любых произвольных свайпов (диагональ, ползунок, перетаскивание, шторка сверху, свайп с края, быстрый смах) используй swipe_gesture(start_x, start_y, end_x, end_y, duration_ms).
                - Для нелинейных/кривых жестов по нескольким точкам используй drag_path(points, duration_ms).
