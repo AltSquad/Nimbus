@@ -769,7 +769,14 @@ fun AssistantOverlayContent(
                     )
                 },
                 screenFrameProvider = {
-                    shizukuBridge.captureFastScreenJpeg(maxWidth = 480, quality = 52)
+                    NimbusAccessibilityService.ensureEnabledViaShizuku(shizukuBridge)
+                    val liveNodes = NimbusAccessibilityService.instance?.getActiveUiNodes(maxItems = 35).orEmpty()
+                    if (liveNodes.isNotEmpty()) diveEngine.updateCachedNodes(liveNodes)
+                    shizukuBridge.captureFastScreenJpeg(
+                        maxWidth = 480,
+                        quality = 52,
+                        overlayNodes = liveNodes
+                    )
                 }
             )
             true
@@ -2468,8 +2475,13 @@ private fun OverlayMinimizedStarView(
                         NimbusHaptics.tick(context)
                         when {
                             liveSpeaking -> liveClient.interruptModel()
-                            liveConnState == LiveConnectionState.CONNECTED -> liveClient.toggleMute()
-                            else -> onStartLiveDiveAgent()
+                            liveExecTool -> liveClient.cancelActiveToolCall()
+                            liveConnState != LiveConnectionState.CONNECTED &&
+                                liveConnState != LiveConnectionState.CONNECTING -> onStartLiveDiveAgent()
+                            else -> {
+                                // Keep microphone active natively — no accidental mute on tap
+                                liveClient.setMuted(false)
+                            }
                         }
                     } else {
                         when {
@@ -2518,35 +2530,7 @@ private fun OverlayMinimizedStarView(
                     }
                 }
             )
-            if (isLiveDiveActive && !isDraggingStar) {
-                val pillText = liveErrorMsg?.take(38) ?: liveStatusText
-                val isErr = liveConnState == LiveConnectionState.ERROR || !liveErrorMsg.isNullOrBlank()
-                Surface(
-                    shape = CircleShape,
-                    color = if (isErr) {
-                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
-                    },
-                    shadowElevation = 4.dp,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .offset(y = 14.dp)
-                ) {
-                    Text(
-                        text = pillText,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                        color = if (isErr) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-            }
+
         }
         AiCursorOverlay(
             primaryColor = colorPrimary,

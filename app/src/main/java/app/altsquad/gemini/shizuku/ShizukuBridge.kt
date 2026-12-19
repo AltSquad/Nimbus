@@ -1,5 +1,7 @@
 package app.altsquad.gemini.shizuku
 
+import app.altsquad.gemini.assistant.NimbusAccessibilityService
+
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.Intent
@@ -171,6 +173,13 @@ class ShizukuBridge(context: Context) {
     private var cachedScreenSize: Pair<Int, Int>? = null
 
     suspend fun getScreenResolution(): Pair<Int, Int>? = withContext(Dispatchers.IO) {
+        // Prefer live orientation-aware DisplayMetrics (adapts automatically to portrait & landscape)
+        runCatching {
+            val dm = context.resources.displayMetrics
+            if (dm.widthPixels >= 240 && dm.heightPixels >= 240) {
+                return@withContext (dm.widthPixels to dm.heightPixels)
+            }
+        }
         cachedScreenSize?.let { return@withContext it }
         if (refreshStatus() != ShizukuStatus.READY) return@withContext null
         val out = runShell("wm size", timeoutSeconds = 4L).getOrNull().orEmpty()
@@ -230,7 +239,11 @@ class ShizukuBridge(context: Context) {
      * Uses raw uncompressed `screencap` (skipping heavy CPU PNG compression) and stride-subsamples
      * directly into a compact Bitmap + JPEG in ~60-110 ms. Falls back to `screencap -p` if needed.
      */
-    suspend fun captureFastScreenJpeg(maxWidth: Int = 480, quality: Int = 52): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun captureFastScreenJpeg(
+        maxWidth: Int = 480,
+        quality: Int = 52,
+        overlayNodes: List<UiNode> = emptyList()
+    ): ByteArray? = withContext(Dispatchers.IO) {
         if (refreshStatus() != ShizukuStatus.READY) return@withContext null
         val raw = runShellRawBytes("screencap", timeoutSeconds = 2L)
         if (raw != null && raw.size > 64) {
@@ -265,6 +278,9 @@ class ShizukuBridge(context: Context) {
                     }
                     val bmp = Bitmap.createBitmap(pixels, targetW, targetH, Bitmap.Config.ARGB_8888)
                     return@withContext try {
+                        if (overlayNodes.isNotEmpty()) {
+                            drawLiveSomBadges(bmp, overlayNodes, w, h)
+                        }
                         val out = ByteArrayOutputStream(24 * 1024)
                         bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
                         out.toByteArray().takeIf { it.isNotEmpty() }
@@ -276,7 +292,48 @@ class ShizukuBridge(context: Context) {
                 }
             }
         }
-        captureScreenJpeg(maxWidth = maxWidth, quality = quality)
+        if (overlayNodes.isNotEmpty()) {
+            captureSetOfMarkJpeg(nodes = overlayNodes, maxWidth = maxWidth, quality = quality)
+        } else {
+            captureScreenJpeg(maxWidth = maxWidth, quality = quality)
+        }
+    }
+
+    private fun drawLiveSomBadges(bmp: Bitmap, nodes: List<UiNode>, srcW: Int, srcH: Int) {
+        val targetW = bmp.width
+        val targetH = bmp.height
+        val scaleX = targetW.toFloat() / srcW.coerceAtLeast(1).toFloat()
+        val scaleY = targetH.toFloat() / srcH.coerceAtLeast(1).toFloat()
+        val canvas = Canvas(bmp)
+        val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.6f
+            color = Color.argb(175, 255, 69, 58)
+        }
+        val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(225, 215, 38, 38)
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 13f
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+        for (node in nodes.take(35)) {
+            val left = (node.x1 * scaleX).coerceIn(0f, targetW - 2f)
+            val top = (node.y1 * scaleY).coerceIn(0f, targetH - 2f)
+            val right = (node.x2 * scaleX).coerceIn(left + 2f, targetW.toFloat())
+            val bottom = (node.y2 * scaleY).coerceIn(top + 2f, targetH.toFloat())
+            canvas.drawRect(left, top, right, bottom, boxPaint)
+            val label = node.markId.toString()
+            val badgeW = textPaint.measureText(label) + 8f
+            val badgeH = 16f
+            val bx = left.coerceIn(0f, (targetW - badgeW).coerceAtLeast(0f))
+            val by = top.coerceIn(0f, (targetH - badgeH).coerceAtLeast(0f))
+            canvas.drawRoundRect(RectF(bx, by, bx + badgeW, by + badgeH), 3.5f, 3.5f, badgeBgPaint)
+            canvas.drawText(label, bx + badgeW / 2f, by + badgeH - 3.5f, textPaint)
+        }
     }
 
     suspend fun captureScreenJpeg(maxWidth: Int = 720, quality: Int = 72): ByteArray? = withContext(Dispatchers.IO) {
@@ -341,6 +398,9 @@ class ShizukuBridge(context: Context) {
     }
 
     suspend fun dumpUiNodes(maxItems: Int = 60): List<UiNode> = withContext(Dispatchers.IO) {
+        // Ultra-fast 5-15 ms path via NimbusAccessibilityService (works even over animations/video)
+        val a11yNodes = NimbusAccessibilityService.instance?.getActiveUiNodes(maxItems = maxItems).orEmpty()
+        if (a11yNodes.isNotEmpty()) return@withContext a11yNodes
         if (refreshStatus() != ShizukuStatus.READY) return@withContext emptyList()
         val screen = getScreenResolution()
         val screenW = screen?.first ?: 1080
