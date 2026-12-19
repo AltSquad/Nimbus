@@ -2378,11 +2378,11 @@ private fun WavyAvatarLimitRing(
         if (showRing) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val center = Offset(size.width / 2f, size.height / 2f)
-                val trackStrokePx = 2.2.dp.toPx()
-                val activeStrokePx = 2.5.dp.toPx()
-                val waveAmpPx = 1.15.dp.toPx()
+                val trackStrokePx = 2.0.dp.toPx()
+                val activeStrokePx = 2.2.dp.toPx()
+                val waveAmpPx = 0.85.dp.toPx()
                 val baseRadius = (minOf(size.width, size.height) / 2f) -
-                    activeStrokePx / 2f - waveAmpPx - 0.5.dp.toPx()
+                    activeStrokePx / 2f - waveAmpPx - 1.0.dp.toPx()
 
                 if (baseRadius > 0f) {
                     drawCircle(
@@ -2392,14 +2392,16 @@ private fun WavyAvatarLimitRing(
                         style = Stroke(width = trackStrokePx)
                     )
 
-                    if (animatedProgress > 0.005f) {
+                    if (animatedProgress >= 0.01f) {
                         wavePath.reset()
                         val sweepRad = animatedProgress.toDouble() * 2.0 * PI
-                        val steps = (180 * animatedProgress).toInt().coerceAtLeast(18)
+                        val isFullCircle = animatedProgress >= 0.995f
+                        val steps = (180 * animatedProgress).toInt().coerceAtLeast(24)
                         for (i in 0..steps) {
                             val frac = i.toDouble() / steps.toDouble()
                             val theta = -PI / 2.0 + frac * sweepRad
-                            val r = baseRadius + waveAmpPx * sin(12.0 * theta - wavePhase.toDouble()).toFloat()
+                            val taper = if (isFullCircle) 1.0 else kotlin.math.sin(PI * frac).coerceAtLeast(0.0)
+                            val r = baseRadius + (waveAmpPx * taper * sin(10.0 * theta - wavePhase.toDouble())).toFloat()
                             val x = center.x + r * cos(theta).toFloat()
                             val y = center.y + r * sin(theta).toFloat()
                             if (i == 0) {

@@ -388,6 +388,8 @@ fun SettingsScreen(
                 }
 
                 SettingsPage.USAGE_LIMITS -> UsageLimitsSubPage(
+                    activeAccountId = uiState.activeAccountId,
+                    accountEmail = uiState.accountEmail,
                     hasProSubscription = uiState.hasProSubscription,
                     realUsageLimits = uiState.realUsageLimits,
                     isLoading = uiState.isLoadingUsageLimits,
@@ -1009,6 +1011,8 @@ private fun AccountSubPage(
 
 @Composable
 private fun UsageLimitsSubPage(
+    activeAccountId: String?,
+    accountEmail: String?,
     hasProSubscription: Boolean,
     realUsageLimits: RealUsageLimits?,
     isLoading: Boolean,
@@ -1017,7 +1021,7 @@ private fun UsageLimitsSubPage(
     onRefresh: () -> Unit,
     onOpenNetworkLog: () -> Unit
 ) {
-    LaunchedEffect(Unit) {
+    LaunchedEffect(activeAccountId) {
         onRefresh()
     }
 
@@ -1039,16 +1043,30 @@ private fun UsageLimitsSubPage(
                 .padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHighest
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = planLabel,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = planLabel,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+                if (!accountEmail.isNullOrBlank()) {
+                    Text(
+                        text = accountEmail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             Text(
