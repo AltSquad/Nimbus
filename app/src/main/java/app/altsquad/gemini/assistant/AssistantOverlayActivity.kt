@@ -1769,7 +1769,13 @@ fun AssistantOverlayContent(
     LaunchedEffect(externalMicGrantPulse) {
         if (externalMicGrantPulse) {
             onConsumeMicGrantPulse()
-            startOverlayVoice(speakReply = isMinimizedToStar, forceDirectAudio = isMinimizedToStar)
+            if (isMinimizedToStar) {
+                if (!startLiveDiveAgent()) {
+                    startOverlayVoice(speakReply = true, forceDirectAudio = true)
+                }
+            } else {
+                startOverlayVoice(speakReply = false, forceDirectAudio = false)
+            }
         }
     }
 
@@ -1823,6 +1829,15 @@ fun AssistantOverlayContent(
         val liveMuted by liveClient.isMuted.collectAsState()
         val liveSpeaking by liveClient.isModelSpeaking.collectAsState()
         val liveExecTool by liveClient.isExecutingTool.collectAsState()
+        val liveStatusText by liveClient.statusText.collectAsState()
+        val liveErrorMsg by liveClient.errorMessage.collectAsState()
+
+        LaunchedEffect(liveErrorMsg) {
+            val err = liveErrorMsg?.trim().orEmpty()
+            if (err.isNotEmpty() && isLiveDiveActive) {
+                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+            }
+        }
 
         val starStateCode = if (isLiveDiveActive) {
             when {
@@ -2030,6 +2045,35 @@ fun AssistantOverlayContent(
                         }
                     }
                 )
+                if (isLiveDiveActive && !isDraggingStar) {
+                    val pillText = liveErrorMsg?.take(38) ?: liveStatusText
+                    val isErr = liveConnState == LiveConnectionState.ERROR || !liveErrorMsg.isNullOrBlank()
+                    Surface(
+                        shape = CircleShape,
+                        color = if (isErr) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f)
+                        },
+                        shadowElevation = 4.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .offset(y = 14.dp)
+                    ) {
+                        Text(
+                            text = pillText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = if (isErr) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
             AiCursorOverlay(
                 primaryColor = colorPrimary,
