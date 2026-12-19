@@ -42,6 +42,12 @@ class ShizukuDiveEngine(
 ) {
     @Volatile
     private var lastNodes: List<UiNode> = emptyList()
+
+    fun updateCachedNodes(nodes: List<UiNode>) {
+        if (nodes.isNotEmpty()) {
+            lastNodes = nodes
+        }
+    }
     private var lastScreenSignature: String = ""
     @Volatile
     private var torchEnabledState: Boolean = false
@@ -70,6 +76,7 @@ class ShizukuDiveEngine(
             "drag_path" -> handleDragPath(args)
             "type_text" -> handleTypeText(args)
             "tap_target" -> handleTapTarget(args)
+            "batch_actions" -> handleBatchActions(args)
             "observe_screen" -> handleObserveScreen(args)
             "run_shell" -> handleRunShell(args)
             else -> DiveStepOutcome(
@@ -500,17 +507,20 @@ class ShizukuDiveEngine(
             delay(220)
         }
 
-        // Use clipboard + paste for non-ASCII (Cyrillic) or shell-safe input text for ASCII
-        val isAsciiSimple = text.all { it.code in 32..126 && it != '"' && it != '\'' && it != '\\' && it != '$' && it != '`' }
-        if (isAsciiSimple) {
-            val escaped = text.replace(" ", "%s")
-            shizukuBridge.runShell("input text \"$escaped\"", timeoutSeconds = 5L)
-        } else {
-            val safe = text.replace("'", "'\\''")
-            shizukuBridge.runShell(
-                "cmd clipboard set text '$safe' >/dev/null 2>&1 || am broadcast -a clipper.set -e text '$safe' >/dev/null 2>&1; input keyevent 279",
-                timeoutSeconds = 5L
-            )
+        // Fast native Unicode text input via NimbusAccessibilityService (0 ms, works for Cyrillic)
+        val nativeTyped = NimbusAccessibilityService.instance?.setTextNative(text, targetField.ifBlank { null }) == true
+        if (!nativeTyped) {
+            val isAsciiSimple = text.all { it.code in 32..126 && it != '"' && it != '\'' && it != '\\' && it != '$' && it != '`' }
+            if (isAsciiSimple) {
+                val escaped = text.replace(" ", "%s")
+                shizukuBridge.runShell("input text \"$escaped\"", timeoutSeconds = 5L)
+            } else {
+                val safe = text.replace("'", "'\\''")
+                shizukuBridge.runShell(
+                    "cmd clipboard set text '$safe' >/dev/null 2>&1 || am broadcast -a clipper.set -e text '$safe' >/dev/null 2>&1; input keyevent 279",
+                    timeoutSeconds = 5L
+                )
+            }
         }
 
         if (submit) {
@@ -525,6 +535,27 @@ class ShizukuDiveEngine(
         val target = args["target"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val markId = args["mark_id"]?.jsonPrimitive?.intOrNull
         val confirmed = args["user_confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
+
+        // 0. If mark_id came directly from the live 5 FPS SoM video badges, match against cached frame nodes first (0 ms)
+        if (markId != null && lastNodes.isNotEmpty()) {
+            val cachedNode = lastNodes.firstOrNull { it.markId == markId }
+            if (cachedNode != null) {
+                if (!confirmed) {
+                    val sensitiveHit = detectSensitiveScreen(lastNodes, cachedNode.label.ifEmpty { target })
+                    if (sensitiveHit != null) {
+                        return DiveStepOutcome(
+                            toolResponse = buildJsonObject {
+                                put("ok", false)
+                                put("needs_user_confirmation", true)
+                                put("warning", "Обнаружено чувствительное действие ($sensitiveHit). Спроси подтверждение голосом у пользователя перед нажатием.")
+                            },
+                            statusLabel = "Нужно подтверждение"
+                        )
+                    }
+                }
+                return executeTapAndVerify(cachedNode, "Live SoM [$markId]")
+            }
+        }
 
         val nodes = shizukuBridge.dumpUiNodes(maxItems = 60)
         lastNodes = nodes
@@ -619,6 +650,33 @@ class ShizukuDiveEngine(
         )
     }
 
+    private suspend fun handleBatchActions(args: JsonObject): DiveStepOutcome {
+        val steps = args["steps"] as? JsonArray ?: return errorOutcome("Не указан массив steps")
+        if (steps.isEmpty()) return errorOutcome("Пустой список шагов")
+        val summaries = mutableListOf<String>()
+        var allOk = true
+        for (el in steps.take(5)) {
+            val stepObj = el as? JsonObject ?: continue
+            val toolName = stepObj["tool"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (toolName.isEmpty() || toolName == "batch_actions") continue
+            val stepArgs = stepObj["args"] as? JsonObject ?: buildJsonObject {}
+            val outcome = executeToolCall(toolName, stepArgs)
+            summaries.add("$toolName: ${outcome.statusLabel.ifEmpty { "ok" }}")
+            val stepOk = outcome.toolResponse["ok"]?.jsonPrimitive?.booleanOrNull ?: true
+            val needsConfirm = outcome.toolResponse["needs_user_confirmation"]?.jsonPrimitive?.booleanOrNull == true
+            if (!stepOk || needsConfirm) {
+                allOk = false
+                if (needsConfirm) return outcome
+                break
+            }
+            delay(140)
+        }
+        return verifiedScreenOutcome(
+            actionSummary = "Цепочка (${summaries.size}): ${summaries.joinToString(" -> ").take(120)}",
+            shellOk = allOk
+        )
+    }
+
     private suspend fun handleObserveScreen(args: JsonObject): DiveStepOutcome {
         val withSom = args["with_som"]?.jsonPrimitive?.booleanOrNull ?: true
         val nodes = shizukuBridge.dumpUiNodes(maxItems = 50)
@@ -673,7 +731,7 @@ class ShizukuDiveEngine(
         val newSig = "$fg|${compact.take(240)}"
         val screenChanged = lastScreenSignature.isEmpty() || (newSig != lastScreenSignature)
         lastScreenSignature = newSig
-        val freshFrame = shizukuBridge.captureFastScreenJpeg(maxWidth = 512, quality = 56)
+        val freshFrame = shizukuBridge.captureFastScreenJpeg(maxWidth = 512, quality = 56, overlayNodes = nodes.take(35))
         return DiveStepOutcome(
             toolResponse = buildJsonObject {
                 put("ok", shellOk)

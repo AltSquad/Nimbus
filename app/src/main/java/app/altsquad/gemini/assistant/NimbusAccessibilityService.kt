@@ -1,0 +1,198 @@
+package app.altsquad.gemini.assistant
+
+import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import app.altsquad.gemini.shizuku.ShizukuBridge
+import app.altsquad.gemini.shizuku.ShizukuStatus
+import app.altsquad.gemini.shizuku.UiNode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * Lightweight on-device AccessibilityService for ultra-fast (5-15 ms) UI tree reading
+ * and native Unicode text input (ACTION_SET_TEXT) without uiautomator dump delays.
+ * Can be enabled manually in Android Accessibility Settings or automatically via Shizuku.
+ */
+class NimbusAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Keep lightweight: active tree is pulled on demand in <15 ms
+    }
+
+    override fun onInterrupt() {
+        // No-op
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        super.onDestroy()
+    }
+
+    fun getForegroundPackage(): String? {
+        return runCatching {
+            val root = rootInActiveWindow ?: return null
+            val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() && it != packageName }
+            pkg
+        }.getOrNull()
+    }
+
+    fun getActiveUiNodes(maxItems: Int = 55): List<UiNode> {
+        return runCatching {
+            val root = rootInActiveWindow ?: return emptyList()
+            val dm = resources.displayMetrics
+            val screenW = dm.widthPixels.coerceAtLeast(240)
+            val screenH = dm.heightPixels.coerceAtLeast(240)
+            val raw = ArrayList<UiNode>(80)
+            val rect = Rect()
+
+            fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || depth > 28 || raw.size >= 180) return
+                val pkg = node.packageName?.toString().orEmpty()
+                if (pkg == packageName) return
+                if (!node.isVisibleToUser) return
+
+                node.getBoundsInScreen(rect)
+                val bw = rect.width()
+                val bh = rect.height()
+                val inside = rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH
+
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val label = (if (text.isNotEmpty()) text else desc).replace(Regex("\\s+"), " ").take(48)
+                val resId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
+                val cls = node.className?.toString()?.substringAfterLast('.')?.trim().orEmpty()
+                val clickable = node.isClickable || node.isLongClickable || node.isCheckable
+                val editable = node.isEditable || cls.contains("EditText", ignoreCase = true)
+
+                if (inside && bw >= 12 && bh >= 12 && (clickable || editable || label.isNotEmpty())) {
+                    val isGiantWrapper = bw >= (screenW * 92) / 100 && bh >= (screenH * 88) / 100 && label.isEmpty() && !editable
+                    if (!isGiantWrapper) {
+                        raw.add(
+                            UiNode(
+                                markId = 0,
+                                label = label,
+                                resourceId = resId,
+                                className = cls,
+                                x1 = rect.left.coerceIn(0, screenW),
+                                y1 = rect.top.coerceIn(0, screenH),
+                                x2 = rect.right.coerceIn(0, screenW),
+                                y2 = rect.bottom.coerceIn(0, screenH),
+                                clickable = clickable,
+                                editable = editable,
+                                checked = node.isChecked,
+                                focused = node.isFocused
+                            )
+                        )
+                    }
+                }
+
+                val count = node.childCount
+                for (i in 0 until count) {
+                    val child = runCatching { node.getChild(i) }.getOrNull()
+                    if (child != null) {
+                        walk(child, depth + 1)
+                    }
+                }
+            }
+
+            walk(root, 0)
+            val dedup = LinkedHashMap<String, UiNode>()
+            for (n in raw) {
+                val key = "${n.x1 / 16}_${n.y1 / 16}_${n.x2 / 16}_${n.y2 / 16}_${n.label}"
+                if (!dedup.containsKey(key)) dedup[key] = n
+            }
+            val priority = dedup.values.filter { it.clickable || it.editable }
+            val secondary = dedup.values.filter { !it.clickable && !it.editable && it.label.isNotEmpty() }
+            (priority + secondary).take(maxItems).mapIndexed { idx, n -> n.copy(markId = idx + 1) }
+        }.getOrDefault(emptyList())
+    }
+
+    fun setTextNative(text: String, targetLabel: String? = null): Boolean {
+        return runCatching {
+            val root = rootInActiveWindow ?: return false
+            val q = targetLabel?.trim()?.lowercase().orEmpty()
+            var focusedEditable: AccessibilityNodeInfo? = null
+            var matchingEditable: AccessibilityNodeInfo? = null
+            var firstEditable: AccessibilityNodeInfo? = null
+
+            fun findEditable(node: AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || depth > 28) return
+                val cls = node.className?.toString().orEmpty()
+                val editable = node.isEditable || cls.contains("EditText", ignoreCase = true)
+                if (editable && node.isVisibleToUser) {
+                    if (firstEditable == null) firstEditable = node
+                    if (node.isFocused) focusedEditable = node
+                    if (q.isNotEmpty()) {
+                        val txt = node.text?.toString()?.lowercase().orEmpty()
+                        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+                        val hint = node.hintText?.toString()?.lowercase().orEmpty()
+                        if (txt.contains(q) || desc.contains(q) || hint.contains(q)) {
+                            matchingEditable = node
+                        }
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    val c = runCatching { node.getChild(i) }.getOrNull()
+                    if (c != null) findEditable(c, depth + 1)
+                }
+            }
+
+            findEditable(root, 0)
+            val target = matchingEditable ?: focusedEditable ?: firstEditable ?: return false
+            if (!target.isFocused) {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }.getOrDefault(false)
+    }
+
+    companion object {
+        @Volatile
+        var instance: NimbusAccessibilityService? = null
+            private set
+
+        @Volatile
+        private var autoEnableAttempted = false
+
+        private const val COMPONENT_NAME =
+            "app.altsquad.gemini/app.altsquad.gemini.assistant.NimbusAccessibilityService"
+
+        suspend fun ensureEnabledViaShizuku(shizukuBridge: ShizukuBridge) = withContext(Dispatchers.IO) {
+            if (instance != null || autoEnableAttempted) return@withContext
+            if (shizukuBridge.refreshStatus() != ShizukuStatus.READY) return@withContext
+            autoEnableAttempted = true
+            runCatching {
+                val existing = shizukuBridge.runShell(
+                    "settings get secure enabled_accessibility_services",
+                    timeoutSeconds = 3L
+                ).getOrNull()?.trim().orEmpty()
+                val clean = if (existing == "null" || existing.isBlank()) "" else existing
+                val services = clean.split(':').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+                if (!services.contains(COMPONENT_NAME)) {
+                    services.add(COMPONENT_NAME)
+                    val joined = services.joinToString(":")
+                    shizukuBridge.runShell(
+                        "settings put secure enabled_accessibility_services '$joined' && settings put secure accessibility_enabled 1",
+                        timeoutSeconds = 4L
+                    )
+                } else {
+                    shizukuBridge.runShell("settings put secure accessibility_enabled 1", timeoutSeconds = 3L)
+                }
+            }
+        }
+    }
+}

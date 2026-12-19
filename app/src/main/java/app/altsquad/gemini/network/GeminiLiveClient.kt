@@ -128,6 +128,7 @@ class GeminiLiveClient(
     private var playbackJob: Job? = null
     private var speakingDecayJob: Job? = null
     private var screenStreamJob: Job? = null
+    private var toolCallJob: Job? = null
     private var playbackChannel = Channel<ByteArray>(Channel.UNLIMITED)
 
     private val setupCompleted = AtomicBoolean(false)
@@ -206,7 +207,17 @@ class GeminiLiveClient(
         return next
     }
 
+    fun cancelActiveToolCall() {
+        toolCallJob?.cancel()
+        toolCallJob = null
+        _isExecutingTool.value = false
+        if (_connectionState.value == LiveConnectionState.CONNECTED) {
+            _statusText.value = if (_isModelSpeaking.value) "Gemini отвечает..." else "Слушаю..."
+        }
+    }
+
     fun interruptModel() {
+        cancelActiveToolCall()
         flushPlaybackAudio()
         suppressMicUntilMs = 0L
         _isModelSpeaking.value = false
@@ -465,6 +476,7 @@ class GeminiLiveClient(
             val serverContent = root["serverContent"] as? JsonObject ?: return
 
             if ((serverContent["interrupted"] as? JsonPrimitive)?.booleanOrNull == true) {
+                cancelActiveToolCall()
                 flushPlaybackAudio()
                 suppressMicUntilMs = 0L
                 _isModelSpeaking.value = false
@@ -513,7 +525,8 @@ class GeminiLiveClient(
 
     private fun handleToolCalls(functionCalls: JsonArray) {
         val handler = onToolCallHandler ?: return
-        scope.launch {
+        toolCallJob?.cancel()
+        toolCallJob = scope.launch {
             _isExecutingTool.value = true
             _statusText.value = "Выполняю действие..."
             try {
@@ -839,6 +852,8 @@ class GeminiLiveClient(
         setupCompleted.set(false)
         screenStreamJob?.cancel()
         screenStreamJob = null
+        toolCallJob?.cancel()
+        toolCallJob = null
         stopAudioPipeline()
         runCatching { webSocket?.close(1000, "Client disconnect") }
         webSocket = null
@@ -904,7 +919,7 @@ class GeminiLiveClient(
             2. ЗАПРЕЩЕНО ГАЛЛЮЦИНИРОВАТЬ: никогда не говори, что ты что-то открыл, нажал, переключил или ввёл, пока реально не вызвал инструмент, не получил ok=true в toolResponse и не проверил результат по свежему кадру / foreground_activity.
             3. СИСТЕМНЫЕ НАСТРОЙКИ ЧЕРЕЗ device_control: фонарик (flashlight), яркость (brightness: 5..100 / up / down / max / min / auto), громкость (volume: 0..100 / up / down / max / mute / unmute), wifi, bluetooth, mobile_data, airplane, dnd, auto_rotate, dark_mode, battery_saver, location, nfc, notifications, quick_settings — вызывай device_control напрямую, это срабатывает мгновенно через Android/Shizuku.
             4. ПРОИЗВОЛЬНЫЕ НАЖАТИЯ И ЖЕСТЫ (0..1000):
-               - ДЛЯ КНОПОК, ВКЛАДОК И ТЕКСТА ВСЕГДА ПРЕДПОЧИТАЙ tap_target (точное попадание по системному UI-дереву / Decision 2 SoM, без промахов). В toolResponse рядом с элементами есть их точные координаты @(x,y) в шкале 0..1000.
+               - НА ЖИВОМ ВИДЕОПОТОКЕ (5 FPS) КЛИКАБЕЛЬНЫЕ КНОПКИ УЖЕ ПОМЕЧЕНЫ КРАСНЫМИ НОМЕРАМИ [1]..[N] (пользователь их не видит). Если видишь нужный номер кнопки на видео — сразу вызывай tap_target(mark_id=N), это даёт 100% точное попадание за 0 мс! Для текстовых кнопок без номера используй tap_target(target=...). Для быстрых цепочек (например, тап на поиск -> ввод текста -> Enter) можешь вызывать batch_actions за один шаг.
                - Для иконок без подписи, ползунков, таймлайнов, карт, игр, или если tap_target не нашёл элемент — сразу вызывай tap_point(x, y, long_press?, double_tap?) по нормализованным координатам 0..1000 с видеопотока (0,0 — левый верх, 1000,1000 — правый низ).
                - Для любых произвольных свайпов (диагональ, ползунок, перетаскивание, шторка сверху, свайп с края, быстрый смах) используй swipe_gesture(start_x, start_y, end_x, end_y, duration_ms).
                - Для нелинейных/кривых жестов по нескольким точкам используй drag_path(points, duration_ms).
@@ -1127,6 +1142,34 @@ class GeminiLiveClient(
                                     put("description", "Приложить сжатый SoM-скриншот экрана.")
                                 })
                             })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "batch_actions")
+                        put("description", "Выполнить цепочку из 2..5 быстрых шагов подряд за один вызов без сетевых пауз (например: tap_target -> type_text -> press_key).")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("steps", buildJsonObject {
+                                    put("type", "ARRAY")
+                                    put("description", "Массив шагов [{tool, args}].")
+                                    put("items", buildJsonObject {
+                                        put("type", "OBJECT")
+                                        put("properties", buildJsonObject {
+                                            put("tool", buildJsonObject {
+                                                put("type", "STRING")
+                                                put("description", "Имя инструмента: open_app, tap_target, tap_point, type_text, swipe_gesture, scroll, press_key, device_control.")
+                                            })
+                                            put("args", buildJsonObject {
+                                                put("type", "OBJECT")
+                                                put("description", "Аргументы инструмента.")
+                                            })
+                                        })
+                                        put("required", buildJsonArray { add(JsonPrimitive("tool")) })
+                                    })
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("steps")) })
                         })
                     })
                     add(buildJsonObject {
