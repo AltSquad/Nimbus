@@ -830,6 +830,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
      * - Executor: prefers Helium (no thinking), falls back to Flash / Hydrogen / fastest available.
      * - Analyzer: prefers Neon (no thinking), falls back to Pro / Argon / strongest available.
      */
+    fun resolveFastestThinkingLevel(model: DiscoveredModel?): Int? {
+        if (model == null) return null
+        val supported = model.supportedThinkingLevels.map { it.code }
+        return when {
+            0 in supported -> 0
+            else -> null
+        }
+    }
+
     fun resolveShizukuAgentModels(): Pair<DiscoveredModel, DiscoveredModel> {
         val models = _availableModels.value.ifEmpty { DEFAULT_FALLBACK_MODELS }
         fun matches(m: DiscoveredModel, vararg keys: String): Boolean {
@@ -1077,7 +1086,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 }
             )
 
-            val responseElement = executeBatchRpc(RPC_LOAD_CHAT, payloadJson)
+            val responseElement = try {
+                executeBatchRpc(RPC_LOAD_CHAT, payloadJson)
+            } catch (e: GeminiApiException) {
+                if (e.code == 1167) {
+                    return@runCatching emptyList()
+                }
+                throw e
+            }
             val root = responseElement as? JsonArray ?: return@runCatching emptyList()
             val turns = root.arrAt(0) ?: return@runCatching emptyList()
 
@@ -2724,6 +2740,10 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
         val effectiveThinkingLevel = when {
             isGuest -> null
             isTaskMode -> 1
+            thinkingLevelOverride == 0 &&
+                activeModel.supportedThinkingLevels.isNotEmpty() &&
+                activeModel.supportedThinkingLevels.none { it.code == 0 } -> null
+            thinkingLevelOverride == 0 -> null
             else -> thinkingLevelOverride ?: activeModel.thinkingLevel
         }
         val reqUuidUpper = UUID.randomUUID().toString().uppercase(Locale.US)
