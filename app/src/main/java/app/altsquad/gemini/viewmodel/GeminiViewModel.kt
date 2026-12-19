@@ -26,6 +26,8 @@ import app.altsquad.gemini.data.ScheduledAction
 import app.altsquad.gemini.data.LibraryDocument
 import app.altsquad.gemini.data.LibraryMediaItem
 import app.altsquad.gemini.data.CookieVault
+import app.altsquad.gemini.data.LimitsAnalyticsStore
+import app.altsquad.gemini.widget.NimbusLimitsWidgetProvider
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.MemoryExportBundle
 import android.webkit.CookieManager
@@ -486,6 +488,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
             val result = webClient.fetchUsageLimits()
             if (gen != accountGeneration.get()) return@launch
             result.onSuccess { limits ->
+                val curState = _uiState.value
+                LimitsAnalyticsStore.recordGeminiLimits(
+                    context = appContext,
+                    accountId = curState.activeAccountId,
+                    accountEmail = curState.accountEmail,
+                    limits = limits,
+                    hasAiStudioKey = !cookieVault.getLiveApiKey(curState.activeAccountId).isNullOrBlank()
+                )
+                NimbusLimitsWidgetProvider.requestUpdate(appContext)
                 _uiState.update { state ->
                     state.copy(
                         realUsageLimits = limits,
@@ -783,20 +794,36 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val clean = apiKey.trim()
         if (clean.isEmpty()) return
         cookieVault.saveLiveApiKey(clean)
+        val st = _uiState.value
+        LimitsAnalyticsStore.syncAiStudioToWidgetSnapshot(
+            context = appContext,
+            accountId = st.activeAccountId,
+            accountEmail = st.accountEmail,
+            hasAiStudioKey = true
+        )
+        NimbusLimitsWidgetProvider.requestUpdate(appContext)
         _uiState.update {
             it.copy(
                 liveApiKey = clean,
-                snackbarMessage = "Ключ Gemini Live сохранён"
+                snackbarMessage = "Ключ AI Studio сохранён"
             )
         }
     }
 
     fun clearLiveApiKey() {
         cookieVault.clearLiveApiKey()
+        val st = _uiState.value
+        LimitsAnalyticsStore.syncAiStudioToWidgetSnapshot(
+            context = appContext,
+            accountId = st.activeAccountId,
+            accountEmail = st.accountEmail,
+            hasAiStudioKey = false
+        )
+        NimbusLimitsWidgetProvider.requestUpdate(appContext)
         _uiState.update {
             it.copy(
                 liveApiKey = null,
-                snackbarMessage = "Ключ Gemini Live удалён"
+                snackbarMessage = "Ключ AI Studio удалён"
             )
         }
     }
@@ -853,6 +880,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     "SIDCC", "NID", "AEC", "SOCS", "SEARCH_SAMESITE", "1P_JAR"
                 )
                 val geminiHostOnly = setOf("OSID", "__Secure-OSID")
+                val accountsHostOnly = setOf(
+                    "LSID", "__Host-1PLSID", "__Host-3PLSID", "__Host-GAPS",
+                    "ACCOUNT_CHOOSER", "SMSV"
+                )
 
                 for ((rawName, rawValue) in cookies) {
                     val name = rawName.trim()
@@ -863,6 +894,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                             cm.setCookie(
                                 "https://google.com",
                                 "$name=$value; Domain=.google.com; Path=/; Secure"
+                            )
+                            cm.setCookie(
+                                "https://aistudio.google.com",
+                                "$name=$value; Domain=.google.com; Path=/; Secure"
+                            )
+                        }
+                        name in accountsHostOnly -> {
+                            cm.setCookie(
+                                "https://accounts.google.com",
+                                "$name=$value; Path=/; Secure; HttpOnly"
                             )
                         }
                         name in geminiHostOnly -> {

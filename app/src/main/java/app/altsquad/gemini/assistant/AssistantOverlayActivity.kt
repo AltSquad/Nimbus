@@ -152,7 +152,11 @@ import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.TaskStep
+import app.altsquad.gemini.network.GeminiDecisionClient
+import app.altsquad.gemini.network.GeminiLiveClient
 import app.altsquad.gemini.network.GeminiWebClient
+import app.altsquad.gemini.network.LiveConnectionState
+import app.altsquad.gemini.network.LiveToolCallResult
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
 import app.altsquad.gemini.ui.components.MarkdownRenderer
 import app.altsquad.gemini.ui.components.NimbusAttachSheetContent
@@ -701,7 +705,19 @@ fun AssistantOverlayContent(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
-    val webClient = remember(context) { GeminiWebClient(CookieVault(context.applicationContext)) }
+    val cookieVault = remember(context) { CookieVault(context.applicationContext) }
+    val webClient = remember(context) { GeminiWebClient(cookieVault) }
+    val liveClient = remember(context) {
+        GeminiLiveClient(context.applicationContext) { cookieVault.getActiveAccountId() }
+    }
+    val decisionClient = remember(context) {
+        GeminiDecisionClient(context.applicationContext) { cookieVault.getActiveAccountId() }
+    }
+    var hideOverlayForCapture by remember { mutableStateOf(false) }
+    var isLiveDiveActive by remember(showTrigger) { mutableStateOf(false) }
+    DisposableEffect(liveClient) {
+        onDispose { liveClient.release() }
+    }
     LaunchedEffect(webClient, showTrigger) {
         withContext(Dispatchers.IO) {
             runCatching { webClient.initSession(allowGuest = true) }
@@ -719,6 +735,38 @@ fun AssistantOverlayContent(
     DisposableEffect(shizukuBridge) {
         shizukuBridge.attach()
         onDispose { shizukuBridge.detach() }
+    }
+    val diveEngine = remember(context, shizukuBridge, decisionClient) {
+        ShizukuDiveEngine(
+            context = context.applicationContext,
+            shizukuBridge = shizukuBridge,
+            decisionClient = decisionClient,
+            apiKeyProvider = { cookieVault.getLiveApiKey().orEmpty() },
+            onHideOverlayForCapture = { hidden ->
+                withContext(Dispatchers.Main) {
+                    hideOverlayForCapture = hidden
+                }
+            }
+        )
+    }
+    fun startLiveDiveAgent(): Boolean {
+        val key = cookieVault.getLiveApiKey()?.trim().orEmpty()
+        if (key.isEmpty()) return false
+        isLiveDiveActive = true
+        liveClient.connect(
+            apiKey = key,
+            voiceName = GeminiLiveClient.DEFAULT_VOICE,
+            systemInstruction = GeminiLiveClient.buildDiveShizukuSystemInstruction(),
+            tools = GeminiLiveClient.buildDiveShizukuTools(),
+            onToolCall = { name, args ->
+                val outcome = diveEngine.executeToolCall(name, args)
+                LiveToolCallResult(
+                    response = outcome.toolResponse,
+                    imageFrameJpeg = outcome.somFrameToStream
+                )
+            }
+        )
+        return true
     }
     var showAttachSheet by remember(showTrigger) { mutableStateOf(false) }
     var attachScreenToNext by remember(showTrigger) { mutableStateOf(false) }
@@ -827,6 +875,10 @@ fun AssistantOverlayContent(
         if (isDismissing) return
         isDismissing = true
         AiCursorController.hide()
+        if (isLiveDiveActive) {
+            liveClient.disconnect()
+            isLiveDiveActive = false
+        }
         activeStreamJob?.cancel()
         activeStreamJob = null
         scope.launch {
@@ -1765,11 +1817,33 @@ fun AssistantOverlayContent(
 
         val touchInsetPx = with(density) { 10.dp.toPx() }
         val dismissRadiusPx = with(density) { 82.dp.toPx() }
-        val starStateCode = when {
-            isListening -> 1
-            isAnyStreaming -> 2
-            isSpeaking -> 3
-            else -> 0
+        val liveConnState by liveClient.connectionState.collectAsState()
+        val liveInputLvl by liveClient.inputLevel.collectAsState()
+        val liveOutputLvl by liveClient.outputLevel.collectAsState()
+        val liveMuted by liveClient.isMuted.collectAsState()
+        val liveSpeaking by liveClient.isModelSpeaking.collectAsState()
+        val liveExecTool by liveClient.isExecutingTool.collectAsState()
+
+        val starStateCode = if (isLiveDiveActive) {
+            when {
+                liveExecTool -> 2
+                liveSpeaking -> 3
+                liveConnState == LiveConnectionState.CONNECTED && !liveMuted -> 1
+                liveConnState == LiveConnectionState.CONNECTING -> 2
+                else -> 0
+            }
+        } else {
+            when {
+                isListening -> 1
+                isAnyStreaming -> 2
+                isSpeaking -> 3
+                else -> 0
+            }
+        }
+        val effectiveVoiceLevel = if (isLiveDiveActive) {
+            maxOf(liveInputLvl, liveOutputLvl) * 100f
+        } else {
+            rmsLevel
         }
 
         var isDraggingStar by remember { mutableStateOf(false) }
@@ -1801,7 +1875,7 @@ fun AssistantOverlayContent(
             label = "dismissTargetFg"
         )
 
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (hideOverlayForCapture) 0f else 1f }) {
             AnimatedVisibility(
                 visible = isDraggingStar,
                 enter = fadeIn(tween(150)) + scaleIn(
@@ -1880,33 +1954,48 @@ fun AssistantOverlayContent(
                     modelAssetPath = "models/gemini_star.binobj",
                     isActiveSpin = starStateCode == 2,
                     starState = starStateCode,
-                    voiceLevel = rmsLevel,
+                    voiceLevel = effectiveVoiceLevel,
                     canvasScale = 1.90f,
                     onTap = {
-                        when {
-                            isListening -> voiceController.stopListening()
-                            isSpeaking -> ttsController.stop()
-                            else -> {
-                                val granted = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (granted) {
-                                    startOverlayVoice(speakReply = true, forceDirectAudio = true)
-                                } else if (onRequestMicPermission != null) {
-                                    onRequestMicPermission()
-                                } else {
-                                    Toast.makeText(
+                        if (isLiveDiveActive) {
+                            NimbusHaptics.tick(context)
+                            if (liveConnState == LiveConnectionState.CONNECTED) {
+                                liveClient.toggleMute()
+                            } else {
+                                startLiveDiveAgent()
+                            }
+                        } else {
+                            when {
+                                isListening -> voiceController.stopListening()
+                                isSpeaking -> ttsController.stop()
+                                else -> {
+                                    val granted = ContextCompat.checkSelfPermission(
                                         context,
-                                        "Разреши доступ к микрофону в настройках Nimbus",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        if (!startLiveDiveAgent()) {
+                                            startOverlayVoice(speakReply = true, forceDirectAudio = true)
+                                        }
+                                    } else if (onRequestMicPermission != null) {
+                                        onRequestMicPermission()
+                                    } else {
+                                        Toast.makeText(
+                                            context,
+                                            "Разреши доступ к микрофону в настройках Nimbus",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
                                 }
                             }
                         }
                     },
                     onDoubleTap = {
                         NimbusHaptics.confirm(context)
+                        if (isLiveDiveActive) {
+                            liveClient.disconnect()
+                            isLiveDiveActive = false
+                        }
                         onMinimizedTouchBoundsChanged(null)
                         isMinimizedToStar = false
                     },
@@ -1923,6 +2012,10 @@ fun AssistantOverlayContent(
                             isOverDismissTarget = false
                             if (shouldDismiss) {
                                 NimbusHaptics.send(context)
+                                if (isLiveDiveActive) {
+                                    liveClient.disconnect()
+                                    isLiveDiveActive = false
+                                }
                                 voiceController.stopListening()
                                 ttsController.stop()
                                 activeStreamJob?.cancel()
@@ -2265,7 +2358,9 @@ fun AssistantOverlayContent(
                     ) == PackageManager.PERMISSION_GRANTED
                     if (granted) {
                         isMinimizedToStar = true
-                        startOverlayVoice(speakReply = true, forceDirectAudio = true)
+                        if (!startLiveDiveAgent()) {
+                            startOverlayVoice(speakReply = true, forceDirectAudio = true)
+                        }
                     } else if (onRequestMicPermission != null) {
                         isMinimizedToStar = true
                         onRequestMicPermission()

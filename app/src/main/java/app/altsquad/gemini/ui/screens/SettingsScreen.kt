@@ -135,6 +135,7 @@ import app.altsquad.gemini.BuildConfig
 import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.NetworkDebugLog
+import app.altsquad.gemini.data.LimitsAnalyticsStore
 import app.altsquad.gemini.data.RealUsageLimits
 import app.altsquad.gemini.data.UsageWindow
 import app.altsquad.gemini.ui.theme.ThemeMode
@@ -392,12 +393,14 @@ fun SettingsScreen(
                     accountEmail = uiState.accountEmail,
                     hasProSubscription = uiState.hasProSubscription,
                     realUsageLimits = uiState.realUsageLimits,
+                    liveApiKey = uiState.liveApiKey,
                     isLoading = uiState.isLoadingUsageLimits,
                     avatarLimitRingMode = uiState.settings.avatarLimitRingMode,
                     onAvatarLimitRingModeChange = { mode ->
                         viewModel.setAvatarLimitRingMode(mode)
                     },
                     onRefresh = { viewModel.refreshUsageLimits() },
+                    onOpenAiStudioKeySetup = { viewModel.openLiveScreen() },
                     onOpenNetworkLog = { viewModel.navigateTo(AppScreen.DEBUG) }
                 )
 
@@ -1015,12 +1018,15 @@ private fun UsageLimitsSubPage(
     accountEmail: String?,
     hasProSubscription: Boolean,
     realUsageLimits: RealUsageLimits?,
+    liveApiKey: String?,
     isLoading: Boolean,
     avatarLimitRingMode: AvatarLimitRingMode,
     onAvatarLimitRingModeChange: (AvatarLimitRingMode) -> Unit,
     onRefresh: () -> Unit,
+    onOpenAiStudioKeySetup: () -> Unit,
     onOpenNetworkLog: () -> Unit
 ) {
+    val context = LocalContext.current
     LaunchedEffect(activeAccountId) {
         onRefresh()
     }
@@ -1177,24 +1183,32 @@ private fun UsageLimitsSubPage(
                 ) {
                     if (currentWindow != null) {
                         val pos = if (weeklyWindow != null) SegmentedPosition.FIRST else SegmentedPosition.SINGLE
+                        val currentBurn = remember(activeAccountId, realUsageLimits?.fetchedAtMs, currentWindow) {
+                            LimitsAnalyticsStore.getBurnForecast(context, activeAccountId, currentWindow, isWeekly = false)
+                        }
                         UsageWindowCard(
                             position = pos,
                             title = "Текущее использование",
                             window = currentWindow,
                             resetText = currentWindow.resetEpochSeconds?.let { epoch ->
                                 "Сбрасывается в ${formatEpochSecondsTime(epoch)}"
-                            } ?: "Сброс после начала использования"
+                            } ?: "Сброс после начала использования",
+                            burnText = currentBurn?.summaryText
                         )
                     }
                     if (weeklyWindow != null) {
                         val pos = if (currentWindow != null) SegmentedPosition.LAST else SegmentedPosition.SINGLE
+                        val weeklyBurn = remember(activeAccountId, realUsageLimits?.fetchedAtMs, weeklyWindow) {
+                            LimitsAnalyticsStore.getBurnForecast(context, activeAccountId, weeklyWindow, isWeekly = true)
+                        }
                         UsageWindowCard(
                             position = pos,
                             title = "Недельный лимит",
                             window = weeklyWindow,
                             resetText = weeklyWindow.resetEpochSeconds?.let { epoch ->
                                 "Сбрасывается ${formatEpochSecondsDateTime(epoch)}"
-                            } ?: "Сброс после начала использования"
+                            } ?: "Сброс после начала использования",
+                            burnText = weeklyBurn?.summaryText
                         )
                     }
                 }
@@ -1247,6 +1261,82 @@ private fun UsageLimitsSubPage(
                                 Text("Сетевой лог (jSf9Qc)")
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        SettingsGroup(title = "Google AI Studio (3D-агент Live + Decision 2)") {
+            val aiCounters = remember(activeAccountId, liveApiKey, realUsageLimits?.fetchedAtMs) {
+                LimitsAnalyticsStore.getAiStudioCounters(context, activeAccountId)
+            }
+            val hasKey = !liveApiKey.isNullOrBlank()
+            SegmentedCard(position = SegmentedPosition.SINGLE) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (hasKey) "Ключ AI Studio подключён" else "Ключ AI Studio не привязан",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (hasKey) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                        ) {
+                            Text(
+                                text = if (hasKey) aiCounters.lastStatus else "Неактивен",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (hasKey) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    if (hasKey) {
+                        val liveMinutes = ((aiCounters.liveSeconds + 30L) / 60L).toInt()
+                        val latencyText = if (aiCounters.lastDecisionLatencyMs > 0L) {
+                            " (~${aiCounters.lastDecisionLatencyMs} мс)"
+                        } else ""
+                        Text(
+                            text = "Сегодня: Live ${liveMinutes} мин (${aiCounters.liveSessions} сесс.) · Decision 2: ${aiCounters.decisionCalls} запр.$latencyText",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Бесплатный тир Google AI Studio (обновляется раз в сутки). Используется в 3D-оверлее агента.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "Подключите свой бесплатный ключ Google AI Studio для быстрого 3D-агента (Gemini Live + Decision 2) и отображения его статистики здесь и на виджете.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onOpenAiStudioKeySetup,
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Text(if (hasKey) "Настроить или сменить ключ AI Studio" else "Подключить Google AI Studio")
                     }
                 }
             }
@@ -1306,7 +1396,8 @@ private fun UsageWindowCard(
     position: SegmentedPosition,
     title: String,
     window: UsageWindow,
-    resetText: String?
+    resetText: String?,
+    burnText: String? = null
 ) {
     val clampedPercent = window.percentUsed.coerceIn(0, 100)
     val animatedProgress by animateFloatAsState(
@@ -1358,6 +1449,20 @@ private fun UsageWindowCard(
                 gapSize = 0.dp,
                 drawStopIndicator = {}
             )
+
+            if (!burnText.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Text(
+                        text = burnText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
 
             if (!resetText.isNullOrBlank()) {
                 Text(
