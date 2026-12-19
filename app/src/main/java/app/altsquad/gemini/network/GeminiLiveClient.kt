@@ -127,7 +127,7 @@ class GeminiLiveClient(
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
     private var speakingDecayJob: Job? = null
-    private var playbackChannel = Channel<ByteArray>(capacity = 64)
+    private var playbackChannel = Channel<ByteArray>(Channel.UNLIMITED)
 
     private val setupCompleted = AtomicBoolean(false)
     private val intentionalClose = AtomicBoolean(false)
@@ -180,6 +180,9 @@ class GeminiLiveClient(
         _isMuted.value = muted
         if (muted) {
             _inputLevel.value = 0f
+            if (setupCompleted.get()) {
+                webSocket?.send("""{"realtimeInput":{"audioStreamEnd":true}}""")
+            }
         }
         if (_connectionState.value == LiveConnectionState.CONNECTED) {
             _statusText.value = when {
@@ -201,7 +204,7 @@ class GeminiLiveClient(
         val ws = webSocket ?: return
         if (!setupCompleted.get() || jpegBytes.isEmpty()) return
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-        val msg = """{"realtimeInput":{"mediaChunks":[{"mimeType":"image/jpeg","data":"$b64"}]}}"""
+        val msg = """{"realtimeInput":{"video":{"mimeType":"image/jpeg","data":"$b64"}}}"""
         ws.send(msg)
     }
 
@@ -541,7 +544,7 @@ class GeminiLiveClient(
 
     private fun startAudioPipeline() {
         stopAudioPipeline()
-        playbackChannel = Channel(capacity = 64)
+        playbackChannel = Channel(Channel.UNLIMITED)
         startAudioPlayback()
         startAudioCapture()
     }
@@ -556,7 +559,7 @@ class GeminiLiveClient(
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -627,7 +630,7 @@ class GeminiLiveClient(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(INPUT_CHUNK_BYTES * 2)
 
-        val record = createAudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, minBuf)
+        val record = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, minBuf)
             ?: createAudioRecord(MediaRecorder.AudioSource.MIC, minBuf)
 
         if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
@@ -666,7 +669,7 @@ class GeminiLiveClient(
                 }
                 _inputLevel.value = computePcm16Rms(buffer, read)
                 val b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP)
-                val msg = """{"realtimeInput":{"mediaChunks":[{"mimeType":"audio/pcm;rate=16000","data":"$b64"}]}}"""
+                val msg = """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"$b64"}}}"""
                 webSocket?.send(msg)
             }
         }
@@ -784,6 +787,7 @@ class GeminiLiveClient(
         )
 
         val DEFAULT_MODELS = listOf(
+            "models/gemini-live-1",
             "models/gemini-4-live",
             "models/gemini-2.5-flash-native-audio-preview-12-2025"
         )
