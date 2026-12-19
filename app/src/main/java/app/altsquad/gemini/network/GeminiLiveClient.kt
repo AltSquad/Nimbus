@@ -415,6 +415,14 @@ class GeminiLiveClient(
                 if (currentTools != null && currentTools!!.isNotEmpty()) {
                     put("tools", currentTools!!)
                 }
+                put("realtimeInputConfig", buildJsonObject {
+                    put("automaticActivityDetection", buildJsonObject {
+                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        put("prefixPaddingMs", 120)
+                        put("silenceDurationMs", 320)
+                    })
+                })
                 put("inputAudioTranscription", buildJsonObject {})
                 put("outputAudioTranscription", buildJsonObject {})
             })
@@ -887,15 +895,20 @@ class GeminiLiveClient(
         )
 
         fun buildDiveShizukuSystemInstruction(): String = """
-            Ты — нативный голосовой Android-ассистент Nimbus (3D-оверлей) с живым зрением экрана. Отвечай по-русски коротко, живо и по делу.
-            Ты ПОСТОЯННО видишь экран пользователя в реальном времени через видеопоток (1 FPS). Не обращай внимания на маленькую плавающую 3D-звезду Nimbus в углу экрана.
-            Жёсткие правила (без галлюцинаций):
-            1. ЗАПРЕЩЕНО придумывать, что ты что-то открыл, нажал, включил или написал. Говори о выполненном действии ТОЛЬКО после того, как реально вызвал инструмент, получил ok=true в toolResponse и увидел результат на свежем кадре экрана / в foreground_activity.
-            2. Если пользователь просто спрашивает, что на экране («что тут», «прочитай», «посмотри»), отвечай сразу по живому видеопотоку экрана без лишних вызовов инструментов.
-            3. Как только пользователь просит выполнить действие на телефоне — сразу вызови ОДИН атомарный инструмент (не говори «готово» до вызова!).
-            4. Для приложений используй open_app, для системных настроек (Wi-Fi, Bluetooth, яркость, громкость, DND) — device_control, для клавиш — press_key, для нажатий — tap_target (UI-дерево + Gemini Decision 2 SoM), для ввода — type_text. НИКОГДА не угадывай координаты пикселей (x, y).
-            5. После каждого шага внимательно проверяй свежий кадр экрана и поля ok / screen_changed / foreground_activity в toolResponse. Если ok=false или screen_changed=false — честно скажи, что не сработало, либо сделай корректирующий шаг (scroll / tap_target по другому элементу / observe_screen).
-            6. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — обязательно спроси подтверждение голосом и не нажимай без согласия.
+            Ты — нативный голосовой Android-ассистент Nimbus (3D-оверлей) с живым зрением экрана (1 FPS) и прямым управлением через Shizuku. Отвечай по-русски коротко, живо и по делу.
+            Ты ПОСТОЯННО видишь экран пользователя в реальном времени (1 FPS). Игнорируй маленькую плавающую 3D-звезду Nimbus в углу экрана.
+            Главные правила скорости, точности и отсутствия галлюцинаций:
+            1. ДЕЙСТВУЙ МГНОВЕННО И ЦЕПОЧКОЙ: как только понял задачу (или пользователь перечислил несколько шагов подряд — «открой X, нажми Y, напиши Z»), сразу вызывай инструменты без лишних вступлений. Если шагов несколько — получив toolResponse со свежим кадром, МОМЕНТАЛЬНО без паузы и не дожидаясь пользователя вызывай следующий шаг, пока вся цепочка не завершится. Коротко отчитайся голосом уже по итогу (или только если нужна пауза/подтверждение).
+            2. ЗАПРЕЩЕНО ГАЛЛЮЦИНИРОВАТЬ: никогда не говори, что ты что-то открыл, нажал, переключил или ввёл, пока реально не вызвал инструмент, не получил ok=true в toolResponse и не проверил результат по свежему кадру / foreground_activity.
+            3. СИСТЕМНЫЕ НАСТРОЙКИ ЧЕРЕЗ device_control: фонарик (flashlight), яркость (brightness: 5..100 / up / down / max / min / auto), громкость (volume: 0..100 / up / down / max / mute / unmute), wifi, bluetooth, mobile_data, airplane, dnd, auto_rotate, dark_mode, battery_saver, location, nfc, notifications, quick_settings — вызывай device_control напрямую, это срабатывает мгновенно через Android/Shizuku.
+            4. ПРОИЗВОЛЬНЫЕ НАЖАТИЯ И ЖЕСТЫ (0..1000):
+               - Для обычных подписанных кнопок используй tap_target.
+               - Для иконок без подписи, ползунков, таймлайнов, карт, игр, или если tap_target не нашёл элемент — сразу вызывай tap_point(x, y, long_press?, double_tap?) по нормализованным координатам 0..1000 с видеопотока (0,0 — левый верх, 1000,1000 — правый низ).
+               - Для любых произвольных свайпов (диагональ, ползунок, перетаскивание, шторка сверху, свайп с края, быстрый смах) используй swipe_gesture(start_x, start_y, end_x, end_y, duration_ms).
+               - Для нелинейных/кривых жестов по нескольким точкам используй drag_path(points, duration_ms).
+            5. Если пользователь просто спрашивает, что на экране («что тут», «прочитай», «посмотри»), отвечай сразу по живому видеопотоку без лишних инструментов.
+            6. Если ok=false или screen_changed=false — честно скажи об этом или сразу сделай корректирующий шаг (tap_point / swipe_gesture / observe_screen).
+            7. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — обязательно спроси подтверждение голосом и не нажимай без согласия.
         """.trimIndent()
 
         fun buildDiveShizukuTools(): JsonArray = buildJsonArray {
@@ -966,11 +979,11 @@ class GeminiLiveClient(
                             put("properties", buildJsonObject {
                                 put("setting", buildJsonObject {
                                     put("type", "STRING")
-                                    put("description", "wifi, bluetooth, brightness, dnd, notifications, quick_settings, volume_up, volume_down, mute")
+                                    put("description", "flashlight, wifi, bluetooth, mobile_data, airplane, brightness, volume, volume_up, volume_down, mute, dnd, auto_rotate, dark_mode, battery_saver, location, nfc, notifications, quick_settings")
                                 })
                                 put("value", buildJsonObject {
                                     put("type", "STRING")
-                                    put("description", "on, off, или процент яркости 5..100")
+                                    put("description", "on, off, toggle, auto, up, down, max, min, mute, unmute, или процент 0..100 (для brightness/volume)")
                                 })
                             })
                             put("required", buildJsonArray { add(JsonPrimitive("setting")) })
@@ -988,6 +1001,103 @@ class GeminiLiveClient(
                                 })
                             })
                             put("required", buildJsonArray { add(JsonPrimitive("key")) })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "tap_point")
+                        put("description", "Нажать, дважды нажать или удерживать любую произвольную точку экрана по нормализованным координатам 0..1000 (0,0 — левый верх, 1000,1000 — правый низ).")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("x", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Горизонтальная координата 0..1000.")
+                                })
+                                put("y", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Вертикальная координата 0..1000.")
+                                })
+                                put("long_press", buildJsonObject {
+                                    put("type", "BOOLEAN")
+                                    put("description", "Удерживать точку (долгий тап).")
+                                })
+                                put("double_tap", buildJsonObject {
+                                    put("type", "BOOLEAN")
+                                    put("description", "Двойное нажатие по точке.")
+                                })
+                                put("duration_ms", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Длительность удержания для long_press в мс (300..2500, по умолчанию 700).")
+                                })
+                            })
+                            put("required", buildJsonArray {
+                                add(JsonPrimitive("x"))
+                                add(JsonPrimitive("y"))
+                            })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "swipe_gesture")
+                        put("description", "Произвольный свайп или перетаскивание из (start_x, start_y) в (end_x, end_y) по координатам 0..1000 (диагональ, ползунок, край экрана, drag-and-drop).")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("start_x", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Начальная X (0..1000).")
+                                })
+                                put("start_y", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Начальная Y (0..1000).")
+                                })
+                                put("end_x", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Конечная X (0..1000).")
+                                })
+                                put("end_y", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Конечная Y (0..1000).")
+                                })
+                                put("duration_ms", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Длительность свайпа в мс (80..2500, по умолчанию 280; 100..160 — быстрый смах, 600..1400 — медленное перетаскивание).")
+                                })
+                            })
+                            put("required", buildJsonArray {
+                                add(JsonPrimitive("start_x"))
+                                add(JsonPrimitive("start_y"))
+                                add(JsonPrimitive("end_x"))
+                                add(JsonPrimitive("end_y"))
+                            })
+                        })
+                    })
+                    add(buildJsonObject {
+                        put("name", "drag_path")
+                        put("description", "Нелинейный/кривой жест по цепочке точек [{x, y}, ...] в координатах 0..1000 (2..12 точек).")
+                        put("parameters", buildJsonObject {
+                            put("type", "OBJECT")
+                            put("properties", buildJsonObject {
+                                put("points", buildJsonObject {
+                                    put("type", "ARRAY")
+                                    put("description", "Массив точек маршрута [{x, y}] в диапазоне 0..1000.")
+                                    put("items", buildJsonObject {
+                                        put("type", "OBJECT")
+                                        put("properties", buildJsonObject {
+                                            put("x", buildJsonObject { put("type", "INTEGER") })
+                                            put("y", buildJsonObject { put("type", "INTEGER") })
+                                        })
+                                        put("required", buildJsonArray {
+                                            add(JsonPrimitive("x"))
+                                            add(JsonPrimitive("y"))
+                                        })
+                                    })
+                                })
+                                put("duration_ms", buildJsonObject {
+                                    put("type", "INTEGER")
+                                    put("description", "Общая длительность жеста в мс (200..3000, по умолчанию 650).")
+                                })
+                            })
+                            put("required", buildJsonArray { add(JsonPrimitive("points")) })
                         })
                     })
                     add(buildJsonObject {

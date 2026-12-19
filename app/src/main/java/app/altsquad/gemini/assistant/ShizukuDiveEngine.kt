@@ -1,16 +1,22 @@
 package app.altsquad.gemini.assistant
 
 import android.content.Context
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import androidx.compose.ui.geometry.Offset
 import app.altsquad.gemini.network.GeminiDecisionClient
 import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.shizuku.ShizukuStatus
 import app.altsquad.gemini.shizuku.UiNode
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
@@ -37,6 +43,8 @@ class ShizukuDiveEngine(
     @Volatile
     private var lastNodes: List<UiNode> = emptyList()
     private var lastScreenSignature: String = ""
+    @Volatile
+    private var torchEnabledState: Boolean = false
 
     suspend fun executeToolCall(
         name: String,
@@ -57,6 +65,9 @@ class ShizukuDiveEngine(
             "device_control" -> handleDeviceControl(args)
             "press_key" -> handlePressKey(args)
             "scroll" -> handleScroll(args)
+            "tap_point" -> handleTapPoint(args)
+            "swipe_gesture" -> handleSwipeGesture(args)
+            "drag_path" -> handleDragPath(args)
             "type_text" -> handleTypeText(args)
             "tap_target" -> handleTapTarget(args)
             "observe_screen" -> handleObserveScreen(args)
@@ -118,31 +129,92 @@ class ShizukuDiveEngine(
         val setting = args["setting"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
         val value = args["value"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
 
+        // 1. Native Android Flashlight via CameraManager (0 ms, works reliably without Shizuku)
+        if (setting in setOf("flashlight", "torch", "фонарик")) {
+            return handleFlashlightControl(value)
+        }
+
+        // 2. Native Android AudioManager Volume (exact %, up/down/max/mute/unmute)
+        if (setting in setOf("volume", "media_volume", "громкость", "volume_up", "volume_down", "mute")) {
+            return handleVolumeControl(setting, value)
+        }
+
         val cmd = when (setting) {
-            "wifi", "wi-fi" -> when (value) {
+            "wifi", "wi-fi", "вайфай" -> when (value) {
                 "on", "enable", "true", "1" -> "svc wifi enable"
                 "off", "disable", "false", "0" -> "svc wifi disable"
                 else -> "am start -a android.settings.WIFI_SETTINGS"
             }
-            "bluetooth", "bt" -> when (value) {
-                "on", "enable", "true", "1" -> "cmd bluetooth_manager enable"
-                "off", "disable", "false", "0" -> "cmd bluetooth_manager disable"
+            "bluetooth", "bt", "блютуз" -> when (value) {
+                "on", "enable", "true", "1" -> "svc bluetooth enable 2>/dev/null || cmd bluetooth_manager enable"
+                "off", "disable", "false", "0" -> "svc bluetooth disable 2>/dev/null || cmd bluetooth_manager disable"
                 else -> "am start -a android.settings.BLUETOOTH_SETTINGS"
             }
-            "brightness" -> {
-                val pct = value.replace("%", "").toIntOrNull()?.coerceIn(5, 100) ?: 50
-                val raw = (pct * 255) / 100
-                "settings put system screen_brightness_mode 0 && settings put system screen_brightness $raw"
+            "mobile_data", "data", "интернет", "мобильный интернет" -> when (value) {
+                "on", "enable", "true", "1" -> "svc data enable"
+                "off", "disable", "false", "0" -> "svc data disable"
+                else -> "am start -a android.settings.DATA_ROAMING_SETTINGS"
             }
-            "dnd" -> when (value) {
-                "on", "enable", "true" -> "cmd notification set_dnd priority"
+            "airplane", "airplane_mode", "авиарежим" -> when (value) {
+                "on", "enable", "true", "1" -> "cmd connectivity airplane-mode enable"
+                "off", "disable", "false", "0" -> "cmd connectivity airplane-mode disable"
+                else -> "am start -a android.settings.AIRPLANE_MODE_SETTINGS"
+            }
+            "brightness", "яркость" -> {
+                if (value == "auto" || value == "auto_on") {
+                    "settings put system screen_brightness_mode 1"
+                } else {
+                    val currentRaw = shizukuBridge.runShell("settings get system screen_brightness", timeoutSeconds = 3L)
+                        .getOrNull()?.trim()?.toIntOrNull() ?: 128
+                    val currentPct = ((currentRaw.coerceIn(0, 255) * 100) / 255).coerceIn(5, 100)
+                    val targetPct = when (value) {
+                        "max", "full", "high" -> 100
+                        "min", "low" -> 8
+                        "up", "higher", "increase", "+" -> (currentPct + 22).coerceAtMost(100)
+                        "down", "lower", "decrease", "-" -> (currentPct - 22).coerceAtLeast(5)
+                        else -> value.replace("%", "").toIntOrNull()?.coerceIn(5, 100) ?: 60
+                    }
+                    val raw = ((targetPct * 255) / 100).coerceIn(1, 255)
+                    val floatVal = String.format(java.util.Locale.US, "%.2f", targetPct / 100f)
+                    "settings put system screen_brightness_mode 0 && settings put system screen_brightness $raw && (cmd display set-brightness $floatVal 2>/dev/null || true)"
+                }
+            }
+            "dnd", "не беспокоить" -> when (value) {
+                "on", "enable", "true", "1" -> "cmd notification set_dnd priority"
                 else -> "cmd notification set_dnd off"
             }
-            "notifications" -> "cmd statusbar expand-notifications"
-            "quick_settings" -> "cmd statusbar expand-settings"
-            "volume_up" -> "input keyevent 24"
-            "volume_down" -> "input keyevent 25"
-            "mute" -> "input keyevent 164"
+            "auto_rotate", "rotation", "автоповорот" -> when (value) {
+                "on", "enable", "true", "1" -> "settings put system accelerometer_rotation 1"
+                "off", "disable", "false", "0" -> "settings put system accelerometer_rotation 0"
+                else -> "settings put system accelerometer_rotation 1"
+            }
+            "dark_mode", "night_mode", "тёмная тема" -> when (value) {
+                "on", "enable", "true", "1", "yes" -> "cmd uimode night yes"
+                "off", "disable", "false", "0", "no" -> "cmd uimode night no"
+                else -> "cmd uimode night auto"
+            }
+            "battery_saver", "power_save", "энергосбережение" -> when (value) {
+                "on", "enable", "true", "1" -> "settings put global low_power 1"
+                else -> "settings put global low_power 0"
+            }
+            "location", "gps", "геолокация" -> when (value) {
+                "on", "enable", "true", "1" -> "settings put secure location_mode 3"
+                else -> "settings put secure location_mode 0"
+            }
+            "nfc" -> when (value) {
+                "on", "enable", "true", "1" -> "svc nfc enable"
+                else -> "svc nfc disable"
+            }
+            "notifications" -> if (value == "collapse" || value == "close" || value == "off") {
+                "cmd statusbar collapse"
+            } else {
+                "cmd statusbar expand-notifications"
+            }
+            "quick_settings" -> if (value == "collapse" || value == "close" || value == "off") {
+                "cmd statusbar collapse"
+            } else {
+                "cmd statusbar expand-settings"
+            }
             else -> null
         }
 
@@ -160,6 +232,106 @@ class ShizukuDiveEngine(
             },
             statusLabel = "$setting: $value"
         )
+    }
+
+    private fun handleFlashlightControl(value: String): DiveStepOutcome {
+        return runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val rearFlashId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                hasFlash && facing == CameraCharacteristics.LENS_FACING_BACK
+            } ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return errorOutcome("Фонарик не найден на устройстве")
+
+            val enable = when (value) {
+                "on", "enable", "true", "1" -> true
+                "off", "disable", "false", "0" -> false
+                else -> !torchEnabledState
+            }
+            cm.setTorchMode(rearFlashId, enable)
+            torchEnabledState = enable
+            val label = if (enable) "Фонарик включён" else "Фонарик выключен"
+            DiveStepOutcome(
+                toolResponse = buildJsonObject {
+                    put("ok", true)
+                    put("action", label)
+                    put("flashlight_on", enable)
+                },
+                statusLabel = label
+            )
+        }.getOrElse { err ->
+            errorOutcome("Не удалось переключить фонарик: ${err.message ?: err.javaClass.simpleName}")
+        }
+    }
+
+    private suspend fun handleVolumeControl(setting: String, value: String): DiveStepOutcome {
+        return runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val stream = AudioManager.STREAM_MUSIC
+            val maxVol = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+            val curVol = am.getStreamVolume(stream)
+            val step = (maxVol / 7).coerceAtLeast(1)
+
+            val label = when {
+                setting == "mute" || value == "mute" || value == "off" || value == "0" -> {
+                    am.setStreamVolume(stream, 0, AudioManager.FLAG_SHOW_UI)
+                    "Звук выключен"
+                }
+                value == "unmute" || value == "on" -> {
+                    val next = if (curVol == 0) (maxVol / 2).coerceAtLeast(1) else curVol
+                    am.setStreamVolume(stream, next, AudioManager.FLAG_SHOW_UI)
+                    "Звук включён"
+                }
+                setting == "volume_up" || value in setOf("up", "higher", "increase", "+") -> {
+                    val next = (curVol + step).coerceAtMost(maxVol)
+                    am.setStreamVolume(stream, next, AudioManager.FLAG_SHOW_UI)
+                    "Громкость ${(next * 100) / maxVol}%"
+                }
+                setting == "volume_down" || value in setOf("down", "lower", "decrease", "-") -> {
+                    val next = (curVol - step).coerceAtLeast(0)
+                    am.setStreamVolume(stream, next, AudioManager.FLAG_SHOW_UI)
+                    "Громкость ${(next * 100) / maxVol}%"
+                }
+                value in setOf("max", "full", "100") -> {
+                    am.setStreamVolume(stream, maxVol, AudioManager.FLAG_SHOW_UI)
+                    "Громкость 100%"
+                }
+                else -> {
+                    val pct = value.replace("%", "").toIntOrNull()?.coerceIn(0, 100)
+                    if (pct != null) {
+                        val target = ((pct * maxVol) / 100f).toInt().coerceIn(0, maxVol)
+                        am.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI)
+                        "Громкость $pct%"
+                    } else {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                        "Громкость изменена"
+                    }
+                }
+            }
+            val finalVol = am.getStreamVolume(stream)
+            DiveStepOutcome(
+                toolResponse = buildJsonObject {
+                    put("ok", true)
+                    put("action", label)
+                    put("volume_percent", (finalVol * 100) / maxVol)
+                },
+                statusLabel = label
+            )
+        }.getOrElse {
+            // Fallback via Shizuku keyevent
+            val code = if (setting == "volume_down" || value == "down") 25 else if (setting == "mute") 164 else 24
+            val res = shizukuBridge.runShell("input keyevent $code", timeoutSeconds = 4L)
+            DiveStepOutcome(
+                toolResponse = buildJsonObject {
+                    put("ok", res.isSuccess)
+                    put("action", "$setting=$value")
+                },
+                statusLabel = "Громкость"
+            )
+        }
     }
 
     private suspend fun handlePressKey(args: JsonObject): DiveStepOutcome {
@@ -195,6 +367,106 @@ class ShizukuDiveEngine(
         shizukuBridge.runShell("input swipe $x1 $y1 $x2 $y2 260", timeoutSeconds = 5L)
         delay(350)
         return verifiedScreenOutcome("Прокрутка $dir")
+    }
+
+    private suspend fun handleTapPoint(args: JsonObject): DiveStepOutcome {
+        val nx = args["x"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000)
+            ?: return errorOutcome("Не указана координата x (0..1000)")
+        val ny = args["y"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000)
+            ?: return errorOutcome("Не указана координата y (0..1000)")
+        val longPress = args["long_press"]?.jsonPrimitive?.booleanOrNull == true
+        val doubleTap = args["double_tap"]?.jsonPrimitive?.booleanOrNull == true
+        val durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 700).coerceIn(300, 2500)
+
+        val (w, h) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
+        val px = ((nx / 1000f) * w).toInt().coerceIn(1, w - 1)
+        val py = ((ny / 1000f) * h).toInt().coerceIn(1, h - 1)
+
+        val res = when {
+            longPress -> {
+                AiCursorController.showHold(px.toFloat(), py.toFloat(), durationMs.toLong())
+                shizukuBridge.runShell("input swipe $px $py $px $py $durationMs", timeoutSeconds = 6L)
+            }
+            doubleTap -> {
+                AiCursorController.showTap(px.toFloat(), py.toFloat())
+                shizukuBridge.runShell("input tap $px $py && sleep 0.09 && input tap $px $py", timeoutSeconds = 5L)
+            }
+            else -> {
+                AiCursorController.showTap(px.toFloat(), py.toFloat())
+                shizukuBridge.runShell("input tap $px $py", timeoutSeconds = 4L)
+            }
+        }
+        delay(280)
+        val kind = when {
+            longPress -> "Удержание ($nx, $ny)"
+            doubleTap -> "Двойной тап ($nx, $ny)"
+            else -> "Нажатие ($nx, $ny)"
+        }
+        return verifiedScreenOutcome(kind, shellOk = res.isSuccess)
+    }
+
+    private suspend fun handleSwipeGesture(args: JsonObject): DiveStepOutcome {
+        val sx = args["start_x"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000)
+            ?: return errorOutcome("Не указана start_x (0..1000)")
+        val sy = args["start_y"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000)
+            ?: return errorOutcome("Не указана start_y (0..1000)")
+        val ex = args["end_x"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000)
+            ?: return errorOutcome("Не указана end_x (0..1000)")
+        val ey = args["end_y"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000)
+            ?: return errorOutcome("Не указана end_y (0..1000)")
+        val durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 280).coerceIn(80, 2500)
+
+        val (w, h) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
+        val x1 = ((sx / 1000f) * w).toInt().coerceIn(1, w - 1)
+        val y1 = ((sy / 1000f) * h).toInt().coerceIn(1, h - 1)
+        val x2 = ((ex / 1000f) * w).toInt().coerceIn(1, w - 1)
+        val y2 = ((ey / 1000f) * h).toInt().coerceIn(1, h - 1)
+
+        AiCursorController.showSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat())
+        val res = shizukuBridge.runShell("input swipe $x1 $y1 $x2 $y2 $durationMs", timeoutSeconds = 6L)
+        delay(300)
+        return verifiedScreenOutcome("Свайп ($sx,$sy -> $ex,$ey)", shellOk = res.isSuccess)
+    }
+
+    private suspend fun handleDragPath(args: JsonObject): DiveStepOutcome {
+        val arr = args["points"] as? JsonArray ?: return errorOutcome("Не указан массив points")
+        if (arr.size < 2) return errorOutcome("Нужно минимум 2 точки в points")
+        val durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 650).coerceIn(200, 3000)
+        val (w, h) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
+
+        val pixelPoints = arr.take(12).mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val nx = obj["x"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000) ?: return@mapNotNull null
+            val ny = obj["y"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 1000) ?: return@mapNotNull null
+            val px = ((nx / 1000f) * w).toInt().coerceIn(1, w - 1)
+            val py = ((ny / 1000f) * h).toInt().coerceIn(1, h - 1)
+            px to py
+        }
+        if (pixelPoints.size < 2) return errorOutcome("Некорректные точки в points")
+
+        AiCursorController.showPath(
+            pixelPoints.map { (x, y) -> Offset(x.toFloat(), y.toFloat()) },
+            durationMs = durationMs.toLong()
+        )
+
+        val stepSec = String.format(
+            java.util.Locale.US,
+            "%.3f",
+            (durationMs.toFloat() / (pixelPoints.size - 1).coerceAtLeast(1) / 1000f).coerceIn(0.03f, 0.6f)
+        )
+        val cmd = buildString {
+            val first = pixelPoints.first()
+            append("input touchscreen motionevent DOWN ${first.first} ${first.second}")
+            for (i in 1 until pixelPoints.size) {
+                val pt = pixelPoints[i]
+                append(" && sleep $stepSec && input touchscreen motionevent MOVE ${pt.first} ${pt.second}")
+            }
+            val last = pixelPoints.last()
+            append(" && input touchscreen motionevent UP ${last.first} ${last.second}")
+        }
+        val res = shizukuBridge.runShell(cmd, timeoutSeconds = 8L)
+        delay(300)
+        return verifiedScreenOutcome("Жест по ${pixelPoints.size} точкам", shellOk = res.isSuccess)
     }
 
     private suspend fun handleTypeText(args: JsonObject): DiveStepOutcome {
