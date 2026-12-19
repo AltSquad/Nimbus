@@ -317,7 +317,9 @@ internal object GeminiFrameParser {
                 .trim()
         }
 
-        val rawCanvasArtifact = if (approvalCommand != null) {
+        val hasImmersiveMarker = IMMERSIVE_TAG_REGEX.containsMatchIn(rawText) ||
+            IMMERSIVE_CHIP_REGEX.containsMatchIn(rawText)
+        val rawCanvasArtifact = if (approvalCommand != null || ((videos.isNotEmpty() || images.isNotEmpty()) && !hasImmersiveMarker)) {
             null
         } else {
             extractCanvasArtifact(
@@ -329,8 +331,6 @@ internal object GeminiFrameParser {
                 thoughts = thoughts
             )
         }
-        val hasImmersiveMarker = IMMERSIVE_TAG_REGEX.containsMatchIn(rawText) ||
-            IMMERSIVE_CHIP_REGEX.containsMatchIn(rawText)
         val scriptLangs = setOf("python", "py", "bash", "sh", "shell", "zsh")
         val isExecutedScriptArtifact = rawCanvasArtifact != null &&
             !hasImmersiveMarker &&
@@ -642,10 +642,20 @@ internal object GeminiFrameParser {
             isRunning: Boolean = false,
             details: String? = null
         ) {
+            val rawUrlTrim = url?.trim().orEmpty()
+            val isInternalMediaUrl = rawUrlTrim.contains("googleusercontent.com", ignoreCase = true) ||
+                rawUrlTrim.contains("usercontent.google.com", ignoreCase = true) ||
+                rawUrlTrim.contains("generated_music_content", ignoreCase = true) ||
+                rawUrlTrim.contains("generated_video_content", ignoreCase = true)
+            if (isInternalMediaUrl) return
             val cleanTitle = title.trim()
-            val cleanUrl = url?.trim()?.takeIf {
-                (it.startsWith("https://") || it.startsWith("http://")) &&
-                    !it.contains("googleusercontent.com", ignoreCase = true) && !it.contains("usercontent.google.com", ignoreCase = true)
+            if (cleanTitle.contains("googleusercontent.com", ignoreCase = true) ||
+                cleanTitle.contains("usercontent.google.com", ignoreCase = true) ||
+                cleanTitle.contains("generated_music_content", ignoreCase = true) ||
+                cleanTitle.contains("generated_video_content", ignoreCase = true)
+            ) return
+            val cleanUrl = rawUrlTrim.takeIf {
+                it.startsWith("https://") || it.startsWith("http://")
             }
             if (cleanTitle.isEmpty() && cleanUrl == null) return
             val key = "${cleanTitle.lowercase()}|${cleanUrl.orEmpty()}|${subagentId.orEmpty()}"
@@ -1566,6 +1576,16 @@ internal object GeminiFrameParser {
     ): CanvasArtifact? {
         when (element) {
             is JsonArray -> {
+                val isInternalModelNode = element.any { child ->
+                    val s = (child as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    s.startsWith("bard/llm/", ignoreCase = true) ||
+                        s.contains("lyria_", ignoreCase = true) ||
+                        s.contains("veo_", ignoreCase = true) ||
+                        s.contains("imagen_", ignoreCase = true) ||
+                        s.contains("generated_music_content", ignoreCase = true) ||
+                        s.contains("generated_video_content", ignoreCase = true)
+                }
+                if (isInternalModelNode) return null
                 val arrayHasImmersiveHint = allowMarkdownDocument || hasImmersiveNodeMarker(element)
                 var bestCode: String? = null
                 var candidateTitle: String? = null
@@ -1599,6 +1619,11 @@ internal object GeminiFrameParser {
                     val cleanCode = stripOuterCodeFences(bestCode)
                     val lang = normalizeLanguage(candidateLang ?: fenceLang.orEmpty(), cleanCode)
                     val title = candidateTitle ?: inferCanvasTitle(cleanCode, lang)
+                    if (title.startsWith("bard/", ignoreCase = true) ||
+                        title.contains("lyria_", ignoreCase = true) ||
+                        title.contains("veo_", ignoreCase = true) ||
+                        title.contains("imagen_", ignoreCase = true)
+                    ) return null
                     return CanvasArtifact(
                         title = title,
                         language = lang,
@@ -1624,7 +1649,9 @@ internal object GeminiFrameParser {
                             lowerKey.contains("artifact") ||
                             lowerKey.contains("document")
                     }
-                for (child in element.values) {
+                val ignoredRichKeys = setOf("7", "56", "58", "60", "62")
+                for ((k, child) in element) {
+                    if (k in ignoredRichKeys) continue
                     val nested = findImmersiveArtifactInJson(
                         element = child,
                         excludedTexts = excludedTexts,
