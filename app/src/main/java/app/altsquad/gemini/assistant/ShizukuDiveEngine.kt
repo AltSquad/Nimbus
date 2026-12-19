@@ -10,7 +10,9 @@ import app.altsquad.gemini.network.GeminiDecisionClient
 import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.shizuku.ShizukuStatus
 import app.altsquad.gemini.shizuku.UiNode
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -81,6 +83,13 @@ class ShizukuDiveEngine(
             "tap_target" -> handleTapTarget(args)
             "batch_actions" -> handleBatchActions(args)
             "observe_screen" -> handleObserveScreen(args)
+            "finish_task" -> DiveStepOutcome(
+                toolResponse = buildJsonObject {
+                    put("ok", true)
+                    put("finished", true)
+                },
+                statusLabel = "Готово"
+            )
             "run_shell" -> handleRunShell(args)
             else -> DiveStepOutcome(
                 toolResponse = buildJsonObject {
@@ -597,6 +606,7 @@ class ShizukuDiveEngine(
             }
         }
 
+        currentCoroutineContext().ensureActive()
         // 3. Tier 2: Crisp 720px Set-of-Mark + Gemini Decision 2 WITH full conversation & action context
         var shouldTryVisualGrid = nodes.isEmpty()
         var tier2SomBytes: ByteArray? = null
@@ -639,6 +649,7 @@ class ShizukuDiveEngine(
             }
         }
 
+        currentCoroutineContext().ensureActive()
         // 4. Tier 3: 2-stage coarse-to-fine Decision 2 Visual Grid (4x4 -> crop -> 3x3) for icons, games, maps, WebView
         if (shouldTryVisualGrid && apiKey.isNotEmpty() && target.isNotEmpty()) {
             val gridOutcome = executeTwoStageDecisionGridTap(apiKey, target, ctxSummary)
@@ -663,10 +674,11 @@ class ShizukuDiveEngine(
         if (steps.isEmpty()) return errorOutcome("Пустой список шагов")
         val summaries = mutableListOf<String>()
         var allOk = true
-        for (el in steps.take(5)) {
+        for (el in steps.take(8)) {
+            currentCoroutineContext().ensureActive()
             val stepObj = el as? JsonObject ?: continue
             val toolName = stepObj["tool"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            if (toolName.isEmpty() || toolName == "batch_actions") continue
+            if (toolName.isEmpty() || toolName == "batch_actions" || toolName == "finish_task") continue
             val stepArgs = stepObj["args"] as? JsonObject ?: buildJsonObject {}
             val outcome = executeToolCall(toolName, stepArgs)
             summaries.add("$toolName: ${outcome.statusLabel.ifEmpty { "ok" }}")
@@ -677,7 +689,7 @@ class ShizukuDiveEngine(
                 if (needsConfirm) return outcome
                 break
             }
-            delay(140)
+            delay(if (toolName == "open_app") 380L else 120L)
         }
         return verifiedScreenOutcome(
             actionSummary = "Цепочка (${summaries.size}): ${summaries.joinToString(" -> ").take(120)}",
