@@ -2216,11 +2216,12 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val stateIsTaskMode = _uiState.value.isTaskMode
         val isTemp = if (stateIsTaskMode) false else _uiState.value.isTemporaryChat
 
-        val activeFeatureMode = stateSnapshot.selectedToolMode
-        val resolvedToolOptionLabels = buildList {
+        val curState = _uiState.value
+        val activeFeatureMode = curState.selectedToolMode
+        val resolvedToolOptionLabels = buildList<String> {
             if (activeFeatureMode != null) {
-                val groups = stateSnapshot.toolOptionGroups[activeFeatureMode].orEmpty()
-                val chosenMap = stateSnapshot.selectedToolOptions[activeFeatureMode].orEmpty()
+                val groups = curState.toolOptionGroups[activeFeatureMode].orEmpty()
+                val chosenMap = curState.selectedToolOptions[activeFeatureMode].orEmpty()
                 for (g in groups) {
                     val chosenId = chosenMap[g.groupId]
                     val opt = g.options.firstOrNull { it.id == chosenId }
@@ -2230,7 +2231,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 if (activeFeatureMode == 14 || activeFeatureMode == 11) {
-                    val matchedStyles = stateSnapshot.imageStyles.filter { st ->
+                    val matchedStyles = curState.imageStyles.filter { st ->
                         prompt.contains("@${st.handle}", ignoreCase = true)
                     }
                     matchedStyles.take(2).forEach { add(it.name) }
