@@ -88,6 +88,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DashboardCustomize
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.School
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import app.altsquad.gemini.network.ImageStyleItem
+import app.altsquad.gemini.network.ToolOptionGroup
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.AutoStories
@@ -189,7 +198,7 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
         title = "Создавайте изображения",
         shortTitle = "Изображения",
         subtitle = "Генерируйте и редактируйте изображения",
-        icon = Icons.Outlined.AutoAwesome
+        icon = Icons.Outlined.Image
     ),
     ComposerToolOption(
         code = 11,
@@ -210,14 +219,14 @@ private val COMPOSER_TOOL_OPTIONS = listOf(
         title = "Canvas",
         shortTitle = "Canvas",
         subtitle = "Пишите код или текст и создавайте презентации",
-        icon = Icons.Outlined.LibraryAdd
+        icon = Icons.Outlined.DashboardCustomize
     ),
     ComposerToolOption(
         code = 24,
         title = "Обучение",
         shortTitle = "Обучение",
         subtitle = "Получайте пошаговые инструкции",
-        icon = Icons.Outlined.AutoStories
+        icon = Icons.Outlined.School
     ),
     ComposerToolOption(
         code = 1,
@@ -260,6 +269,12 @@ fun GeminiComposer(
     isGuestMode: Boolean = false,
     selectedToolMode: Int?,
     onSelectToolMode: (Int?) -> Unit,
+    activeToolOptionGroups: List<ToolOptionGroup> = emptyList(),
+    selectedToolSubOptions: Map<Int, Int> = emptyMap(),
+    onSelectToolSubOption: (groupId: Int, optionId: Int) -> Unit = { _, _ -> },
+    imageStyles: List<ImageStyleItem> = emptyList(),
+    isLoadingImageStyles: Boolean = false,
+    imageLoader: ImageLoader? = null,
     isStreaming: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -401,6 +416,7 @@ fun GeminiComposer(
     val activeTool = remember(selectedToolMode) {
         COMPOSER_TOOL_OPTIONS.firstOrNull { it.code == selectedToolMode }
     }
+    var showImageStyles by remember(selectedToolMode) { mutableStateOf(false) }
 
     val actionMode = if (isStreaming) ComposerActionMode.STOP else ComposerActionMode.SEND
     val actionEnabled = isStreaming || canSend
@@ -610,6 +626,251 @@ fun GeminiComposer(
         }
 
 
+
+        val showToolOptionsBar = !isGuestMode && selectedToolMode != null &&
+            (activeToolOptionGroups.isNotEmpty() || selectedToolMode == 14)
+        AnimatedVisibility(
+            visible = showToolOptionsBar,
+            enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+            exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items(activeToolOptionGroups, key = { it.groupId }) { group ->
+                        var expanded by remember(group.groupId) { mutableStateOf(false) }
+                        val selectedId = selectedToolSubOptions[group.groupId]
+                        val currentOpt = group.options.firstOrNull { it.id == selectedId }
+                            ?: group.options.firstOrNull { it.isDefault }
+                            ?: group.options.firstOrNull()
+                        Box {
+                            Surface(
+                                onClick = {
+                                    NimbusHaptics.tick(context)
+                                    expanded = true
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = currentOpt?.label ?: group.label,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = group.label,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = expanded,
+                                onDismissRequest = { expanded = false },
+                                shape = RoundedCornerShape(18.dp),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                            ) {
+                                group.options.forEach { opt ->
+                                    val isChosen = opt.id == currentOpt?.id
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = opt.label,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = if (isChosen) FontWeight.SemiBold else FontWeight.Normal
+                                                ),
+                                                color = if (isChosen) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                        },
+                                        trailingIcon = if (isChosen) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else null,
+                                        onClick = {
+                                            NimbusHaptics.tick(context)
+                                            onSelectToolSubOption(group.groupId, opt.id)
+                                            expanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (selectedToolMode == 14) {
+                        item(key = "image_styles_toggle") {
+                            Surface(
+                                onClick = {
+                                    NimbusHaptics.tick(context)
+                                    showImageStyles = !showImageStyles
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (showImageStyles) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                contentColor = if (showImageStyles) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Palette,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = if (imageStyles.isNotEmpty()) "Стили (${imageStyles.size})" else "Стили",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = selectedToolMode == 14 && showImageStyles,
+                    enter = fadeIn(expressiveEffectsSpring()) + expandVertically(),
+                    exit = fadeOut(expressiveEffectsSpring()) + shrinkVertically()
+                ) {
+                    if (isLoadingImageStyles && imageStyles.isEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    } else if (imageStyles.isNotEmpty()) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(imageStyles, key = { it.id }) { style ->
+                                val mentionToken = "@${style.handle}"
+                                val isApplied = text.contains(mentionToken, ignoreCase = true)
+                                Surface(
+                                    onClick = {
+                                        NimbusHaptics.tick(context)
+                                        val nextText = if (isApplied) {
+                                            text.replace(Regex("(?i)${Regex.escape(mentionToken)}\\s*"), "").trimStart()
+                                        } else {
+                                            val prefix = if (text.isBlank()) "" else if (text.endsWith(" ")) text else "$text "
+                                            "$prefix$mentionToken "
+                                        }
+                                        onTextChange(nextText)
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isApplied) {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    border = if (isApplied) {
+                                        androidx.compose.foundation.BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                                    } else null,
+                                    modifier = Modifier.width(82.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(5.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(58.dp)
+                                                .clip(RoundedCornerShape(11.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (!style.previewUrl.isNullOrBlank()) {
+                                                if (imageLoader != null) {
+                                                    AsyncImage(
+                                                        model = style.previewUrl,
+                                                        imageLoader = imageLoader,
+                                                        contentDescription = style.name,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else {
+                                                    AsyncImage(
+                                                        model = style.previewUrl,
+                                                        contentDescription = style.name,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                }
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Palette,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = style.name,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (isApplied) FontWeight.SemiBold else FontWeight.Medium
+                                            ),
+                                            color = if (isApplied) {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         AnimatedVisibility(
             visible = editingOriginalText != null,

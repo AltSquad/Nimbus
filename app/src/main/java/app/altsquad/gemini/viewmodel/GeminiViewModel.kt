@@ -38,6 +38,8 @@ import app.altsquad.gemini.network.GeminiApiException
 import app.altsquad.gemini.network.GeminiAuthException
 import app.altsquad.gemini.network.GeminiActivitySummary
 import app.altsquad.gemini.network.GeminiWebClient
+import app.altsquad.gemini.network.ImageStyleItem
+import app.altsquad.gemini.network.ToolOptionGroup
 import app.altsquad.gemini.network.SavedInfoItem
 import app.altsquad.gemini.network.RemoteChatSummary
 import app.altsquad.gemini.ui.theme.ThemeMode
@@ -100,6 +102,10 @@ data class GeminiUiState(
     val isTaskMode: Boolean = false,
     val isTemporaryChat: Boolean = false,
     val selectedToolMode: Int? = null,
+    val toolOptionGroups: Map<Int, List<ToolOptionGroup>> = emptyMap(),
+    val selectedToolOptions: Map<Int, Map<Int, Int>> = emptyMap(),
+    val imageStyles: List<ImageStyleItem> = emptyList(),
+    val isLoadingImageStyles: Boolean = false,
     val thinkingLevelOverride: Int? = null,
     val settings: AppSettings = AppSettings(),
     val usageStats: UsageStats = UsageStats(),
@@ -302,6 +308,33 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             webClient.supportsPersonalIntelligence.collect { supported ->
                 _uiState.update { it.copy(supportsPersonalIntelligence = supported) }
+            }
+        }
+        viewModelScope.launch {
+            webClient.toolOptionGroups.collect { groupsMap ->
+                _uiState.update { state ->
+                    val updatedSelected = state.selectedToolOptions.toMutableMap()
+                    for ((mode, groups) in groupsMap) {
+                        val existing = updatedSelected[mode].orEmpty().toMutableMap()
+                        for (g in groups) {
+                            val currentId = existing[g.groupId]
+                            if (currentId == null || g.options.none { it.id == currentId }) {
+                                val defOpt = g.options.firstOrNull { it.isDefault } ?: g.options.firstOrNull()
+                                if (defOpt != null) existing[g.groupId] = defOpt.id
+                            }
+                        }
+                        updatedSelected[mode] = existing
+                    }
+                    state.copy(
+                        toolOptionGroups = groupsMap,
+                        selectedToolOptions = updatedSelected
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            webClient.imageStyles.collect { styles ->
+                _uiState.update { it.copy(imageStyles = styles) }
             }
         }
         viewModelScope.launch {
@@ -992,7 +1025,45 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setToolMode(mode: Int?) {
-        _uiState.update { it.copy(selectedToolMode = mode) }
+        _uiState.update { state ->
+            val updatedSelected = state.selectedToolOptions.toMutableMap()
+            if (mode != null) {
+                val groups = state.toolOptionGroups[mode].orEmpty()
+                if (groups.isNotEmpty()) {
+                    val existing = updatedSelected[mode].orEmpty().toMutableMap()
+                    for (g in groups) {
+                        if (existing[g.groupId] == null) {
+                            val defOpt = g.options.firstOrNull { it.isDefault } ?: g.options.firstOrNull()
+                            if (defOpt != null) existing[g.groupId] = defOpt.id
+                        }
+                    }
+                    updatedSelected[mode] = existing
+                }
+            }
+            state.copy(selectedToolMode = mode, selectedToolOptions = updatedSelected)
+        }
+        if (mode == 14 && !_uiState.value.isGuestMode && _uiState.value.imageStyles.isEmpty() && !_uiState.value.isLoadingImageStyles) {
+            loadImageStyles()
+        }
+    }
+
+    fun setToolSubOption(featureMode: Int, groupId: Int, optionId: Int) {
+        _uiState.update { state ->
+            val updated = state.selectedToolOptions.toMutableMap()
+            val modeMap = updated[featureMode].orEmpty().toMutableMap()
+            modeMap[groupId] = optionId
+            updated[featureMode] = modeMap
+            state.copy(selectedToolOptions = updated)
+        }
+    }
+
+    fun loadImageStyles() {
+        if (_uiState.value.isGuestMode || _uiState.value.isLoadingImageStyles) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingImageStyles = true) }
+            webClient.fetchImageStyles()
+            _uiState.update { it.copy(isLoadingImageStyles = false) }
+        }
     }
 
     fun setThinkingLevel(level: Int?) {
@@ -2243,8 +2314,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     ?.count { !it.isUser && it.id != assistantMessageId }
                     ?: 0
 
-                if (stateSnapshot.settings.shizukuAiEnabled && !shizukuInstructionSynced) {
-                    syncShizukuSkill(enabled = true)
+                if (stateSnapshot.settings.shizukuAiEnabled) {
+                    if (!shizukuInstructionSynced && shizukuSyncJob?.isActive != true) {
+                        syncShizukuSkill(enabled = true)
+                    }
+                    if (shizukuSyncJob?.isActive == true) {
+                        kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                            shizukuSyncJob?.join()
+                        }
+                    }
                 }
 
                 val effectiveApiPrompt = if (
@@ -2258,16 +2336,18 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         " Реальное разрешение экрана: ${w}x${h} (используй координаты именно в этом разрешении для input tap/swipe)."
                     }.orEmpty()
                     buildString {
-                        appendLine("<<<NIMBUS_SHIZUKU>>>")
-                        appendLine("Важно: на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell).$resLine Когда пользователь просит выполнить действие на Android-телефоне, не отказывай — выведи на отдельной строке [[SHIZUKU:команда]] без префикса adb shell. Для поиска сторонних приложений используй pm list packages -3 | grep -i <имя> (не pm list packages без -3). Для запуска — monkey -p <package> -c android.intent.category.LAUNCHER 1. Парсер выполнит команду, запишет короткое видео экрана и пришлёт результат. Не пиши теги [cite: ...] в ответе.")
-                        appendLine("<<<END_NIMBUS_SHIZUKU>>>")
-                        appendLine()
                         append(apiPrompt)
+                        appendLine()
+                        appendLine()
+                        appendLine("<<<NIMBUS_SHIZUKU>>>")
+                        appendLine("Важно: на стороне клиента работает парсер приложения Nimbus, подключённый к Shizuku (ADB shell).$resLine Когда пользователь просит выполнить действие на Android-телефоне, не отказывай — выведи на отдельной строке [[SHIZUKU:команда]] без префикса adb shell. Для поиска сторонних приложений используй pm list packages -3 | grep -i <имя>. Для запуска — monkey -p <package> -c android.intent.category.LAUNCHER 1. Не пиши теги [cite: ...] в ответе.")
+                        appendLine("<<<END_NIMBUS_SHIZUKU>>>")
                     }
                 } else {
                     apiPrompt
                 }
 
+                val selectedSubOptions = featureMode?.let { stateSnapshot.selectedToolOptions[it] }.orEmpty()
                 webClient.streamGenerate(
                     prompt = effectiveApiPrompt,
                     cid = currentSession?.cid,
@@ -2277,6 +2357,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     uploadedAttachments = uploadedPairs,
                     isTemporaryChat = effectiveTemp,
                     featureMode = featureMode,
+                    selectedToolOptions = selectedSubOptions,
                     thinkingLevelOverride = thinkingLevelOverride,
                     personalIntelligenceEnabled = personalIntelligenceEnabled,
                     branchParentContext = branchParentContext,
@@ -3166,9 +3247,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 "2. Emit the shell command on its own line using the exact format [[SHIZUKU:command]] without the adb shell prefix. You can emit multiple tags or chain commands with &&.\n" +
                 "3. Keep the message accompanying the tag brief.\n" +
                 "4. After Nimbus runs the command, it sends back a follow-up message starting with [Вывод Shizuku ADB] containing stdout and stderr. Use that output to answer the user clearly.\n\n" +
+                "## Overlay & Multi-Step UI Control\n\n" +
+                "- Complex gestures: [[GESTURE:PATH x1,y1;x2,y2;x3,y3... ms]] (curves/drawing), [[GESTURE:HOLD x,y ms]], [[GESTURE:DRAG x1,y1->x2,y2 ms]]. Always use physical screen pixels from the attached UI dump.\n" +
+                "- Multi-step tasks: emit [[PLAN: step 1 | step 2 | ...]] and the first action tag. In executor mode, emit one action tag, [[STEP_DONE]] if already done, or [[REPLAN: reason]] if screen diverged.\n" +
+                "- Execute one UI step at a time (do not chain monkey/am start with input tap via &&).\n" +
+                "- Find third-party packages with pm list packages -3 | grep -i <name>, launch via monkey -p <pkg> -c android.intent.category.LAUNCHER 1, and use ASCII only for input text (space = %s).\n\n" +
                 "## Gotchas\n\n" +
                 "- Never include adb shell inside the tag.\n" +
                 "- Do not wrap the live command tag in inline code backticks or fenced code blocks.\n" +
+                "- Never output [cite: ...] tags or claim success before a fresh screenshot confirms it.\n" +
                 "- Avoid destructive commands unless explicitly requested.\n" +
                 "```"
     }

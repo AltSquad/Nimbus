@@ -162,6 +162,7 @@ class MainActivity : ComponentActivity() {
                                     onSetTaskMode = viewModel::setTaskMode,
                                     onToggleTemporaryChat = viewModel::toggleTemporaryChat,
                                     onSetToolMode = viewModel::setToolMode,
+                                    onSelectToolSubOption = viewModel::setToolSubOption,
                                     onSetThinkingLevel = viewModel::setThinkingLevel,
                                     onAddAttachments = viewModel::addAttachments,
                                     onRemoveAttachment = viewModel::removeAttachment,
