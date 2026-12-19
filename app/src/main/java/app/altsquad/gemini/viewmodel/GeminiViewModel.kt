@@ -1837,9 +1837,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectModel(model: DiscoveredModel) {
         val updatedSettings = _uiState.value.settings.copy(selectedModelId = model.id)
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val supportedCodes = model.supportedThinkingLevels.map { it.code }.toSet()
+            val keptThinking = state.thinkingLevelOverride?.takeIf {
+                supportedCodes.isEmpty() || it in supportedCodes
+            }
+            state.copy(
                 selectedModel = model,
+                thinkingLevelOverride = keptThinking,
                 settings = updatedSettings
             )
         }

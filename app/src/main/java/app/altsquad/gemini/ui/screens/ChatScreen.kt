@@ -316,18 +316,24 @@ private fun stripGeminiPrefix(raw: String?): String {
     return stripped.ifEmpty { trimmed }
 }
 
-private fun nextThinkingLevel(current: Int?): Int? = when (current) {
-    null -> 1
-    1 -> 4
-    4 -> 2
-    else -> null
+private fun nextThinkingLevel(current: Int?, model: DiscoveredModel?): Int? {
+    val codes = model?.supportedThinkingLevels?.map { it.code }.orEmpty().ifEmpty { listOf(0, 1, 4, 2) }
+    val cycle: List<Int?> = listOf(null) + codes
+    val idx = cycle.indexOf(current)
+    return cycle[(idx + 1) % cycle.size]
 }
 
-private fun thinkingLevelLabel(level: Int?): String = when (level) {
-    1 -> "Низкий"
-    4 -> "Средний"
-    2 -> "Высокий"
-    else -> "Авто"
+private fun thinkingLevelLabel(level: Int?, model: DiscoveredModel?): String {
+    if (level == null) return "Авто"
+    model?.supportedThinkingLevels?.firstOrNull { it.code == level }?.let { return it.label }
+    return when (level) {
+        0 -> "Без раздумий"
+        3 -> "Минимальный"
+        1 -> "Низкий"
+        4 -> "Средний"
+        2 -> "Высокий"
+        else -> "Авто"
+    }
 }
 
 private fun activeToolLabel(toolCode: Int?): String? = when (toolCode) {
@@ -1462,11 +1468,11 @@ fun ChatScreen(
                                             thinkingLevel = uiState.thinkingLevelOverride,
                                             onClick = {
                                                 NimbusHaptics.tick(context)
-                                                val next = nextThinkingLevel(uiState.thinkingLevelOverride)
+                                                val next = nextThinkingLevel(uiState.thinkingLevelOverride, uiState.selectedModel)
                                                 onSetThinkingLevel(next)
                                                 scope.launch {
                                                     snackbarHostState.currentSnackbarData?.dismiss()
-                                                    snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next)}")
+                                                    snackbarHostState.showSnackbar("Рассуждения: ${thinkingLevelLabel(next, uiState.selectedModel)}")
                                                 }
                                             }
                                         )
@@ -2247,10 +2253,12 @@ private fun ThinkingSpeedometerButton(
     modifier: Modifier = Modifier
 ) {
     val targetAngle = when (thinkingLevel) {
-        1 -> -60f
+        0 -> -84f
+        3 -> -68f
+        1 -> -45f
         4 -> 0f
-        2 -> 60f
-        else -> -30f
+        2 -> 65f
+        else -> -25f
     }
     val animatedAngle by animateFloatAsState(
         targetValue = targetAngle,
@@ -2283,10 +2291,12 @@ private fun ThinkingSpeedometerButton(
                 style = Stroke(width = stroke, cap = StrokeCap.Round)
             )
             val activeSweep = when (thinkingLevel) {
-                1 -> 45f
-                4 -> 90f
+                0 -> 14f
+                3 -> 30f
+                1 -> 55f
+                4 -> 105f
                 2 -> 180f
-                else -> 65f
+                else -> 72f
             }
             drawArc(
                 color = accentColor,

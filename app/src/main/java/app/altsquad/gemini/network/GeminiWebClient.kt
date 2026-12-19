@@ -680,14 +680,20 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     val id = known?.id ?: buildModelId(displayName, hash)
                     val tierCode = known?.tierCode ?: 1
                     val shortName = cleanModelTitle(known?.shortName ?: displayName)
-                    val thinkingLevel = known?.thinkingLevel
+                    val serverThinking = extractServerThinkingConfig(row)
+                    val thinkingLevel = serverThinking.defaultLevel
+                        ?: known?.thinkingLevel
                         ?: if (modelNumber == 3 || displayName.contains("pro", ignoreCase = true) ||
-                            displayName.contains("think", ignoreCase = true)
+                            displayName.contains("think", ignoreCase = true) ||
+                            displayName.contains("neon", ignoreCase = true)
                         ) {
                             1
                         } else {
                             null
                         }
+                    val supportedLevels = serverThinking.options.ifEmpty {
+                        defaultThinkingOptionsForModel(displayName, modelNumber)
+                    }
 
                     parsed.add(
                         DiscoveredModel(
@@ -698,7 +704,8 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                             modelNumber = modelNumber,
                             tierCode = tierCode,
                             thinkingLevel = thinkingLevel,
-                            shortName = shortName
+                            shortName = shortName,
+                            supportedThinkingLevels = supportedLevels
                         )
                     )
                 }
@@ -717,6 +724,128 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
 
             _availableModels.value
         }
+    }
+
+    private data class ServerThinkingConfig(
+        val defaultLevel: Int?,
+        val options: List<ThinkingLevelOption>
+    )
+
+    private fun thinkingCodeToLabel(code: Int): String = when (code) {
+        0 -> "Без раздумий"
+        1 -> "Низкий"
+        3 -> "Минимальный"
+        4 -> "Средний"
+        2 -> "Высокий"
+        else -> "Уровень $code"
+    }
+
+    private fun defaultThinkingOptionsForModel(displayName: String, modelNumber: Int): List<ThinkingLevelOption> {
+        val lower = displayName.lowercase(Locale.US)
+        val isAuto = lower == "авто" || lower == "auto"
+        if (isAuto) return emptyList()
+        return listOf(
+            ThinkingLevelOption(0, "Без раздумий"),
+            ThinkingLevelOption(1, "Низкий"),
+            ThinkingLevelOption(4, "Средний"),
+            ThinkingLevelOption(2, "Высокий")
+        )
+    }
+
+    /**
+     * Extracts server-provided per-model thinking levels from an `otAQ7b` model row.
+     * Supports both structured option arrays `[[code, label, ...], ...]` and flat integer lists `[0, 1, 4, 2]`
+     * as well as a scalar default thinking level slot when present in the model descriptor.
+     */
+    private fun extractServerThinkingConfig(row: JsonArray): ServerThinkingConfig {
+        val validCodes = setOf(0, 1, 2, 3, 4)
+        val foundOptions = linkedMapOf<Int, ThinkingLevelOption>()
+        var defaultLevel: Int? = null
+
+        fun scanNode(el: JsonElement?, depth: Int) {
+            if (el == null || depth > 4) return
+            val arr = el as? JsonArray ?: return
+            if (arr.isEmpty()) return
+
+            // Pattern A: option descriptor like [code, "Label", ...]
+            val firstInt = (arr.getOrNull(0) as? JsonPrimitive)?.intOrNull
+            val secondStr = (arr.getOrNull(1) as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+            if (firstInt != null && firstInt in validCodes && !secondStr.isNullOrBlank() &&
+                secondStr.length in 2..36 && !secondStr.startsWith("http") && !secondStr.contains("/")
+            ) {
+                val lower = secondStr.lowercase(Locale.US)
+                if (lower.contains("think") || lower.contains("fast") || lower.contains("low") ||
+                    lower.contains("med") || lower.contains("high") || lower.contains("off") ||
+                    lower.contains("min") || lower.contains("max") || lower.contains("none") ||
+                    lower.contains("раздум") || lower.contains("низк") || lower.contains("сред") ||
+                    lower.contains("высок") || lower.contains("быстр") || lower.contains("без")
+                ) {
+                    foundOptions.putIfAbsent(firstInt, ThinkingLevelOption(firstInt, secondStr))
+                    return
+                }
+            }
+
+            // Pattern B: flat list of distinct thinking level codes (e.g. [0, 1, 4, 2] or [1, 4, 2])
+            if (arr.size in 2..5 && arr.all { (it as? JsonPrimitive)?.intOrNull in validCodes }) {
+                val codes = arr.mapNotNull { (it as? JsonPrimitive)?.intOrNull }.distinct()
+                if (codes.size >= 2 && codes.any { it == 1 || it == 2 || it == 4 }) {
+                    codes.forEach { c ->
+                        foundOptions.putIfAbsent(c, ThinkingLevelOption(c, thinkingCodeToLabel(c)))
+                    }
+                    return
+                }
+            }
+
+            for (child in arr) {
+                scanNode(child, depth + 1)
+            }
+        }
+
+        // Scan slots after basic metadata (index >= 18) first where Gemini Web puts thinking capabilities
+        for (i in 18 until row.size) {
+            val el = row.getOrNull(i)
+            val scalar = (el as? JsonPrimitive)?.intOrNull
+            if (scalar != null && scalar in validCodes && defaultLevel == null && i in 20..30) {
+                defaultLevel = scalar
+            } else {
+                scanNode(el, 0)
+            }
+        }
+
+        val ordered = foundOptions.values.sortedBy {
+            when (it.code) {
+                0 -> 0
+                3 -> 1
+                1 -> 2
+                4 -> 3
+                2 -> 4
+                else -> 10 + it.code
+            }
+        }
+        return ServerThinkingConfig(defaultLevel = defaultLevel, options = ordered)
+    }
+
+    /**
+     * Resolves optimal (Analyzer, Executor) model pair for dual-model Shizuku automation:
+     * - Executor: prefers Helium (no thinking), falls back to Flash / Hydrogen / fastest available.
+     * - Analyzer: prefers Neon (no thinking), falls back to Pro / Argon / strongest available.
+     */
+    fun resolveShizukuAgentModels(): Pair<DiscoveredModel, DiscoveredModel> {
+        val models = _availableModels.value.ifEmpty { DEFAULT_FALLBACK_MODELS }
+        fun matches(m: DiscoveredModel, vararg keys: String): Boolean {
+            val text = "${m.id} ${m.displayName} ${m.shortName} ${m.description}".lowercase(Locale.US)
+            return keys.any { text.contains(it) }
+        }
+        val executor = models.firstOrNull { matches(it, "helium") }
+            ?: models.firstOrNull { matches(it, "flash", "hydrogen") }
+            ?: models.firstOrNull { it.modelNumber == 1 }
+            ?: models.first()
+        val analyzer = models.firstOrNull { matches(it, "neon") }
+            ?: models.firstOrNull { matches(it, "pro", "argon") }
+            ?: models.firstOrNull { it.modelNumber == 3 }
+            ?: models.lastOrNull { it.id != executor.id }
+            ?: executor
+        return analyzer to executor
     }
 
     private fun isProModelIndicator(displayName: String, description: String): Boolean {

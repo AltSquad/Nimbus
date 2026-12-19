@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.RuntimeShader
+import android.graphics.RenderEffect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -125,6 +126,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
@@ -796,7 +798,7 @@ fun AssistantOverlayContent(
         launch {
             enterProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 620, easing = EmphasizedDecelerateEasing)
+                animationSpec = tween(durationMillis = 480, easing = EmphasizedDecelerateEasing)
             )
         }
         launch {
@@ -843,14 +845,44 @@ fun AssistantOverlayContent(
             lower.contains("am start")
     }
 
+    fun parseGestureSpecs(textNoCode: String): List<String> {
+        val gestureRegex = Regex("""\[\[GESTURE:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
+        return gestureRegex.findAll(textNoCode)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+    }
+
+    fun parsePlanSteps(text: String): List<String> {
+        val planRegex = Regex("""\[\[PLAN:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
+        val raw = planRegex.find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        return raw.split("|", "\n")
+            .map { it.trim().replace(Regex("""^\d+[.)]\s*"""), "") }
+            .filter { it.isNotBlank() }
+    }
+
+    fun stripAgentTags(text: String): String {
+        return text
+            .replace(Regex("""\[\[SHIZUKU:[\s\S]*?]]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[\[GESTURE:[\s\S]*?]]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[\[PLAN:[\s\S]*?]]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[\[REPLAN:[\s\S]*?]]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[\[STEP_DONE]]""", RegexOption.IGNORE_CASE), "")
+            .trim()
+    }
+
     fun buildShizukuRulesBlock(
         hasScreenAttachment: Boolean,
         screenRes: Pair<Int, Int>?,
         foregroundActivity: String?,
-        uiSummary: String?
+        uiSummary: String?,
+        isExecutorRole: Boolean = false,
+        currentSubStep: String? = null,
+        remainingPlan: List<String> = emptyList()
     ): String {
         val resLine = screenRes?.let { (w, h) ->
-            " Физическое разрешение экрана: ${w}x${h} (координаты input tap/swipe ТОЛЬКО в физических пикселях ${w}x${h}, НЕ в масштабе сжатого скриншота!)."
+            " Физическое разрешение экрана: ${w}x${h} (координаты ТОЛЬКО в физических пикселях ${w}x${h}, НЕ в масштабе сжатого скриншота!)."
         }.orEmpty()
         val fgLine = foregroundActivity?.let { " Активное окно: $it." }.orEmpty()
         val visionLine = if (hasScreenAttachment) {
@@ -863,14 +895,27 @@ fun AssistantOverlayContent(
         } else ""
         return buildString {
             appendLine("<<<NIMBUS_SHIZUKU>>>")
-            appendLine("На клиенте Nimbus работает Shizuku (ADB shell). $visionLine$resLine$fgLine$uiLine")
-            appendLine("Правила агента:")
-            appendLine("1) Если нужно действие на телефоне — выведи на отдельной строке [[SHIZUKU:команда]] без префикса adb shell.")
-            appendLine("2) Выполняй ПО ОДНОМУ UI-шагу за раз (НЕ объединяй monkey/am start с input tap через && — дождись свежего скриншота и новых координат после открытия экрана!). Объединять через && можно только не-UI команды чтения (wm size && dumpsys).")
-            appendLine("3) Для нажатий ВСЕГДА бери точные физические координаты (X,Y) из списка элементов выше. Если нужной кнопки нет — прокрути экран (input swipe) или нажми Back (input keyevent 4).")
-            appendLine("4) Поиск пакетов: pm list packages -3 | grep -i <имя>. Запуск: monkey -p <package> -c android.intent.category.LAUNCHER 1 или am start -a android.intent.action.VIEW -d <url>.")
-            appendLine("5) input text работает только с ASCII (пробелы заменяй на %s). Для настроек предпочитай прямые команды settings put / cmd.")
-            appendLine("6) ЗАПРЕЩЕНО выдумывать успех: сообщай «готово» только если свежий скриншот и активное окно реально подтверждают результат. Без тегов [cite: ...].")
+            if (isExecutorRole && !currentSubStep.isNullOrBlank()) {
+                appendLine("РОЛЬ: БЫСТРЫЙ ИСПОЛНИТЕЛЬ (без раздумий). $visionLine$resLine$fgLine$uiLine")
+                appendLine("ТЕКУЩИЙ ПОДШАГ: $currentSubStep")
+                if (remainingPlan.isNotEmpty()) {
+                    appendLine("Следующие шаги плана: ${remainingPlan.joinToString(" -> ")}")
+                }
+                appendLine("Правила исполнителя:")
+                appendLine("1) Выведи РОВНО ОДНУ команду действия на отдельной строке: [[SHIZUKU:команда]] ИЛИ сложный жест [[GESTURE:PATH x1,y1;x2,y2;x3,y3 ms]] / [[GESTURE:HOLD x,y ms]] / [[GESTURE:DRAG x1,y1->x2,y2 ms]].")
+                appendLine("2) Если текущий подшаг уже выполнен на экране — выведи только [[STEP_DONE]].")
+                appendLine("3) Если экран не соответствует плану или нужного элемента нет — выведи [[REPLAN: кратко причина]].")
+                appendLine("4) Без объяснений, без воды, без [cite: ...].")
+            } else {
+                appendLine("РОЛЬ: АНАЛИЗАТОР И ПЛАНИРОВЩИК Shizuku (ADB shell). $visionLine$resLine$fgLine$uiLine")
+                appendLine("Правила:")
+                appendLine("1) Для простого действия на 1 шаг сразу выведи [[SHIZUKU:команда]] или [[GESTURE:...]].")
+                appendLine("2) Для сложной многошаговой задачи (или рисования) выведи короткий план [[PLAN: шаг 1 | шаг 2 | шаг 3 ...]] и сразу первую команду [[SHIZUKU:...]] или [[GESTURE:...]].")
+                appendLine("3) Доступны сложные жесты и рисование: [[GESTURE:PATH x1,y1;x2,y2;x3,y3... ms]] (кривая/рисование по точкам), [[GESTURE:HOLD x,y ms]] (удержание), [[GESTURE:DRAG x1,y1->x2,y2 ms]] (перетаскивание).")
+                appendLine("4) Выполняй ПО ОДНОМУ UI-шагу за раз (НЕ склеивай monkey/am start с input tap через &&). Всегда бери точные физические X,Y из списка элементов.")
+                appendLine("5) Поиск пакетов: pm list packages -3 | grep -i <имя>. Запуск: monkey -p <pkg> -c android.intent.category.LAUNCHER 1. input text только ASCII (пробел = %s).")
+                appendLine("6) Лимита шагов нет. ЗАПРЕЩЕНО выдумывать успех: подтверждай «готово» только если свежий скриншот реально показывает результат. Без тегов [cite: ...].")
+            }
             appendLine("<<<END_NIMBUS_SHIZUKU>>>")
         }
     }
@@ -883,7 +928,10 @@ fun AssistantOverlayContent(
         extraUploadedAttachments: List<Pair<String, String>> = emptyList(),
         shizukuStepCount: Int = 0,
         previousCommands: List<String> = emptyList(),
-        previousUiHash: Int? = null
+        previousUiHash: Int? = null,
+        unchangedStreak: Int = 0,
+        activePlanSteps: List<String> = emptyList(),
+        originalUserGoal: String? = null
     ) {
         val prompt = rawPrompt.trim().ifEmpty {
             when {
@@ -892,6 +940,7 @@ fun AssistantOverlayContent(
                 else -> return
             }
         }
+        val trackedGoal = originalUserGoal ?: prompt
 
         activeStreamJob?.cancel()
         inputText = ""
@@ -901,16 +950,30 @@ fun AssistantOverlayContent(
         val shouldSpeak = speakReply
         speakNextReply = shouldSpeak
         ttsController.stop()
-        NimbusHaptics.send(context)
+        if (shizukuStepCount == 0) {
+            NimbusHaptics.send(context)
+        }
 
+        val isExecutorTurn = shizukuAiEnabled && shizukuStepCount > 0 && activePlanSteps.isNotEmpty()
         val turnId = System.currentTimeMillis()
-        turns = turns + OverlayTurn(
-            id = turnId,
-            userPrompt = prompt,
-            attachedScreen = includeScreenshot,
-            attachedMediaCount = mediaUrisSnapshot.size,
-            isStreaming = true
-        )
+        if (!isExecutorTurn) {
+            turns = turns + OverlayTurn(
+                id = turnId,
+                userPrompt = prompt,
+                attachedScreen = includeScreenshot,
+                attachedMediaCount = mediaUrisSnapshot.size,
+                isStreaming = true
+            )
+        } else {
+            val stepLabel = activePlanSteps.first()
+            turns = turns + OverlayTurn(
+                id = turnId,
+                userPrompt = "Шаг ${shizukuStepCount + 1}: $stepLabel",
+                attachedScreen = false,
+                attachedMediaCount = extraUploadedAttachments.size,
+                isStreaming = true
+            )
+        }
 
         activeStreamJob = scope.launch {
             try {
@@ -928,11 +991,17 @@ fun AssistantOverlayContent(
                     return@launch
                 } + extraUploadedAttachments).toMutableList()
 
+                val shizukuReady = shizukuAiEnabled &&
+                    shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY
+                val (analyzerModel, executorModel) = if (shizukuReady) {
+                    webClient.resolveShizukuAgentModels()
+                } else {
+                    null to null
+                }
+
                 var effectivePrompt = prompt
                 var initialUiHash = previousUiHash
-                if (shizukuStepCount == 0 && shizukuAiEnabled &&
-                    shizukuBridge.refreshStatus() == app.altsquad.gemini.shizuku.ShizukuStatus.READY
-                ) {
+                if (shizukuStepCount == 0 && shizukuReady) {
                     var hasScreenAttachment = uploadedAttachments.any {
                         it.second.endsWith(".jpg", true) || it.second.endsWith(".png", true)
                     }
@@ -953,28 +1022,47 @@ fun AssistantOverlayContent(
                         }
                     }
                     effectivePrompt = buildString {
-                        append(buildShizukuRulesBlock(hasScreenAttachment, screenRes, fgActivity, uiSummary))
+                        append(
+                            buildShizukuRulesBlock(
+                                hasScreenAttachment = hasScreenAttachment,
+                                screenRes = screenRes,
+                                foregroundActivity = fgActivity,
+                                uiSummary = uiSummary,
+                                isExecutorRole = false
+                            )
+                        )
                         appendLine()
                         append(prompt)
                     }
                 }
 
+                val selectedAgentModel = when {
+                    !shizukuReady -> null
+                    isExecutorTurn -> executorModel
+                    else -> analyzerModel
+                }
+                val useTempChatForStep = isExecutorTurn
+                val effectiveThinkingOverride = if (shizukuReady) 0 else null
+
                 var receivedText = false
                 var finalResponseText = ""
                 webClient.streamGenerate(
                     prompt = effectivePrompt,
-                    cid = sessionCid,
-                    rid = sessionRid,
-                    rcid = sessionRcid,
-                    model = null,
+                    cid = if (useTempChatForStep) null else sessionCid,
+                    rid = if (useTempChatForStep) null else sessionRid,
+                    rcid = if (useTempChatForStep) null else sessionRcid,
+                    model = selectedAgentModel,
                     uploadedAttachments = uploadedAttachments,
-                    isTemporaryChat = false,
+                    isTemporaryChat = useTempChatForStep,
                     featureMode = selectedToolMode,
+                    thinkingLevelOverride = effectiveThinkingOverride,
                     personalIntelligenceEnabled = personalAiEnabled
                 ).collect { chunk ->
-                    if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
-                    if (!chunk.rid.isNullOrBlank()) sessionRid = chunk.rid
-                    if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
+                    if (!useTempChatForStep) {
+                        if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
+                        if (!chunk.rid.isNullOrBlank()) sessionRid = chunk.rid
+                        if (!chunk.rcid.isNullOrBlank()) sessionRcid = chunk.rcid
+                    }
 
                     if (chunk.text.isNotEmpty()) {
                         finalResponseText = chunk.text
@@ -1006,9 +1094,20 @@ fun AssistantOverlayContent(
                 if (finalResponseText.isNotBlank()) {
                     NimbusHaptics.responseComplete(context)
                     val shizukuRegex = Regex("""\[\[SHIZUKU:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
+                    val replanRegex = Regex("""\[\[REPLAN:([\s\S]*?)]]""", RegexOption.IGNORE_CASE)
+                    val stepDoneRegex = Regex("""\[\[STEP_DONE]]""", RegexOption.IGNORE_CASE)
                     val textNoCode = finalResponseText
                         .replace(Regex("""```[\s\S]*?```"""), "")
                         .replace(Regex("""`[^`\n]+`"""), "")
+
+                    val newPlanFromAnalyzer = if (!isExecutorTurn) parsePlanSteps(textNoCode) else emptyList()
+                    var nextPlanQueue = when {
+                        newPlanFromAnalyzer.isNotEmpty() -> newPlanFromAnalyzer
+                        isExecutorTurn && activePlanSteps.isNotEmpty() -> activePlanSteps.drop(1)
+                        else -> activePlanSteps
+                    }
+
+                    val gestureSpecs = if (shizukuAiEnabled) parseGestureSpecs(textNoCode) else emptyList()
                     val shizukuCmds = if (shizukuAiEnabled) {
                         shizukuRegex.findAll(textNoCode)
                             .map { it.groupValues[1].trim() }
@@ -1020,55 +1119,188 @@ fun AssistantOverlayContent(
                             }
                             .toList()
                     } else emptyList()
-                    if (shizukuCmds.isNotEmpty() && shizukuStepCount < 12) {
-                        val combinedCmd = shizukuCmds.joinToString(" && ")
+
+                    val replanReason = replanRegex.find(textNoCode)?.groupValues?.getOrNull(1)?.trim()
+                    val isStepDone = stepDoneRegex.containsMatchIn(textNoCode)
+
+                    // Build executable shell command (either from [[GESTURE:...]] or [[SHIZUKU:...]])
+                    val gestureSpec = gestureSpecs.firstOrNull()
+                    val gestureShell = gestureSpec?.let { shizukuBridge.buildGestureShellCommand(it) }
+                    val combinedCmd = when {
+                        !gestureShell.isNullOrBlank() -> gestureShell
+                        shizukuCmds.isNotEmpty() -> shizukuCmds.joinToString(" && ")
                             .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
                             .trim()
-                        val repeatedStreak = previousCommands.takeLast(2).count { it == combinedCmd }
-                        if (repeatedStreak >= 2) {
-                            val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
+                        else -> ""
+                    }
+                    val displayAction = gestureSpec?.let { "GESTURE:$it" } ?: combinedCmd
+
+                    if (isExecutorTurn && isStepDone && combinedCmd.isEmpty()) {
+                        // Fast executor confirmed sub-step is already satisfied -> advance immediately!
+                        val nextScreen = shizukuBridge.captureScreenJpeg(maxWidth = 720, quality = 72)
+                        val uiSummary = shizukuBridge.dumpUiElementsSummary()
+                        val fg = shizukuBridge.getForegroundActivity()
+                        val res = shizukuBridge.getScreenResolution()
+                        val mediaPair = nextScreen?.let { bytes ->
+                            withContext(Dispatchers.IO) {
+                                webClient.uploadFile(bytes, "screen_after.jpg", "image/jpeg")
+                            }.getOrNull()?.let { url -> url to "screen_after.jpg" }
+                        }
+                        if (nextPlanQueue.isNotEmpty()) {
+                            submitInlinePrompt(
+                                rawPrompt = buildShizukuRulesBlock(
+                                    hasScreenAttachment = mediaPair != null,
+                                    screenRes = res,
+                                    foregroundActivity = fg,
+                                    uiSummary = uiSummary,
+                                    isExecutorRole = true,
+                                    currentSubStep = nextPlanQueue.first(),
+                                    remainingPlan = nextPlanQueue.drop(1)
+                                ),
+                                includeScreenshot = false,
+                                mediaUrisSnapshot = emptyList(),
+                                speakReply = shouldSpeak,
+                                extraUploadedAttachments = listOfNotNull(mediaPair),
+                                shizukuStepCount = shizukuStepCount + 1,
+                                previousCommands = previousCommands,
+                                previousUiHash = (fg.orEmpty() + "|" + uiSummary.orEmpty()).hashCode(),
+                                unchangedStreak = unchangedStreak,
+                                activePlanSteps = nextPlanQueue,
+                                originalUserGoal = trackedGoal
+                            )
+                        } else {
+                            // Mini-plan completed -> hand back to Analyzer (Neon) to verify goal or emit next plan
+                            submitInlinePrompt(
+                                rawPrompt = buildString {
+                                    appendLine("[Проверка Анализатора после выполнения плана — цель: $trackedGoal]")
+                                    if (!fg.isNullOrBlank()) appendLine("Активное окно: $fg")
+                                    res?.let { (w, h) -> appendLine("Физическое разрешение: ${w}x${h}") }
+                                    if (!uiSummary.isNullOrBlank()) appendLine("Элементы экрана (X,Y): $uiSummary")
+                                    append("Проверь свежий скриншот. Если цель пользователя реально достигнута — ответь кратко, без команд. Если нужны ещё действия — выведи новый [[PLAN:...]] и следующую команду [[SHIZUKU:...]] или [[GESTURE:...]].")
+                                },
+                                includeScreenshot = false,
+                                mediaUrisSnapshot = emptyList(),
+                                speakReply = shouldSpeak,
+                                extraUploadedAttachments = listOfNotNull(mediaPair),
+                                shizukuStepCount = shizukuStepCount + 1,
+                                previousCommands = previousCommands,
+                                previousUiHash = (fg.orEmpty() + "|" + uiSummary.orEmpty()).hashCode(),
+                                unchangedStreak = 0,
+                                activePlanSteps = emptyList(),
+                                originalUserGoal = trackedGoal
+                            )
+                        }
+                    } else if (isExecutorTurn && !replanReason.isNullOrBlank()) {
+                        // Fast executor noticed mismatch -> escalate immediately to Analyzer (Neon) to replan!
+                        val nextScreen = shizukuBridge.captureScreenJpeg(maxWidth = 720, quality = 72)
+                        val uiSummary = shizukuBridge.dumpUiElementsSummary()
+                        val fg = shizukuBridge.getForegroundActivity()
+                        val res = shizukuBridge.getScreenResolution()
+                        val mediaPair = nextScreen?.let { bytes ->
+                            withContext(Dispatchers.IO) {
+                                webClient.uploadFile(bytes, "screen_after.jpg", "image/jpeg")
+                            }.getOrNull()?.let { url -> url to "screen_after.jpg" }
+                        }
+                        submitInlinePrompt(
+                            rawPrompt = buildString {
+                                appendLine("[Исполнитель запросил перепланирование: $replanReason]")
+                                appendLine("Исходная цель: $trackedGoal")
+                                if (!fg.isNullOrBlank()) appendLine("Активное окно: $fg")
+                                res?.let { (w, h) -> appendLine("Физическое разрешение: ${w}x${h}") }
+                                if (!uiSummary.isNullOrBlank()) appendLine("Элементы экрана (X,Y): $uiSummary")
+                                append("Скорректируй план через [[PLAN:...]] и выведи следующую команду, либо честно скажи пользователю, если действие невозможно.")
+                            },
+                            includeScreenshot = false,
+                            mediaUrisSnapshot = emptyList(),
+                            speakReply = shouldSpeak,
+                            extraUploadedAttachments = listOfNotNull(mediaPair),
+                            shizukuStepCount = shizukuStepCount + 1,
+                            previousCommands = previousCommands,
+                            previousUiHash = (fg.orEmpty() + "|" + uiSummary.orEmpty()).hashCode(),
+                            unchangedStreak = unchangedStreak,
+                            activePlanSteps = emptyList(),
+                            originalUserGoal = trackedGoal
+                        )
+                    } else if (combinedCmd.isNotEmpty()) {
+                        // If analyzer emitted [[PLAN: s1 | s2 | ...]] AND also executed s1 right now, consume s1 from queue
+                        if (!isExecutorTurn && newPlanFromAnalyzer.isNotEmpty()) {
+                            nextPlanQueue = newPlanFromAnalyzer.drop(1)
+                        }
+
+                        val repeatedStreak = previousCommands.takeLast(3).count { it == displayAction }
+                        if (repeatedStreak >= 3 || unchangedStreak >= 4) {
+                            val cleanReply = stripAgentTags(finalResponseText)
                             turns = turns.map { t ->
                                 if (t.id == turnId) {
                                     t.copy(
                                         responseText = cleanReply.ifBlank {
-                                            "Остановил цикл: команда `$combinedCmd` повторялась без изменения экрана."
+                                            "Остановился: экран перестал меняться после повторных попыток ($displayAction)."
                                         },
                                         isStreaming = false
                                     )
                                 } else t
                             }
                         } else {
-                            val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
+                            val cleanReply = stripAgentTags(finalResponseText)
+                            val roleBadge = if (isExecutorTurn) {
+                                executorModel?.shortName ?: "Executor"
+                            } else {
+                                analyzerModel?.shortName ?: "Analyzer"
+                            }
                             turns = turns.map { t ->
-                                if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                                if (t.id == turnId) {
+                                    t.copy(
+                                        responseText = cleanReply.ifBlank { "[$roleBadge] $displayAction" },
+                                        isStreaming = false
+                                    )
+                                } else t
                             }
                             scope.launch {
-                                val needsUiPassThrough = isUiInteractionCommand(combinedCmd)
+                                val needsUiPassThrough = gestureSpec != null || isUiInteractionCommand(combinedCmd)
                                 if (needsUiPassThrough && !isMinimizedToStar) {
                                     isMinimizedToStar = true
                                     delay(240)
                                 }
-                                AiCursorController.triggerFromShellCommand(combinedCmd)
-                                val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 14L)
+                                if (gestureSpec != null) {
+                                    AiCursorController.triggerFromGestureSpec(gestureSpec)
+                                } else {
+                                    AiCursorController.triggerFromShellCommand(combinedCmd)
+                                }
+                                val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 15L)
                                 val outText = recorded.output.take(3000)
                                 val newUiHash = (recorded.foregroundActivity.orEmpty() + "|" + recorded.uiSummary.orEmpty()).hashCode()
                                 val uiUnchanged = needsUiPassThrough && initialUiHash != null && newUiHash == initialUiHash
-                                val sameAsPrev = previousCommands.lastOrNull() == combinedCmd
+                                val nextUnchangedStreak = if (uiUnchanged) unchangedStreak + 1 else 0
                                 val screenRes = shizukuBridge.getScreenResolution()
                                 val mediaPair = if (recorded.mediaBytes != null && recorded.mediaFileName != null && recorded.mediaMimeType != null) {
                                     withContext(Dispatchers.IO) {
                                         webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
                                     }.getOrNull()?.let { url -> url to recorded.mediaFileName }
                                 } else null
-                                submitInlinePrompt(
-                                    rawPrompt = buildString {
-                                        appendLine("[Вывод Shizuku ADB — шаг ${shizukuStepCount + 1}/12]")
-                                        appendLine("Команда: `$combinedCmd`")
+
+                                // If stuck 2 times in a row -> drop remaining mini-plan and escalate to Analyzer (Neon)
+                                val escalateToAnalyzer = nextUnchangedStreak >= 2 || nextPlanQueue.isEmpty()
+                                val nextPrompt = if (!escalateToAnalyzer) {
+                                    // Fast pipelined Executor turn (Helium / Flash, thinking=0)
+                                    buildShizukuRulesBlock(
+                                        hasScreenAttachment = mediaPair != null,
+                                        screenRes = screenRes,
+                                        foregroundActivity = recorded.foregroundActivity,
+                                        uiSummary = recorded.uiSummary,
+                                        isExecutorRole = true,
+                                        currentSubStep = nextPlanQueue.first(),
+                                        remainingPlan = nextPlanQueue.drop(1)
+                                    )
+                                } else {
+                                    // Analyzer checkpoint / replan turn (Neon / Pro, thinking=0)
+                                    buildString {
+                                        appendLine("[Вывод Shizuku ADB — шаг ${shizukuStepCount + 1}, цель: $trackedGoal]")
+                                        appendLine("Команда: `$displayAction`")
                                         if (!recorded.foregroundActivity.isNullOrBlank()) {
                                             appendLine("Активное окно: ${recorded.foregroundActivity}")
                                         }
                                         screenRes?.let { (w, h) ->
-                                            appendLine("Физическое разрешение: ${w}x${h} (используй только эти физические X,Y)")
+                                            appendLine("Физическое разрешение: ${w}x${h} (используй только физические X,Y)")
                                         }
                                         appendLine("Результат:")
                                         appendLine("```")
@@ -1077,28 +1309,35 @@ fun AssistantOverlayContent(
                                         if (!recorded.uiSummary.isNullOrBlank()) {
                                             appendLine("Элементы экрана (точные физические X,Y): ${recorded.uiSummary}")
                                         }
-                                        if (uiUnchanged || sameAsPrev) {
-                                            appendLine("[ВНИМАНИЕ: Экран/UI не изменился после прошлой команды! НЕ повторяй ту же команду. Выбери другой элемент по координатам выше, прокрути экран (input swipe), нажми Back (input keyevent 4) или честно скажи пользователю, что застрял.]")
+                                        if (uiUnchanged) {
+                                            appendLine("[ВНИМАНИЕ: Экран/UI не изменился! НЕ повторяй ту же команду — выбери другой элемент, прокрути экран или используй GESTURE.]")
                                         }
                                         if (mediaPair != null) {
-                                            append("К сообщению прикреплён свежий скриншот после команды. Делай ПО ОДНОМУ UI-шагу за раз через [[SHIZUKU:...]] (точные X,Y из списка выше). Если задача реально подтверждена на скриншоте — ответь кратко, без команд и тегов [cite: ...].")
+                                            append("Проверь свежий скриншот. Если нужен следующий блок шагов — выведи [[PLAN:...]] и следующую команду [[SHIZUKU:...]] или [[GESTURE:...]]. Если цель реально подтверждена на скриншоте — ответь кратко, без команд и тегов [cite: ...].")
                                         } else {
                                             append("Ответь кратко по реальному результату, без выдумок, команд и тегов [cite: ...].")
                                         }
-                                    },
+                                    }
+                                }
+
+                                submitInlinePrompt(
+                                    rawPrompt = nextPrompt,
                                     includeScreenshot = false,
                                     mediaUrisSnapshot = emptyList(),
                                     speakReply = shouldSpeak,
                                     extraUploadedAttachments = listOfNotNull(mediaPair),
                                     shizukuStepCount = shizukuStepCount + 1,
-                                    previousCommands = (previousCommands + combinedCmd).takeLast(6),
-                                    previousUiHash = newUiHash
+                                    previousCommands = (previousCommands + displayAction).takeLast(8),
+                                    previousUiHash = newUiHash,
+                                    unchangedStreak = nextUnchangedStreak,
+                                    activePlanSteps = if (escalateToAnalyzer) emptyList() else nextPlanQueue,
+                                    originalUserGoal = trackedGoal
                                 )
                             }
                         }
                     } else if (shouldSpeak) {
                         speakNextReply = false
-                        val speakable = finalResponseText.replace(shizukuRegex, "").trim()
+                        val speakable = stripAgentTags(finalResponseText)
                         if (speakable.isNotBlank()) {
                             ttsController.speakWithGeminiOrLocal(
                                 speakable,
@@ -1229,15 +1468,17 @@ fun AssistantOverlayContent(
                 }
                 var receivedText = false
                 var finalResponseText = ""
+                val audioAnalyzerModel = if (shizukuReady) webClient.resolveShizukuAgentModels().first else null
                 webClient.streamGenerate(
                     prompt = audioPromptText,
                     cid = sessionCid,
                     rid = sessionRid,
                     rcid = sessionRcid,
-                    model = null,
+                    model = audioAnalyzerModel,
                     uploadedAttachments = baseAttachments,
                     isTemporaryChat = false,
                     featureMode = selectedToolMode,
+                    thinkingLevelOverride = if (shizukuReady) 0 else null,
                     personalIntelligenceEnabled = personalAiEnabled
                 ).collect { chunk ->
                     if (!chunk.cid.isNullOrBlank()) sessionCid = chunk.cid
@@ -1288,22 +1529,35 @@ fun AssistantOverlayContent(
                             }
                             .toList()
                     } else emptyList()
-                    if (shizukuCmds.isNotEmpty()) {
-                        val combinedCmd = shizukuCmds.joinToString(" && ")
+                    val audioPlan = parsePlanSteps(textNoCode)
+                    val audioGestureSpec = if (shizukuAiEnabled) parseGestureSpecs(textNoCode).firstOrNull() else null
+                    val audioGestureShell = audioGestureSpec?.let { shizukuBridge.buildGestureShellCommand(it) }
+                    val combinedCmd = when {
+                        !audioGestureShell.isNullOrBlank() -> audioGestureShell
+                        shizukuCmds.isNotEmpty() -> shizukuCmds.joinToString(" && ")
                             .replace(Regex("""^adb\s+shell\s+""", RegexOption.IGNORE_CASE), "")
                             .trim()
-                        val cleanReply = finalResponseText.replace(shizukuRegex, "").trim()
+                        else -> ""
+                    }
+                    if (combinedCmd.isNotEmpty()) {
+                        val displayAction = audioGestureSpec?.let { "GESTURE:$it" } ?: combinedCmd
+                        val remainingPlan = audioPlan.drop(1)
+                        val cleanReply = stripAgentTags(finalResponseText)
                         turns = turns.map { t ->
-                            if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $combinedCmd" }, isStreaming = false) else t
+                            if (t.id == turnId) t.copy(responseText = cleanReply.ifBlank { "Выполняю через Shizuku: $displayAction" }, isStreaming = false) else t
                         }
                         scope.launch {
-                            val needsUiPassThrough = isUiInteractionCommand(combinedCmd)
+                            val needsUiPassThrough = audioGestureSpec != null || isUiInteractionCommand(combinedCmd)
                             if (needsUiPassThrough && !isMinimizedToStar) {
                                 isMinimizedToStar = true
                                 delay(240)
                             }
-                            AiCursorController.triggerFromShellCommand(combinedCmd)
-                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 14L)
+                            if (audioGestureSpec != null) {
+                                AiCursorController.triggerFromGestureSpec(audioGestureSpec)
+                            } else {
+                                AiCursorController.triggerFromShellCommand(combinedCmd)
+                            }
+                            val recorded = shizukuBridge.runShellWithScreenRecord(combinedCmd, timeoutSeconds = 15L)
                             val outText = recorded.output.take(3000)
                             val newUiHash = (recorded.foregroundActivity.orEmpty() + "|" + recorded.uiSummary.orEmpty()).hashCode()
                             val uiUnchanged = needsUiPassThrough && initialAudioUiHash != null && newUiHash == initialAudioUiHash
@@ -1313,15 +1567,25 @@ fun AssistantOverlayContent(
                                     webClient.uploadFile(recorded.mediaBytes, recorded.mediaFileName, recorded.mediaMimeType)
                                 }.getOrNull()?.let { url -> url to recorded.mediaFileName }
                             } else null
-                            submitInlinePrompt(
-                                rawPrompt = buildString {
-                                    appendLine("[Вывод Shizuku ADB — шаг 1/12]")
-                                    appendLine("Команда: `$combinedCmd`")
+                            val nextPrompt = if (remainingPlan.isNotEmpty() && !uiUnchanged) {
+                                buildShizukuRulesBlock(
+                                    hasScreenAttachment = mediaPair != null,
+                                    screenRes = curRes,
+                                    foregroundActivity = recorded.foregroundActivity,
+                                    uiSummary = recorded.uiSummary,
+                                    isExecutorRole = true,
+                                    currentSubStep = remainingPlan.first(),
+                                    remainingPlan = remainingPlan.drop(1)
+                                )
+                            } else {
+                                buildString {
+                                    appendLine("[Вывод Shizuku ADB — шаг 1]")
+                                    appendLine("Команда: `$displayAction`")
                                     if (!recorded.foregroundActivity.isNullOrBlank()) {
                                         appendLine("Активное окно: ${recorded.foregroundActivity}")
                                     }
                                     curRes?.let { (w, h) ->
-                                        appendLine("Физическое разрешение: ${w}x${h} (используй только эти физические X,Y)")
+                                        appendLine("Физическое разрешение: ${w}x${h} (используй только физические X,Y)")
                                     }
                                     appendLine("Результат:")
                                     appendLine("```")
@@ -1331,21 +1595,27 @@ fun AssistantOverlayContent(
                                         appendLine("Элементы экрана (точные физические X,Y): ${recorded.uiSummary}")
                                     }
                                     if (uiUnchanged) {
-                                        appendLine("[ВНИМАНИЕ: Экран/UI не изменился после прошлой команды! НЕ повторяй ту же команду. Попробуй другой элемент, прокрути экран или сообщи пользователю.]")
+                                        appendLine("[ВНИМАНИЕ: Экран/UI не изменился! НЕ повторяй ту же команду.]")
                                     }
                                     if (mediaPair != null) {
-                                        append("К сообщению прикреплён свежий скриншот после команды. Делай ПО ОДНОМУ UI-шагу за раз через [[SHIZUKU:...]] (точные X,Y из списка выше). Если задача реально подтверждена на скриншоте — ответь кратко, без команд и тегов [cite: ...].")
+                                        append("Проверь свежий скриншот. Если нужны ещё шаги — выведи [[PLAN:...]] и следующую команду [[SHIZUKU:...]] или [[GESTURE:...]]. Если готово — ответь кратко, без команд и тегов [cite: ...].")
                                     } else {
                                         append("Ответь кратко по реальному результату, без выдумок, команд и тегов [cite: ...].")
                                     }
-                                },
+                                }
+                            }
+                            submitInlinePrompt(
+                                rawPrompt = nextPrompt,
                                 includeScreenshot = false,
                                 mediaUrisSnapshot = emptyList(),
                                 speakReply = shouldSpeak,
                                 extraUploadedAttachments = listOfNotNull(mediaPair),
                                 shizukuStepCount = 1,
-                                previousCommands = listOf(combinedCmd),
-                                previousUiHash = newUiHash
+                                previousCommands = listOf(displayAction),
+                                previousUiHash = newUiHash,
+                                unchangedStreak = if (uiUnchanged) 1 else 0,
+                                activePlanSteps = if (uiUnchanged) emptyList() else remainingPlan,
+                                originalUserGoal = "Голосовая команда пользователя"
                             )
                         }
                     } else if (shouldSpeak) {
@@ -1676,6 +1946,13 @@ fun AssistantOverlayContent(
 
         var pillBounds by remember { mutableStateOf<Rect?>(null) }
         var chipBounds by remember { mutableStateOf<Rect?>(null) }
+        val panelMaterializeShader = remember {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                runCatching { RuntimeShader(PANEL_MATERIALIZE_AGSL) }.getOrNull()
+            } else {
+                null
+            }
+        }
 
         Column(
             modifier = Modifier
@@ -1686,15 +1963,27 @@ fun AssistantOverlayContent(
                 .padding(bottom = 14.dp)
                 .graphicsLayer {
                     val p = enterProgress.value.coerceIn(0f, 1f)
-                    // Silky crossfade as the assembling dots settle into the panel (0.24..0.74)
-                    val panelReveal = ((p - 0.24f) / 0.50f).coerceIn(0f, 1f)
-                    val easedReveal = panelReveal * panelReveal * (3f - 2f * panelReveal)
-                    translationY = (1f - easedReveal) * (slideDistancePx * 0.22f) + dragDownPx
-                    alpha = easedReveal
-                    val s = 0.955f + 0.045f * easedReveal
-                    scaleX = s
-                    scaleY = s
+                    val inv = 1f - p
+                    val smooth = p * p * (3f - 2f * p)
+                    translationY = inv * inv * (slideDistancePx * 0.42f) + dragDownPx
+                    alpha = (p * 1.18f).coerceIn(0f, 1f)
+                    scaleX = 0.93f + 0.07f * smooth
+                    scaleY = 0.88f + 0.12f * smooth
                     transformOrigin = TransformOrigin(0.5f, 1f)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        panelMaterializeShader != null &&
+                        p > 0.005f && p < 0.985f &&
+                        size.width > 1f && size.height > 1f
+                    ) {
+                        panelMaterializeShader.setFloatUniform("uResolution", size.width, size.height)
+                        panelMaterializeShader.setFloatUniform("uProgress", p)
+                        renderEffect = RenderEffect.createRuntimeShaderEffect(
+                            panelMaterializeShader,
+                            "composable"
+                        ).asComposeRenderEffect()
+                    } else {
+                        renderEffect = null
+                    }
                 },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -1977,16 +2266,6 @@ fun AssistantOverlayContent(
             )
             }
         }
-
-        OverlayDotAssemblyField(
-            enterProgress = enterProgress.value,
-            pillBounds = pillBounds,
-            chipBounds = if (turns.isEmpty() && !showAttachSheet && !isHoldingQuickMedia && (hasScreenshot || attachScreenToNext) && dragUpProgress < 0.08f) chipBounds else null,
-            colorPrimary = colorPrimary,
-            colorSecondary = colorSecondary,
-            colorTertiary = colorTertiary,
-            modifier = Modifier.fillMaxSize()
-        )
 
         AiCursorOverlay(
             primaryColor = colorPrimary,
@@ -2961,181 +3240,42 @@ private fun OverlayVoiceWaveBars(color: Color) {
  * Lively dot-assembly & ambient floating particle field around the overlay input pill:
  * particles converge inward as the panel reveals, then softly orbit/drift around its perimeter.
  */
-private data class AssemblyDot(
-    val u: Float,
-    val v: Float,
-    val scatterAngle: Float,
-    val scatterDistFactor: Float,
-    val stagger: Float,
-    val radiusDp: Float,
-    val toneIdx: Int
-)
-
 /**
- * Smooth one-shot dot-matrix entrance animation: crisp micro-dots converge into the exact
- * rounded-pill & screen-chip silhouettes, then dissolve completely into the appearing panel.
- * Zero particles remain once the panel has appeared (enterProgress >= 0.86f).
+ * Direct GPU AGSL materialization shader applied to the overlay panel itself via RenderEffect:
+ * disperses the panel's own pixels into fine shimmering micro-grain at uProgress = 0 and
+ * smoothly condenses them into the crisp frosted surface as uProgress -> 1.
  */
-@Composable
-private fun OverlayDotAssemblyField(
-    enterProgress: Float,
-    pillBounds: Rect?,
-    chipBounds: Rect?,
-    colorPrimary: Color,
-    colorSecondary: Color,
-    colorTertiary: Color,
-    modifier: Modifier = Modifier
-) {
-    val p = enterProgress.coerceIn(0f, 1f)
-    // Completely hide & stop drawing once entrance finishes — zero idle particles after appearance
-    if (p <= 0.005f || p >= 0.86f) return
+private const val PANEL_MATERIALIZE_AGSL = """
+uniform shader composable;
+uniform float2 uResolution;
+uniform float uProgress;
 
-    val pillDots = remember {
-        val list = ArrayList<AssemblyDot>(110)
-        val cols = 18
-        val rows = 5
-        var idx = 0
-        for (r in 0 until rows) {
-            val v = -0.80f + (r.toFloat() / (rows - 1)) * 1.60f
-            for (c in 0 until cols) {
-                val u = -0.94f + (c.toFloat() / (cols - 1)) * 1.88f
-                val cornerX = (kotlin.math.abs(u) - 0.72f).coerceAtLeast(0f) / 0.28f
-                val cornerY = kotlin.math.abs(v)
-                if (cornerX * cornerX + cornerY * cornerY > 1.06f) continue
-
-                val h1 = ((idx * 2654435761L + 17L) and 0xFFFFL).toFloat() / 65535f
-                val h2 = ((idx * 1597334677L + 1013L) and 0xFFFFL).toFloat() / 65535f
-                val h3 = ((idx * 3812015801L + 7919L) and 0xFFFFL).toFloat() / 65535f
-                val radial = kotlin.math.abs(u) * 0.65f + kotlin.math.abs(v) * 0.35f
-                list.add(
-                    AssemblyDot(
-                        u = u,
-                        v = v,
-                        scatterAngle = (h1 * 2.0 * Math.PI).toFloat(),
-                        scatterDistFactor = 0.35f + h2 * 0.75f,
-                        stagger = (radial * 0.22f + h3 * 0.08f).coerceIn(0f, 0.28f),
-                        radiusDp = 1.15f + h2 * 0.65f,
-                        toneIdx = idx % 4
-                    )
-                )
-                idx++
-            }
-        }
-        list
-    }
-
-    val chipDots = remember {
-        val list = ArrayList<AssemblyDot>(30)
-        val cols = 10
-        val rows = 3
-        var idx = 0
-        for (r in 0 until rows) {
-            val v = -0.68f + (r.toFloat() / (rows - 1)) * 1.36f
-            for (c in 0 until cols) {
-                val u = -0.90f + (c.toFloat() / (cols - 1)) * 1.80f
-                val h1 = (((idx + 500) * 2654435761L) and 0xFFFFL).toFloat() / 65535f
-                val h2 = (((idx + 500) * 1597334677L + 701L) and 0xFFFFL).toFloat() / 65535f
-                list.add(
-                    AssemblyDot(
-                        u = u,
-                        v = v,
-                        scatterAngle = (h1 * 2.0 * Math.PI).toFloat(),
-                        scatterDistFactor = 0.32f + h2 * 0.65f,
-                        stagger = (kotlin.math.abs(u) * 0.18f + h2 * 0.08f).coerceIn(0f, 0.24f),
-                        radiusDp = 1.05f + h2 * 0.50f,
-                        toneIdx = idx % 3
-                    )
-                )
-                idx++
-            }
-        }
-        list
-    }
-
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
-
-        val pRect = pillBounds ?: Rect(
-            left = 16.dp.toPx(),
-            top = h - 98.dp.toPx(),
-            right = w - 16.dp.toPx(),
-            bottom = h - 34.dp.toPx()
-        )
-        val pCx = (pRect.left + pRect.right) * 0.5f
-        val pCy = (pRect.top + pRect.bottom) * 0.5f
-        val pHalfW = (pRect.width * 0.5f).coerceAtLeast(80.dp.toPx())
-        val pHalfH = (pRect.height * 0.5f).coerceAtLeast(24.dp.toPx())
-        val maxScatterPx = 68.dp.toPx()
-
-        for (dot in pillDots) {
-            val localP = ((p - dot.stagger * 0.48f) / (0.58f - dot.stagger * 0.28f)).coerceIn(0f, 1f)
-            val inv = 1f - localP
-            // Quartic ease-out for ultra-smooth deceleration into the pill shape
-            val scatter = inv * inv * inv * inv
-
-            val fadeIn = (localP * 1.6f).coerceIn(0f, 1f)
-            val dissolveRaw = ((p - 0.44f) / 0.38f).coerceIn(0f, 1f)
-            val dissolve = dissolveRaw * dissolveRaw * (3f - 2f * dissolveRaw)
-            val dotAlpha = fadeIn * (1f - dissolve)
-            if (dotAlpha <= 0.015f) continue
-
-            val targetX = pCx + dot.u * pHalfW
-            val targetY = pCy + dot.v * pHalfH
-
-            val swirlAngle = dot.scatterAngle + scatter * 0.55f
-            val dist = maxScatterPx * dot.scatterDistFactor * scatter
-            val cx = targetX + kotlin.math.cos(swirlAngle).toFloat() * dist
-            val cy = targetY + kotlin.math.sin(swirlAngle).toFloat() * dist + scatter * 32.dp.toPx()
-
-            val dotColor = when (dot.toneIdx) {
-                0 -> Color.White
-                1 -> colorPrimary
-                2 -> colorTertiary
-                else -> colorSecondary
-            }
-            val r = dot.radiusDp.dp.toPx() * (0.72f + 0.28f * localP) * (1f - dissolve * 0.48f)
-            drawCircle(
-                color = dotColor.copy(alpha = (dotAlpha * 0.82f).coerceIn(0f, 1f)),
-                radius = r,
-                center = Offset(cx, cy)
-            )
-        }
-
-        if (chipBounds != null) {
-            val cCx = (chipBounds.left + chipBounds.right) * 0.5f
-            val cCy = (chipBounds.top + chipBounds.bottom) * 0.5f
-            val cHalfW = (chipBounds.width * 0.5f).coerceAtLeast(48.dp.toPx())
-            val cHalfH = (chipBounds.height * 0.5f).coerceAtLeast(14.dp.toPx())
-            val chipScatterPx = 46.dp.toPx()
-
-            for (dot in chipDots) {
-                val localP = ((p - 0.06f - dot.stagger * 0.42f) / 0.52f).coerceIn(0f, 1f)
-                val inv = 1f - localP
-                val scatter = inv * inv * inv * inv
-                val fadeIn = (localP * 1.5f).coerceIn(0f, 1f)
-                val dissolveRaw = ((p - 0.46f) / 0.36f).coerceIn(0f, 1f)
-                val dissolve = dissolveRaw * dissolveRaw * (3f - 2f * dissolveRaw)
-                val dotAlpha = fadeIn * (1f - dissolve)
-                if (dotAlpha <= 0.015f) continue
-
-                val targetX = cCx + dot.u * cHalfW
-                val targetY = cCy + dot.v * cHalfH
-                val dist = chipScatterPx * dot.scatterDistFactor * scatter
-                val cx = targetX + kotlin.math.cos(dot.scatterAngle).toFloat() * dist
-                val cy = targetY + kotlin.math.sin(dot.scatterAngle).toFloat() * dist + scatter * 18.dp.toPx()
-
-                val dotColor = when (dot.toneIdx) {
-                    0 -> Color.White
-                    1 -> colorPrimary
-                    else -> colorTertiary
-                }
-                drawCircle(
-                    color = dotColor.copy(alpha = (dotAlpha * 0.78f).coerceIn(0f, 1f)),
-                    radius = dot.radiusDp.dp.toPx() * (1f - dissolve * 0.45f),
-                    center = Offset(cx, cy)
-                )
-            }
-        }
-    }
+float hash21(float2 p) {
+    p = fract(p * float2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
 }
+
+half4 main(float2 fragCoord) {
+    float p = clamp(uProgress, 0.0, 1.0);
+    float inv = 1.0 - p;
+    float disperse = inv * inv;
+
+    // Fine 3.5px micro-grain cells that condense inward into the actual panel surface
+    float2 cell = floor(fragCoord / 3.5);
+    float h1 = hash21(cell);
+    float h2 = hash21(cell + 19.37);
+    float angle = h1 * 6.28318;
+    float mag = (6.0 + h2 * 26.0) * disperse;
+    float2 offset = float2(cos(angle) * mag * 0.72, sin(angle) * mag * 0.55 + disperse * 18.0);
+
+    float2 sampleCoord = clamp(fragCoord + offset, float2(0.0), uResolution - float2(1.0));
+    half4 col = composable.eval(sampleCoord);
+
+    // Soft per-grain condensation threshold so pixels smoothly materialize without harsh pop
+    float grainReveal = smoothstep(h2 * 0.42, h2 * 0.42 + 0.52, p);
+    float shimmer = 1.0 + disperse * 0.22 * h1;
+    half a = half(float(col.a) * grainReveal);
+    return half4(col.rgb * half(shimmer * grainReveal), a);
+}
+"""
