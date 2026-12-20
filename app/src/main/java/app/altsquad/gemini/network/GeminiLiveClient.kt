@@ -106,6 +106,9 @@ class GeminiLiveClient(
     private val _isExecutingTool = MutableStateFlow(false)
     val isExecutingTool: StateFlow<Boolean> = _isExecutingTool.asStateFlow()
 
+    private val _activeToolLabel = MutableStateFlow<String?>(null)
+    val activeToolLabel: StateFlow<String?> = _activeToolLabel.asStateFlow()
+
     private val _isTaskActive = MutableStateFlow(false)
     val isTaskActive: StateFlow<Boolean> = _isTaskActive.asStateFlow()
 
@@ -698,6 +701,18 @@ class GeminiLiveClient(
                         hasActiveUiTask = true
                         _isTaskActive.value = true
                         lastToolName = name
+                        _activeToolLabel.value = when (name) {
+                            "open_app" -> "Открываю..."
+                            "tap_target", "tap_point" -> "Нажимаю..."
+                            "type_text" -> "Ввожу текст..."
+                            "scroll", "swipe_gesture", "drag_path" -> "Листаю..."
+                            "press_key" -> "Нажимаю кнопку..."
+                            "device_control" -> "Меняю настройку..."
+                            "batch_actions" -> "Выполняю шаги..."
+                            "observe_screen" -> "Смотрю экран..."
+                            "run_shell" -> "Команда..."
+                            else -> "Выполняю..."
+                        }
                         taskStepCount += 1
 
                         val result = runCatching { handler(name, args) }.getOrElse { err ->
@@ -715,8 +730,12 @@ class GeminiLiveClient(
                         } else {
                             consecutiveFailedTools += 1
                         }
-                        if (!result.response["drift_warning"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
-                            lastToolHadDriftWarning = true
+                        val hasDrift = !result.response["drift_warning"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+                        val screenMoved = result.response["screen_changed"]?.jsonPrimitive?.booleanOrNull == true
+                        if (hasDrift) {
+                            lastToolHadDriftWarning = result.response["can_abort"]?.jsonPrimitive?.booleanOrNull == true
+                        } else if (stepOk && screenMoved) {
+                            lastToolHadDriftWarning = false
                         }
                         if (result.response["needs_user_confirmation"]?.jsonPrimitive?.booleanOrNull == true) {
                             neededConfirmInThisBatch = true
@@ -752,6 +771,7 @@ class GeminiLiveClient(
                 }
             } finally {
                 _isExecutingTool.value = false
+                _activeToolLabel.value = null
                 if (_connectionState.value == LiveConnectionState.CONNECTED) {
                     _statusText.value = when {
                         _isModelSpeaking.value -> "Gemini отвечает..."
@@ -780,10 +800,10 @@ class GeminiLiveClient(
 
     private fun maybeScheduleAutoContinueAfterTurnComplete() {
         if (!hasActiveUiTask || userInterruptedTask || lastToolNeededConfirmation ||
-            lastToolHadDriftWarning || consecutiveFailedTools >= 2 ||
+            lastToolHadDriftWarning || consecutiveFailedTools >= 5 ||
             taskStepCount >= MAX_TASK_STEPS || _isExecutingTool.value
         ) {
-            if (lastToolHadDriftWarning || consecutiveFailedTools >= 2 || taskStepCount >= MAX_TASK_STEPS) {
+            if (lastToolHadDriftWarning || consecutiveFailedTools >= 5 || taskStepCount >= MAX_TASK_STEPS) {
                 resetTaskLoopState(interruptedByUser = false)
             }
             return
@@ -824,7 +844,7 @@ class GeminiLiveClient(
         if (!setupCompleted.get() || !hasActiveUiTask || userInterruptedTask) return
         autoContinueCount += 1
         val goalText = activeUserGoal.ifBlank { "последний запрос пользователя" }
-        val nudge = "[CONTINUE #$autoContinueCount] Цель: «$goalText». Следующий шаг — вызови инструмент молча; готово или нет элемента — вызови finish_task."
+        val nudge = "[CONTINUE #$autoContinueCount | step=$taskStepCount/$MAX_TASK_STEPS] Цель: «$goalText». Задача НЕ завершена. Молча вызови следующий инструмент. Если предыдущий шаг не сработал — попробуй другую стратегию (другой элемент, scroll DOWN/UP, BACK, open_app). Не вызывай finish_task, пока результат реально не виден на свежем экране."
         val payload = buildJsonObject {
             put("clientContent", buildJsonObject {
                 put("turns", buildJsonArray {
@@ -1102,7 +1122,7 @@ class GeminiLiveClient(
                         sendImageFrameWithDedup(jpeg, allowHeartbeat = true)
                     }
                 }
-                val targetInterval = if (_isTaskActive.value) 180L else 420L
+                val targetInterval = if (_isTaskActive.value) 450L else 520L
                 val elapsed = System.currentTimeMillis() - loopStart
                 delay((targetInterval - elapsed).coerceAtLeast(35L))
             }
@@ -1176,12 +1196,11 @@ class GeminiLiveClient(
         private const val INPUT_SAMPLE_RATE = 16_000
         private const val OUTPUT_SAMPLE_RATE = 24_000
         private const val INPUT_CHUNK_BYTES = 3_200 // 100 ms of 16 kHz 16-bit mono PCM
-        private const val MAX_AUTO_CONTINUES = 3
-        private const val MAX_TASK_STEPS = 12
+        private const val MAX_AUTO_CONTINUES = 8
+        private const val MAX_TASK_STEPS = 24
         private val FINAL_SPOKEN_MARKERS = listOf(
-            "готово", "выполнено", "сделано", "задача выполнена", "завершил", "завершено",
-            "не удалось", "не получилось", "не нашёл", "не нашел", "подтверди", "подтвердите",
-            "отменил", "остановил", "остановился"
+            "готово", "выполнено", "сделано", "задача выполнена", "завершено",
+            "подтверди", "подтвердите", "отменил"
         )
 
         const val DEFAULT_VOICE = "Aoede"
@@ -1239,7 +1258,7 @@ class GeminiLiveClient(
             5. СТРОГО ПО ЦЕЛИ — НИКАКИХ СЛУЧАЙНЫХ КЛИКОВ:
                - Делай ТОЛЬКО шаги, которые напрямую ведут к исходному запросу пользователя.
                - ЗАПРЕЩЕНО тыкать «всё подряд», нажимать случайные кнопки «на всякий случай», открывать рекламу, рекомендации или посторонние разделы.
-               - Красные метки [1]..[N] теперь стоят только на реально кликабельных элементах. Если нужной кнопки нет на экране — сделай максимум 1–2 осмысленных скролла или BACK. Если всё равно не нашёл или получил drift_warning — НЕ тыкай наугад, вызови finish_task и честно скажи пользователю.
+               - ЗАПРЕЩЕНО сдаваться после 1–2 попыток или говорить «не удалось / не получилось». Если элемента нет или drift_warning — обязательно перепробуй реальные альтернативы: другой элемент, scroll DOWN (до 3 раз), scroll UP, BACK (до 2 раз) или повторный open_app.
             6. БЕЗ ГАЛЛЮЦИНАЦИЙ: никогда не говори «Готово», пока реально не выполнил все шаги с ok=true и не увидел результат на свежем кадре.
             7. Вопросы без действий («что на экране», «прочитай») — отвечай сразу по живому видеопотоку, инструменты не вызывай.
             8. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — остановись и спроси подтверждение голосом.
