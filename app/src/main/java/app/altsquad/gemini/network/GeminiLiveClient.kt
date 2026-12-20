@@ -837,6 +837,8 @@ class GeminiLiveClient(
 
     private fun startAudioPipeline() {
         stopAudioPipeline()
+        app.altsquad.gemini.voice.VoiceMatchService.setTemporarilyPaused(true)
+        app.altsquad.gemini.assistant.AssistantOverlayHolder.isLiveSessionOpen = true
         playbackChannel = Channel(Channel.UNLIMITED)
         startAudioPlayback()
         startAudioCapture()
@@ -1042,6 +1044,8 @@ class GeminiLiveClient(
         _outputLevel.value = 0f
         _isModelSpeaking.value = false
         _isExecutingTool.value = false
+        app.altsquad.gemini.assistant.AssistantOverlayHolder.isLiveSessionOpen = false
+        app.altsquad.gemini.voice.VoiceMatchService.setTemporarilyPaused(false)
     }
 
     private fun recordSessionDurationIfActive() {
