@@ -1,5 +1,6 @@
 package app.altsquad.gemini.shizuku
 
+import app.altsquad.gemini.assistant.AssistContextStore
 import app.altsquad.gemini.assistant.NimbusAccessibilityService
 
 import android.content.Context
@@ -18,6 +19,7 @@ import android.graphics.RectF
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -152,14 +154,7 @@ class ShizukuBridge(context: Context) {
             if (refreshStatus() != ShizukuStatus.READY) {
                 throw IllegalStateException("Shizuku не подключён или не выдано разрешение")
             }
-            val method = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java
-            )
-            method.isAccessible = true
-            val proc = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+            val proc = newProcessMethod.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
             val stdout = proc.inputStream.bufferedReader().use { it.readText() }
             val stderr = proc.errorStream.bufferedReader().use { it.readText() }
             proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
@@ -211,20 +206,37 @@ class ShizukuBridge(context: Context) {
         }
     }
 
+    @Volatile
+    private var cachedFgActivity: String? = null
+    @Volatile
+    private var cachedFgAtMs: Long = 0L
+
+    fun invalidateForegroundCache() {
+        cachedFgAtMs = 0L
+        AssistContextStore.invalidate()
+    }
+
     suspend fun getForegroundActivity(): String? = withContext(Dispatchers.IO) {
-        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        val a11yPkg = NimbusAccessibilityService.instance?.getForegroundPackage()
+        val now = System.currentTimeMillis()
+        val cached = cachedFgActivity
+        if (!cached.isNullOrBlank() && (now - cachedFgAtMs) < 900L) {
+            if (a11yPkg.isNullOrBlank() || cached.startsWith("$a11yPkg/")) {
+                return@withContext cached
+            }
+        }
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext a11yPkg
         val out = runShell(
-            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 2",
+            "(dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 2) || true; echo '---'; (dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2) || true",
             timeoutSeconds = 3L
         ).getOrNull().orEmpty()
-        val compRegex = Regex("""([a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+)""")
-        compRegex.findAll(out)
+        val found = COMP_REGEX.findAll(out)
             .map { it.groupValues[1] }
             .firstOrNull { !it.startsWith("app.altsquad.gemini/") }
-            ?: run {
-                val win = runShell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2", timeoutSeconds = 3L).getOrNull().orEmpty()
-                compRegex.findAll(win).map { it.groupValues[1] }.firstOrNull { !it.startsWith("app.altsquad.gemini/") }
-            }
+            ?: a11yPkg
+        cachedFgActivity = found
+        cachedFgAtMs = System.currentTimeMillis()
+        found
     }
 
     private fun sharedShellCacheDir(): File {
@@ -906,21 +918,18 @@ class ShizukuBridge(context: Context) {
             )
         }
         val lower = command.lowercase()
+        val isMutating = lower.contains("monkey ") || lower.contains("am start") || lower.contains("input ")
         val effectiveSettleMs = postSettleMs ?: when {
-            lower.contains("monkey ") || lower.contains("am start") -> 900L
-            lower.contains("input ") -> 450L
-            else -> 100L
+            lower.contains("monkey ") || lower.contains("am start") -> 520L
+            lower.contains("input ") -> 220L
+            else -> 80L
         }
         // IMPORTANT: never redirect $command stdout/stderr directly to a FUSE/app_data file!
         // Piping through `</dev/null 2>&1 | cat` keeps stdout as shell:fifo_file (pipefs),
         // preventing SELinux Binder Failed transaction errors on input/pm/am/cmd.
-        val wrapped = if (captureVisualAfter && effectiveSettleMs >= 150L) {
-            val settleSec = (effectiveSettleMs.coerceIn(150L, 2000L) / 1000.0)
-            "( $command ) </dev/null 2>&1 | cat; sleep $settleSec"
-        } else {
-            "( $command ) </dev/null 2>&1 | cat"
-        }
+        val wrapped = "( $command ) </dev/null 2>&1 | cat"
         val res = runShell(wrapped, timeoutSeconds = timeoutSeconds)
+        if (isMutating) invalidateForegroundCache()
         val textOut = res.getOrElse { err ->
             "Ошибка выполнения: ${err.message ?: "нет доступа Shizuku"}"
         }.ifBlank { "(пустой вывод)" }
@@ -936,9 +945,20 @@ class ShizukuBridge(context: Context) {
             )
         }
 
+        if (effectiveSettleMs >= 80L) {
+            delay(effectiveSettleMs.coerceIn(80L, 1200L))
+        }
+
         coroutineScope {
-            val shotDeferred = async { captureScreenJpeg(maxWidth = 540, quality = 60) }
-            val uiDeferred = async { dumpUiElementsSummary() }
+            val shotDeferred = async { captureFastScreenJpeg(maxWidth = 540, quality = 60) }
+            val uiDeferred = async {
+                val fastNodes = dumpUiNodes(maxItems = 35)
+                if (fastNodes.isNotEmpty()) {
+                    fastNodes.joinToString("\n") { "[${it.markId}] ${it.displayTag()}" }
+                } else {
+                    dumpUiElementsSummary()
+                }
+            }
             val fgDeferred = async { getForegroundActivity() }
             val afterShot = shotDeferred.await()
             val uiSummary = uiDeferred.await()
@@ -955,6 +975,17 @@ class ShizukuBridge(context: Context) {
     }
 
     companion object {
+        private val newProcessMethod by lazy {
+            Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+        }
+        private val COMP_REGEX = Regex("""([a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+)""")
+        private val WM_SIZE_REGEX = Regex("""(\d{3,4})x(\d{3,4})""")
+        private val WM_OVERRIDE_REGEX = Regex("""Override size:\s*(\d{3,4})x(\d{3,4})""", RegexOption.IGNORE_CASE)
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1715
     }
 }
