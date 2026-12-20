@@ -152,6 +152,15 @@ class GeminiLiveClient(
     private var autoContinueCount: Int = 0
     @Volatile
     private var currentModelTurnSpoken: String = ""
+    @Volatile
+    private var activeUserGoal: String = ""
+    @Volatile
+    private var consecutiveFailedTools: Int = 0
+    @Volatile
+    private var lastToolHadDriftWarning: Boolean = false
+
+    val currentUserGoal: String
+        get() = activeUserGoal
 
     private val setupCompleted = AtomicBoolean(false)
     private val intentionalClose = AtomicBoolean(false)
@@ -240,6 +249,8 @@ class GeminiLiveClient(
         lastToolNeededConfirmation = false
         taskStepCount = 0
         autoContinueCount = 0
+        consecutiveFailedTools = 0
+        lastToolHadDriftWarning = false
         currentModelTurnSpoken = ""
     }
 
@@ -325,6 +336,8 @@ class GeminiLiveClient(
                 put("turnComplete", true)
             })
         }
+        resetTaskLoopState(interruptedByUser = false)
+        activeUserGoal = trimmed.take(240)
         ws.send(payload.toString())
         appendTranscript(isUser = true, delta = trimmed, replaceLast = false, markFinal = true)
     }
@@ -555,9 +568,13 @@ class GeminiLiveClient(
             val inputTranscription = (serverContent["inputTranscription"] as? JsonObject)
                 ?.get("text")?.let { it as? JsonPrimitive }?.contentOrNull
             if (!inputTranscription.isNullOrBlank()) {
-                // Fresh user speech starts a new task turn cleanly
+                // Fresh user speech starts a new task turn cleanly and updates the pinned goal
                 resetTaskLoopState(interruptedByUser = false)
                 appendTranscript(isUser = true, delta = inputTranscription, replaceLast = true, markFinal = false)
+                val latestUserLine = _transcript.value.lastOrNull { it.isUser }?.text?.trim().orEmpty()
+                if (latestUserLine.isNotEmpty()) {
+                    activeUserGoal = latestUserLine.take(240)
+                }
             }
 
             val outputTranscription = (serverContent["outputTranscription"] as? JsonObject)
@@ -656,6 +673,15 @@ class GeminiLiveClient(
                                 }
                             )
                         }
+                        val stepOk = result.response["ok"]?.jsonPrimitive?.booleanOrNull ?: true
+                        if (stepOk) {
+                            consecutiveFailedTools = 0
+                        } else {
+                            consecutiveFailedTools += 1
+                        }
+                        if (!result.response["drift_warning"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+                            lastToolHadDriftWarning = true
+                        }
                         if (result.response["needs_user_confirmation"]?.jsonPrimitive?.booleanOrNull == true) {
                             neededConfirmInThisBatch = true
                         }
@@ -713,7 +739,13 @@ class GeminiLiveClient(
     }
 
     private fun maybeScheduleAutoContinueAfterTurnComplete() {
-        if (!hasActiveUiTask || userInterruptedTask || lastToolNeededConfirmation || _isExecutingTool.value) {
+        if (!hasActiveUiTask || userInterruptedTask || lastToolNeededConfirmation ||
+            lastToolHadDriftWarning || consecutiveFailedTools >= 2 ||
+            taskStepCount >= MAX_TASK_STEPS || _isExecutingTool.value
+        ) {
+            if (lastToolHadDriftWarning || consecutiveFailedTools >= 2 || taskStepCount >= MAX_TASK_STEPS) {
+                resetTaskLoopState(interruptedByUser = false)
+            }
             return
         }
         val spoken = currentModelTurnSpoken.trim()
@@ -758,9 +790,11 @@ class GeminiLiveClient(
         val ws = webSocket ?: return
         if (!setupCompleted.get() || !hasActiveUiTask || userInterruptedTask) return
         autoContinueCount += 1
-        val nudge = "[AUTO_CONTINUE #$autoContinueCount] Задача пользователя ещё не закрыта (finish_task не вызывался). " +
-            "Посмотри на актуальный экран: если цель ещё не достигнута, МОЛЧА и НЕМЕДЛЕННО вызови следующий инструмент (или batch_actions). " +
-            "Если задача уже полностью выполнена — просто вызови finish_task и коротко скажи «Готово»."
+        val goalText = activeUserGoal.ifBlank { "последний запрос пользователя" }
+        val nudge = "[AUTO_CONTINUE #$autoContinueCount] ИСХОДНАЯ ЦЕЛЬ ПОЛЬЗОВАТЕЛЯ: «$goalText». " +
+            "Посмотри на текущий экран: если остался конкретный шаг именно для ЭТОЙ цели — МОЛЧА вызови его. " +
+            "СТРОГО ЗАПРЕЩЕНО отклоняться от цели или нажимать случайные кнопки. " +
+            "Если цель уже достигнута или нужного элемента нет — сразу вызови finish_task и коротко скажи итог."
         val payload = buildJsonObject {
             put("clientContent", buildJsonObject {
                 put("turns", buildJsonArray {
@@ -1091,7 +1125,8 @@ class GeminiLiveClient(
         private const val INPUT_SAMPLE_RATE = 16_000
         private const val OUTPUT_SAMPLE_RATE = 24_000
         private const val INPUT_CHUNK_BYTES = 3_200 // 100 ms of 16 kHz 16-bit mono PCM
-        private const val MAX_AUTO_CONTINUES = 6
+        private const val MAX_AUTO_CONTINUES = 3
+        private const val MAX_TASK_STEPS = 12
         private val FINAL_SPOKEN_MARKERS = listOf(
             "готово", "выполнено", "сделано", "задача выполнена", "завершил", "завершено",
             "не удалось", "не получилось", "не нашёл", "не нашел", "подтверди", "подтвердите",
@@ -1150,9 +1185,13 @@ class GeminiLiveClient(
                - Для текстовых кнопок, иконок без подписи, картинок, WebView или игр — tap_target(target="точное описание") (движок сам прицелится через UI-дерево и Gemini Decision 2 SoM/сетку с твоим контекстом).
                - tap_point(x, y) — только для долгого тапа, двойного тапа, ползунка или карты.
                - swipe_gesture / drag_path — для любых произвольных и кривых свайпов.
-            5. БЕЗ ГАЛЛЮЦИНАЦИЙ: никогда не говори «Готово», пока реально не выполнил все шаги с ok=true и не увидел результат на свежем кадре. Если ok=false или screen_changed=false — сразу сделай корректирующий шаг, а не сдавайся.
-            6. Вопросы без действий («что на экране», «прочитай») — отвечай сразу по живому видеопотоку, инструменты не вызывай.
-            7. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — остановись и спроси подтверждение голосом.
+            5. СТРОГО ПО ЦЕЛИ — НИКАКИХ СЛУЧАЙНЫХ КЛИКОВ:
+               - Делай ТОЛЬКО шаги, которые напрямую ведут к исходному запросу пользователя.
+               - ЗАПРЕЩЕНО тыкать «всё подряд», нажимать случайные кнопки «на всякий случай», открывать рекламу, рекомендации или посторонние разделы.
+               - Красные метки [1]..[N] теперь стоят только на реально кликабельных элементах. Если нужной кнопки нет на экране — сделай максимум 1–2 осмысленных скролла или BACK. Если всё равно не нашёл или получил drift_warning — НЕ тыкай наугад, вызови finish_task и честно скажи пользователю.
+            6. БЕЗ ГАЛЛЮЦИНАЦИЙ: никогда не говори «Готово», пока реально не выполнил все шаги с ok=true и не увидел результат на свежем кадре.
+            7. Вопросы без действий («что на экране», «прочитай») — отвечай сразу по живому видеопотоку, инструменты не вызывай.
+            8. Если toolResponse вернул needs_user_confirmation=true (оплата, удаление, пароль) — остановись и спроси подтверждение голосом.
         """.trimIndent()
 
         fun buildDiveShizukuTools(): JsonArray = buildJsonArray {

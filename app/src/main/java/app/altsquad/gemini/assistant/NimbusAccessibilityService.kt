@@ -117,8 +117,8 @@ class NimbusAccessibilityService : AccessibilityService() {
                 val clickable = node.isClickable || node.isLongClickable || node.isCheckable
                 val editable = node.isEditable || cls.contains("EditText", ignoreCase = true)
 
-                if (inside && bw >= 12 && bh >= 12 && (clickable || editable || label.isNotEmpty())) {
-                    val isGiantWrapper = bw >= (screenW * 92) / 100 && bh >= (screenH * 88) / 100 && label.isEmpty() && !editable
+                if (inside && bw >= 12 && bh >= 12 && (clickable || editable)) {
+                    val isGiantWrapper = bw >= (screenW * 92) / 100 && bh >= (screenH * 85) / 100 && !editable
                     if (!isGiantWrapper) {
                         raw.add(
                             UiNode(
@@ -154,9 +154,11 @@ class NimbusAccessibilityService : AccessibilityService() {
                 val key = "${n.x1 / 16}_${n.y1 / 16}_${n.x2 / 16}_${n.y2 / 16}_${n.label}"
                 if (!dedup.containsKey(key)) dedup[key] = n
             }
-            val priority = dedup.values.filter { it.clickable || it.editable }
-            val secondary = dedup.values.filter { !it.clickable && !it.editable && it.label.isNotEmpty() }
-            (priority + secondary).take(maxItems).mapIndexed { idx, n -> n.copy(markId = idx + 1) }
+            // Only genuinely clickable or editable UI controls receive SoM [1]..[N] marks (never static TextViews)
+            dedup.values
+                .filter { it.clickable || it.editable }
+                .take(maxItems)
+                .mapIndexed { idx, n -> n.copy(markId = idx + 1) }
         }.getOrDefault(emptyList())
     }
 

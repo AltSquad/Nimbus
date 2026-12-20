@@ -42,11 +42,20 @@ class ShizukuDiveEngine(
     private val decisionClient: GeminiDecisionClient,
     private val apiKeyProvider: () -> String,
     private val onHideOverlayForCapture: suspend (Boolean) -> Unit,
-    private val conversationContextProvider: () -> String = { "" }
+    private val conversationContextProvider: () -> String = { "" },
+    private val activeUserGoalProvider: () -> String = { "" }
 ) {
     private val recentSteps = ArrayDeque<String>(8)
     @Volatile
     private var lastNodes: List<UiNode> = emptyList()
+    @Volatile
+    private var lastTrackedGoal: String = ""
+    @Volatile
+    private var consecutiveNoChangeCount: Int = 0
+    @Volatile
+    private var lastTapCoordSignature: String = ""
+    @Volatile
+    private var sameTapRepeatCount: Int = 0
 
     fun updateCachedNodes(nodes: List<UiNode>) {
         if (nodes.isNotEmpty()) {
@@ -138,6 +147,7 @@ class ShizukuDiveEngine(
 
         val res = shizukuBridge.runShell(cmd, timeoutSeconds = 6L)
         delay(550)
+        GeminiVoiceInteractionService.requestSilentAssistRefresh()
         return verifiedScreenOutcome(
             actionSummary = if (res.isSuccess) "Открыто: $appName" else "Ошибка запуска: $appName",
             shellOk = res.isSuccess
@@ -569,7 +579,16 @@ class ShizukuDiveEngine(
             }
         }
 
-        val nodes = shizukuBridge.dumpUiNodes(maxItems = 60)
+        var nodes = shizukuBridge.dumpUiNodes(maxItems = 60)
+        if (nodes.size < 3) {
+            if (GeminiVoiceInteractionService.requestSilentAssistRefresh()) {
+                delay(180)
+            }
+            val assistNodes = AssistContextStore.getFreshClickableNodes()
+            if (assistNodes.size > nodes.size) {
+                nodes = assistNodes
+            }
+        }
         lastNodes = nodes
 
         // Sensitive screen guard (Dive Makeup style)
@@ -600,7 +619,8 @@ class ShizukuDiveEngine(
 
         // 2. Tier 1: 0 ms UNAMBIGUOUS UI-tree match (if multiple similar buttons exist, let Decision 2 disambiguate!)
         if (target.isNotEmpty()) {
-            val directMatch = findUnambiguousTreeMatch(nodes, target)
+            val (sw, sh) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
+            val directMatch = findUnambiguousTreeMatch(nodes, target, sw, sh)
             if (directMatch != null) {
                 return executeTapAndVerify(directMatch, "L1 tree: ${directMatch.label.ifEmpty { directMatch.resourceId }}")
             }
@@ -734,6 +754,13 @@ class ShizukuDiveEngine(
     }
 
     private suspend fun executeTapAndVerify(node: UiNode, reason: String): DiveStepOutcome {
+        val coordSig = "${node.centerX / 24}_${node.centerY / 24}"
+        if (coordSig == lastTapCoordSignature) {
+            sameTapRepeatCount += 1
+        } else {
+            lastTapCoordSignature = coordSig
+            sameTapRepeatCount = 1
+        }
         AiCursorController.showTap(node.centerX.toFloat(), node.centerY.toFloat())
         val res = shizukuBridge.runShell("input tap ${node.centerX} ${node.centerY}", timeoutSeconds = 4L)
         delay(300)
@@ -748,18 +775,41 @@ class ShizukuDiveEngine(
         val nodes = shizukuBridge.dumpUiNodes(maxItems = 45)
         lastNodes = nodes
         val compact = formatCompactNodes(nodes, 25)
+        val currentGoal = runCatching { activeUserGoalProvider().trim() }.getOrDefault("")
+        if (currentGoal.isNotEmpty() && currentGoal != lastTrackedGoal) {
+            lastTrackedGoal = currentGoal
+            consecutiveNoChangeCount = 0
+            sameTapRepeatCount = 0
+            lastTapCoordSignature = ""
+        }
         val newSig = "$fg|${compact.take(240)}"
         val screenChanged = lastScreenSignature.isEmpty() || (newSig != lastScreenSignature)
         lastScreenSignature = newSig
+        if (screenChanged) {
+            consecutiveNoChangeCount = 0
+            sameTapRepeatCount = 0
+            GeminiVoiceInteractionService.requestSilentAssistRefresh()
+        } else {
+            consecutiveNoChangeCount += 1
+        }
+        val driftWarning = when {
+            !screenChanged && sameTapRepeatCount >= 2 ->
+                "Повторное нажатие в ту же точку не изменило экран. НЕ кликай случайные кнопки — прокрути к нужной цели или вызови finish_task и сообщи пользователю."
+            consecutiveNoChangeCount >= 3 ->
+                "Экран не меняется уже $consecutiveNoChangeCount шага подряд. Остановись (finish_task) и честно скажи пользователю, что не получается, НЕ тыкай посторонние элементы."
+            else -> null
+        }
         recordStep("$actionSummary (screen_changed=$screenChanged, fg=${fg.substringAfterLast('/')})")
         val freshFrame = shizukuBridge.captureFastScreenJpeg(maxWidth = 512, quality = 56, overlayNodes = nodes.take(35))
         return DiveStepOutcome(
             toolResponse = buildJsonObject {
-                put("ok", shellOk)
+                put("ok", shellOk && driftWarning == null)
                 put("action", actionSummary)
+                if (currentGoal.isNotEmpty()) put("user_goal", currentGoal.take(140))
                 put("foreground_activity", fg)
                 put("screen_changed", screenChanged)
                 put("fresh_frame_sent", freshFrame != null)
+                if (driftWarning != null) put("drift_warning", driftWarning)
                 put("elements", compact)
             },
             somFrameToStream = freshFrame,
@@ -908,11 +958,19 @@ class ShizukuDiveEngine(
     }
 
     private fun buildDecisionContext(): String {
+        val goal = runCatching { activeUserGoalProvider().trim() }.getOrDefault("")
+        val assistCtx = AssistContextStore.buildCompactContext()
         val convo = runCatching { conversationContextProvider().trim() }.getOrDefault("")
         val steps = synchronized(recentSteps) { recentSteps.toList() }
         return buildString {
+            if (goal.isNotEmpty()) {
+                appendLine("Primary user goal (stay strictly on this goal, never tap unrelated UI): $goal")
+            }
+            if (assistCtx.isNotEmpty()) {
+                appendLine(assistCtx)
+            }
             if (convo.isNotEmpty()) {
-                appendLine(convo.takeLast(700))
+                appendLine(convo.takeLast(600))
             }
             if (steps.isNotEmpty()) {
                 appendLine("Already executed steps:")
@@ -921,21 +979,30 @@ class ShizukuDiveEngine(
         }.trim()
     }
 
-    private fun findUnambiguousTreeMatch(nodes: List<UiNode>, query: String): UiNode? {
+    private fun findUnambiguousTreeMatch(
+        nodes: List<UiNode>,
+        query: String,
+        screenW: Int,
+        screenH: Int
+    ): UiNode? {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return null
-        val exactClickable = nodes.filter { (it.clickable || it.editable) && it.label.equals(q, ignoreCase = true) }
+        val maxCompactArea = (screenW.toLong() * screenH.toLong() * 28L) / 100L
+        val compactInteractive = nodes.filter { n ->
+            if (!n.clickable && !n.editable) return@filter false
+            val area = (n.x2 - n.x1).coerceAtLeast(1).toLong() * (n.y2 - n.y1).coerceAtLeast(1).toLong()
+            area <= maxCompactArea
+        }
+
+        // 1. Exact label match on a single compact clickable/editable control (never static TextViews!)
+        val exactClickable = compactInteractive.filter { it.label.equals(q, ignoreCase = true) }
         if (exactClickable.size == 1) return exactClickable.first()
-        if (exactClickable.size > 1) return null // Ambiguous -> let Decision 2 disambiguate visually!
+        if (exactClickable.size > 1) return null // Ambiguous -> Decision 2 disambiguates visually
 
-        val exactAny = nodes.filter { it.label.equals(q, ignoreCase = true) }
-        if (exactAny.size == 1) return exactAny.first()
-        if (exactAny.size > 1) return null
-
-        // Single clear startsWith/contains match among clickable nodes
-        val partialClickable = nodes.filter {
-            (it.clickable || it.editable) &&
-                (it.label.lowercase().contains(q) || it.resourceId.lowercase().contains(q))
+        // 2. Single clear match on a compact non-container control (skip aggregated 'A · B' rows -> Decision 2!)
+        val partialClickable = compactInteractive.filter { n ->
+            !n.label.contains(" · ") &&
+                (n.label.lowercase().contains(q) || n.resourceId.lowercase().contains(q))
         }
         if (partialClickable.size == 1) return partialClickable.first()
         return null
