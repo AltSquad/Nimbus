@@ -1,5 +1,7 @@
 package app.altsquad.gemini.assistant
 
+import android.app.assist.AssistContent
+import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -50,11 +52,41 @@ import java.io.FileOutputStream
 
 object AssistantConstants {
     const val EXTRA_START_ASSISTANT = "app.altsquad.gemini.START_ASSISTANT"
+    const val EXTRA_SILENT_ASSIST_REFRESH = "app.altsquad.gemini.SILENT_ASSIST_REFRESH"
 }
 
 class GeminiVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
+        instance = this
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    companion object {
+        @Volatile
+        var instance: GeminiVoiceInteractionService? = null
+            private set
+
+        @Volatile
+        private var lastSilentRefreshMs: Long = 0L
+
+        fun requestSilentAssistRefresh(force: Boolean = false): Boolean {
+            val svc = instance ?: return false
+            val now = System.currentTimeMillis()
+            if (!force && (now - lastSilentRefreshMs) < 1400L) return false
+            lastSilentRefreshMs = now
+            return runCatching {
+                val args = Bundle().apply {
+                    putBoolean(AssistantConstants.EXTRA_SILENT_ASSIST_REFRESH, true)
+                }
+                svc.showSession(args, VoiceInteractionSession.SHOW_WITH_ASSIST)
+                true
+            }.getOrDefault(false)
+        }
     }
 }
 
@@ -184,6 +216,11 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         super.onPrepareShow(args, showFlags)
+        if (args?.getBoolean(AssistantConstants.EXTRA_SILENT_ASSIST_REFRESH, false) == true &&
+            minimizedTouchRect != null
+        ) {
+            return
+        }
         window?.window?.let { win ->
             win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             win.setWindowAnimations(0)
@@ -313,6 +350,29 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
         }
     }
 
+    override fun onHandleAssist(state: AssistState) {
+        super.onHandleAssist(state)
+        val structure = state.assistStructure
+        val content = state.assistContent
+        sessionScope.launch(Dispatchers.Default) {
+            runCatching {
+                AssistContextStore.updateFromAssist(context.applicationContext, structure, content)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onHandleAssist(data: Bundle?, structure: AssistStructure?, content: AssistContent?) {
+        super.onHandleAssist(data, structure, content)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            sessionScope.launch(Dispatchers.Default) {
+                runCatching {
+                    AssistContextStore.updateFromAssist(context.applicationContext, structure, content)
+                }
+            }
+        }
+    }
+
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         super.onHandleScreenshot(screenshot)
         if (screenshot == null) return
@@ -343,6 +403,11 @@ class GeminiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        if (args?.getBoolean(AssistantConstants.EXTRA_SILENT_ASSIST_REFRESH, false) == true &&
+            minimizedTouchRect != null
+        ) {
+            return
+        }
         minimizedTouchRect = null
         updateMinimizedWindowFocusability(false)
         refreshSettingsAsync()

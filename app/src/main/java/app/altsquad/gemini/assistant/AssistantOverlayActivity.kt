@@ -754,7 +754,8 @@ fun AssistantOverlayContent(
                     val role = if (item.isUser) "Пользователь" else "Ассистент"
                     "$role: ${item.text}"
                 }
-            }
+            },
+            activeUserGoalProvider = { liveClient.currentUserGoal }
         )
     }
     fun startLiveDiveAgent(): Boolean {
