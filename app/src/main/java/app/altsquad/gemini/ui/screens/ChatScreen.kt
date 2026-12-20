@@ -31,8 +31,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckCircleOutlinelist
+import androidx.compose.material.icons.rounded.CheckCircleOutline
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
