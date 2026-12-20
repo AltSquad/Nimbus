@@ -98,7 +98,6 @@ internal fun VoiceMatchSettingsSection() {
     SettingsGroup(title = "Голосовая активация (Voice Match)") {
         SettingsToggleCard(
             position = SegmentedPosition.FIRST,
-            icon = Icons.Rounded.GraphicEq,
             title = "Запуск по фразе (аналог Hey Google)",
             subtitle = if (config.enabled) {
                 "Статус: $runtimeStatus · обучено $trainedCount/${config.phrases.size}"
@@ -129,7 +128,6 @@ internal fun VoiceMatchSettingsSection() {
 
         SettingsToggleCard(
             position = SegmentedPosition.MIDDLE,
-            icon = Icons.Rounded.BatterySaver,
             title = "Только при включённом экране",
             subtitle = "Полностью отключает микрофон при погашенном экране (0% расхода в фоне)",
             checked = config.onlyWhenScreenOn,
@@ -142,7 +140,6 @@ internal fun VoiceMatchSettingsSection() {
 
         SettingsToggleCard(
             position = SegmentedPosition.MIDDLE,
-            icon = Icons.Rounded.VerifiedUser,
             title = "Узнавать только мой голос",
             subtitle = "Проверка голосового отпечатка (отсекает чужие голоса и видео)",
             checked = config.speakerLockEnabled,
@@ -154,7 +151,7 @@ internal fun VoiceMatchSettingsSection() {
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = segmentedShape(SegmentedPosition.LAST),
+            shape = segmentedCardShape(SegmentedPosition.LAST),
             color = MaterialTheme.colorScheme.surfaceContainerHigh
         ) {
             Column(
@@ -204,7 +201,7 @@ internal fun VoiceMatchSettingsSection() {
             }
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = segmentedShape(pos),
+                shape = segmentedCardShape(pos),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh
             ) {
                 Column(

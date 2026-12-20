@@ -180,7 +180,7 @@ internal enum class SegmentedPosition {
     LAST
 }
 
-private fun segmentedCardShape(position: SegmentedPosition): RoundedCornerShape = when (position) {
+internal fun segmentedCardShape(position: SegmentedPosition): RoundedCornerShape = when (position) {
     SegmentedPosition.SINGLE -> RoundedCornerShape(24.dp)
     SegmentedPosition.FIRST -> RoundedCornerShape(
         topStart = 24.dp,
