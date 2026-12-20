@@ -173,7 +173,7 @@ private enum class SettingsPage(val title: String) {
     NETWORK_DIAGNOSTICS("Сеть и диагностика")
 }
 
-private enum class SegmentedPosition {
+internal enum class SegmentedPosition {
     SINGLE,
     FIRST,
     MIDDLE,
@@ -2488,6 +2488,8 @@ private fun VoiceAssistantSubPage(
             )
         }
 
+        VoiceMatchSettingsSection()
+
         SettingsGroup(title = "Голос Gemini Live (3D-агент)") {
             val liveVoices = app.altsquad.gemini.network.GeminiLiveClient.AVAILABLE_VOICES
             val activeLiveVoice = settings.liveVoiceName.ifBlank {
@@ -2877,7 +2879,7 @@ private fun SettingsScrollColumn(
 }
 
 @Composable
-private fun SettingsGroup(
+internal fun SettingsGroup(
     title: String?,
     content: @Composable ColumnScope.() -> Unit
 ) {
@@ -3066,7 +3068,7 @@ private fun SettingsActionCard(
 }
 
 @Composable
-private fun SettingsToggleCard(
+internal fun SettingsToggleCard(
     position: SegmentedPosition,
     title: String,
     subtitle: String,

@@ -20,6 +20,9 @@ class NimbusApp : Application() {
             }
             prevHandler?.uncaughtException(thread, throwable)
         }
+        runCatching {
+            app.altsquad.gemini.voice.VoiceMatchService.syncWithConfig(applicationContext)
+        }
     }
 
     companion object {

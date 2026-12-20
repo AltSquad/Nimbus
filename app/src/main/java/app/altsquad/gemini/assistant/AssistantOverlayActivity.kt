@@ -207,6 +207,12 @@ object AssistantOverlayHolder {
     @Volatile
     var pendingConversationTitle: String? = null
 
+    @Volatile
+    var pendingAutoStartLive: Boolean = false
+
+    @Volatile
+    var isLiveSessionOpen: Boolean = false
+
     fun clearPendingLaunch() {
         pendingPrompt = null
         pendingToolMode = null
@@ -898,6 +904,19 @@ fun AssistantOverlayContent(
         }
         launch {
             entranceRipple.animateTo(1f, tween(durationMillis = 980, easing = FastOutSlowInEasing))
+        }
+        if (AssistantOverlayHolder.pendingAutoStartLive) {
+            AssistantOverlayHolder.pendingAutoStartLive = false
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                isMinimizedToStar = true
+                if (!startLiveDiveAgent()) {
+                    isMinimizedToStar = false
+                }
+            }
         }
     }
 
