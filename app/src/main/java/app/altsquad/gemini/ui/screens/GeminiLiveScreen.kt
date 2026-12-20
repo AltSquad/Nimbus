@@ -99,6 +99,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -114,6 +115,7 @@ import app.altsquad.gemini.network.LiveConnectionState
 import app.altsquad.gemini.network.LiveTranscriptItem
 import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
+import app.altsquad.gemini.ui.theme.expressiveSpatialSpring
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -359,11 +361,9 @@ private fun ApiKeyPoolSetupScreen(
                         placeholder = {
                             Text(
                                 if (selectedProvider == ApiProvider.GEMINI) {
-                                    "AIzaSy...
-AIzaSy..."
+                                    "AIzaSy...\nAIzaSy..."
                                 } else {
-                                    "sk-or-v1-...
-sk-or-v1-..."
+                                    "sk-or-v1-...\nsk-or-v1-..."
                                 }
                             )
                         }
@@ -377,8 +377,7 @@ sk-or-v1-..."
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                                 if (clip.isNotBlank()) {
-                                    bulkInput = if (bulkInput.isBlank()) clip else "$bulkInput
-$clip"
+                                    bulkInput = if (bulkInput.isBlank()) clip else "$bulkInput\n$clip"
                                     NimbusHaptics.tick(context)
                                 }
                             },

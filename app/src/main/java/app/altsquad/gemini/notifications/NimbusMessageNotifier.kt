@@ -102,7 +102,7 @@ object NimbusMessageNotifier {
 
         val preview = cleanText
             .replace(Regex("[#*_`>]+"), "")
-            .replace(Regex("\s+"), " ")
+            .replace(Regex("""\s+"""), " ")
             .take(260)
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

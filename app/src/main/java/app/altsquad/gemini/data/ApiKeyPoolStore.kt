@@ -176,23 +176,36 @@ object ApiKeyPoolStore {
     fun getOrderedCandidates(
         context: Context,
         provider: ApiProvider,
-        excludeKeys: Set<String> = emptySet()
+        excludeKeys: Set<String> = emptySet(),
+        fallbackKey: String? = null
     ): List<String> {
         val now = System.currentTimeMillis()
         val enabled = load(context).keys.filter {
             it.provider == provider && it.enabled && it.key !in excludeKeys
         }
-        if (enabled.isEmpty()) return emptyList()
         val healthy = enabled.filter { !it.isOnCooldown(now) }.sortedBy { it.failureCount }
         val cooling = enabled.filter { it.isOnCooldown(now) }.sortedBy { it.cooldownUntilMs }
-        return (healthy + cooling).map { it.key }
+        val ordered = (healthy + cooling).map { it.key }.toMutableList()
+        val cleanFallback = fallbackKey?.trim().orEmpty()
+        if (cleanFallback.isNotEmpty() && cleanFallback !in excludeKeys && cleanFallback !in ordered) {
+            ordered.add(cleanFallback)
+        }
+        return ordered
     }
 
     fun pickBestKey(
         context: Context,
         provider: ApiProvider,
-        excludeKeys: Set<String> = emptySet()
-    ): String? = getOrderedCandidates(context, provider, excludeKeys).firstOrNull()
+        excludeKeys: Set<String> = emptySet(),
+        fallbackKey: String? = null
+    ): String? = getOrderedCandidates(context, provider, excludeKeys, fallbackKey).firstOrNull()
+
+    fun markKeyFailed(
+        context: Context,
+        rawKey: String,
+        httpCode: Int?,
+        reason: String
+    ) = markKeyFailed(context = context, rawKey = rawKey, reason = reason, httpCode = httpCode)
 
     @Synchronized
     fun markKeyFailed(
