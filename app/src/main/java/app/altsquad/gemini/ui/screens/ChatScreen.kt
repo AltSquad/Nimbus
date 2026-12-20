@@ -31,7 +31,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
-import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircleOutlinelist
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
@@ -6698,7 +6699,7 @@ private fun formatSubagentsStatusLabel(count: Int, isActive: Boolean): String {
     return if (isActive) {
         if (count == 1) "Работает 1 субагент" else "Работает $count $noun"
     } else {
-        if (count == 1) "Завершён 1 субагент" else "Завершено $count $noun"
+        if (count == 1) "Субагент завершил работу" else "Все субагенты завершили работу"
     }
 }
 
@@ -6777,10 +6778,19 @@ private fun SubagentsLiveStatusSection(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            SubagentClusterIcon(
-                isActive = hasActive,
-                color = if (hasActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary
-            )
+            if (hasActive) {
+                SubagentClusterIcon(
+                    isActive = true,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircleOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
             Text(
                 text = formatSubagentsStatusLabel(headerCount, hasActive),
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),

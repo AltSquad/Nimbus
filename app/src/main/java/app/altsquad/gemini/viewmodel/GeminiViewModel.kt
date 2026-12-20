@@ -2656,8 +2656,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 val finalAssistantMsg = activeAfterStream?.messages?.firstOrNull { it.id == assistantMessageId }
                 val lowText = finalAssistantMsg?.text.orEmpty().lowercase()
                 val lowThoughts = finalAssistantMsg?.thoughts.orEmpty().lowercase()
-                val mentionsSubagents = lowText.contains("субагент") || lowText.contains("subagent") ||
-                    lowThoughts.contains("субагент") || lowThoughts.contains("subagent")
+                val combinedLow = "$lowText\n$lowThoughts"
+                val parallelWorkRegex = Regex(
+                    """(?:субагент\w*|sub-?agent\w*|параллельн(?:ых|ые|ого|ыми)\s+(?:разбор|аудит|проверк|исследован|задач|поток|воркер|запрос)|все\s+(?:два|две|три|четыре|пять|\d+)\s+(?:отч[её]т|разбор|аудит|задач))"""
+                )
+                val waitingForReportsRegex = Regex(
+                    """(?:как только\s+(?:все\s+)?(?:(?:два|две|три|четыре|пять|\d+)\s+)?(?:отч[её]т|разбор|аудит|проверк|субагент)[^.!?]{0,40}готов|соберу\s+(?:единый|итоговый)|когда\s+отч[её]т\w*\s+будут\s+готов)"""
+                )
+                val mentionsSubagents = parallelWorkRegex.containsMatchIn(combinedLow) ||
+                    waitingForReportsRegex.containsMatchIn(combinedLow)
                 val hasSubagentSteps = finalAssistantMsg?.taskSteps?.any { it.isSubagent } == true
                 val shouldPollBackgroundTask = (stateSnapshot.isTaskMode || activeAfterStream?.isTaskMode == true) &&
                     !activeAfterStream?.cid.isNullOrBlank() &&
@@ -2672,9 +2679,10 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         } else if (mentionsSubagents) {
                             val inferredCount = when {
-                                Regex("""(?:двух|2|двое)\s+субагент""").containsMatchIn(lowText) -> 2
-                                Regex("""(?:тр[её]х|3|трое)\s+субагент""").containsMatchIn(lowText) -> 3
-                                Regex("""(?:четыр[её]х|4)\s+субагент""").containsMatchIn(lowText) -> 4
+                                Regex("""(?:двух|два|две|2|двое)\s+(?:субагент|параллельн|отч[её]т|разбор|аудит)""").containsMatchIn(combinedLow) -> 2
+                                Regex("""(?:тр[её]х|три|3|трое)\s+(?:субагент|параллельн|отч[её]т|разбор|аудит)""").containsMatchIn(combinedLow) -> 3
+                                Regex("""(?:четыр[её]х|четыре|4|четверо)\s+(?:субагент|параллельн|отч[её]т|разбор|аудит)""").containsMatchIn(combinedLow) -> 4
+                                Regex("""(?:пяти|пять|5)\s+(?:субагент|параллельн|отч[её]т|разбор|аудит)""").containsMatchIn(combinedLow) -> 5
                                 else -> 1
                             }
                             msg.taskSteps + (1..inferredCount).map { idx ->
@@ -2845,11 +2853,23 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
                 val remoteMessages = webClient.loadChatMessages(cid, limit = 60).getOrNull() ?: return@repeat
                 if (remoteMessages.size > baselineMessageCount) {
-                    val updated = remoteMessages.map { m ->
-                        if (m.taskSteps.any { it.isRunning }) {
-                            m.copy(taskSteps = m.taskSteps.map { it.copy(isRunning = false) })
+                    val prevLocalSubs = currentSession.messages
+                        .firstOrNull { it.id == assistantMessageId }
+                        ?.taskSteps
+                        ?.filter { it.isSubagent }
+                        ?.map { it.copy(isRunning = false, status = "Завершён") }
+                        .orEmpty()
+                    val updated = remoteMessages.mapIndexed { idx, m ->
+                        val stopped = if (m.taskSteps.any { it.isRunning }) {
+                            m.copy(taskSteps = m.taskSteps.map { it.copy(isRunning = false, status = if (it.isSubagent) "Завершён" else it.status) })
                         } else {
                             m
+                        }
+                        val isPrevAssistantSlot = !stopped.isUser && idx == baselineMessageCount - 1
+                        if (isPrevAssistantSlot && prevLocalSubs.isNotEmpty() && stopped.taskSteps.none { it.isSubagent }) {
+                            stopped.copy(taskSteps = stopped.taskSteps + prevLocalSubs)
+                        } else {
+                            stopped
                         }
                     }
                     updateSession(sessionId) { session ->
@@ -2878,7 +2898,12 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                 val latestRemoteAssistant = remoteMessages.lastOrNull { !it.isUser }
                 if (latestRemoteAssistant != null) {
                     val remoteSubagents = latestRemoteAssistant.taskSteps.filter { it.isSubagent }
-                    if (remoteSubagents.isNotEmpty() || !latestRemoteAssistant.browserUrl.isNullOrBlank()) {
+                    val currentLocal = currentSession.messages.firstOrNull { it.id == assistantMessageId }
+                    val thoughtsAdvanced = !latestRemoteAssistant.thoughts.isNullOrBlank() &&
+                        latestRemoteAssistant.thoughts.length > currentLocal?.thoughts.orEmpty().length
+                    val textAdvanced = latestRemoteAssistant.text.isNotBlank() &&
+                        latestRemoteAssistant.text.length > currentLocal?.text.orEmpty().length
+                    if (remoteSubagents.isNotEmpty() || !latestRemoteAssistant.browserUrl.isNullOrBlank() || thoughtsAdvanced || textAdvanced) {
                         updateMessage(sessionId, assistantMessageId) { msg ->
                             val mergedSteps = if (remoteSubagents.isNotEmpty()) {
                                 val nonSubs = msg.taskSteps.filterNot { it.isSubagent }
@@ -2887,6 +2912,8 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                                 msg.taskSteps
                             }
                             msg.copy(
+                                text = if (textAdvanced) latestRemoteAssistant.text else msg.text,
+                                thoughts = if (thoughtsAdvanced) latestRemoteAssistant.thoughts else msg.thoughts,
                                 taskSteps = mergedSteps,
                                 taskStatus = latestRemoteAssistant.taskStatus ?: msg.taskStatus,
                                 browserUrl = latestRemoteAssistant.browserUrl ?: msg.browserUrl,
