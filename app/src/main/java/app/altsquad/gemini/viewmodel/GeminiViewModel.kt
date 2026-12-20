@@ -874,16 +874,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         val openRouterKeys = ApiKeyPoolStore.getOrderedCandidates(appContext, ApiProvider.OPENROUTER)
         if (openRouterKeys.isEmpty()) return false
         val session = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return false
-        val history = session.messages
+        val cleanMsgs = session.messages
             .filter { it.id != assistantMessageId && it.text.isNotBlank() && !it.isError }
             .takeLast(12)
-            .map { msg ->
-                OpenRouterClient.OrMessage(
-                    role = if (msg.isUser) "user" else "assistant",
-                    content = msg.text
-                )
-            }
-        if (history.isEmpty()) return false
+        val lastUserIdx = cleanMsgs.indexOfLast { it.isUser }
+        if (lastUserIdx < 0) return false
+        val promptText = cleanMsgs[lastUserIdx].text
+        val historyPairs = cleanMsgs.take(lastUserIdx).map { msg ->
+            (if (msg.isUser) "user" else "assistant") to msg.text
+        }
+        val activeModel = ApiKeyPoolStore.load(appContext).openRouterModel
 
         updateMessage(sessionId, assistantMessageId) { msg ->
             msg.copy(
@@ -895,16 +895,17 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
 
         val result = OpenRouterClient.chatCompletionWithFailover(
             context = appContext,
-            messages = history
+            prompt = promptText,
+            history = historyPairs
         )
         return result.fold(
-            onSuccess = { reply ->
+            onSuccess = { replyText ->
                 updateMessage(sessionId, assistantMessageId) { msg ->
                     msg.copy(
-                        text = reply.text,
+                        text = replyText,
                         isStreaming = false,
                         isError = false,
-                        taskStatus = "OpenRouter (${reply.modelUsed})"
+                        taskStatus = "OpenRouter ($activeModel)"
                     )
                 }
                 if (!NimbusApp.isInForeground) {
@@ -912,7 +913,7 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         context = appContext,
                         sessionId = sessionId,
                         chatTitle = session.title.ifBlank { "Новый ответ" },
-                        messageText = reply.text
+                        messageText = replyText
                     )
                 }
                 true

@@ -200,12 +200,6 @@ object ApiKeyPoolStore {
         fallbackKey: String? = null
     ): String? = getOrderedCandidates(context, provider, excludeKeys, fallbackKey).firstOrNull()
 
-    fun markKeyFailed(
-        context: Context,
-        rawKey: String,
-        httpCode: Int?,
-        reason: String
-    ) = markKeyFailed(context = context, rawKey = rawKey, reason = reason, httpCode = httpCode)
 
     @Synchronized
     fun markKeyFailed(

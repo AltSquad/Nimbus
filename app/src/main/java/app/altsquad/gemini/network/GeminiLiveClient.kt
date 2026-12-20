@@ -461,7 +461,7 @@ class GeminiLiveClient(
     private fun tryFailoverApiKey(httpCode: Int?, reason: String): Boolean {
         val ctx = appContext ?: return false
         if (currentApiKey.isNotBlank()) {
-            ApiKeyPoolStore.markKeyFailed(ctx, currentApiKey, httpCode, reason)
+            ApiKeyPoolStore.markKeyFailed(ctx, currentApiKey, reason = reason, httpCode = httpCode)
         }
         val candidates = ApiKeyPoolStore.getOrderedCandidates(ctx, ApiProvider.GEMINI)
         val nextKey = candidates.firstOrNull { it !in triedKeysInSession } ?: return false

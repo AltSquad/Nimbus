@@ -174,7 +174,7 @@ class GeminiDecisionClient(
                             else -> "Ошибка HTTP ${resp.code}"
                         }
                         appContext?.let { ctx ->
-                            ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, resp.code, rawBody.take(120))
+                            ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, reason = rawBody.take(120), httpCode = resp.code)
                             LimitsAnalyticsStore.recordAiStudioStatus(ctx, accountIdProvider(), statusLabel)
                         }
                         throw IllegalStateException("Decisions API HTTP ${resp.code}: ${rawBody.take(180)}")
@@ -222,7 +222,7 @@ class GeminiDecisionClient(
             lastError = err
             if (err !is IllegalStateException) {
                 appContext?.let { ctx ->
-                    ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, null, err?.message ?: "network error")
+                    ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, reason = err?.message ?: "network error", httpCode = null)
                 }
             }
         }
@@ -302,7 +302,7 @@ class GeminiDecisionClient(
                     val rawBody = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         appContext?.let { ctx ->
-                            ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, resp.code, rawBody.take(120))
+                            ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, reason = rawBody.take(120), httpCode = resp.code)
                         }
                         throw IllegalStateException("Decisions Grid HTTP ${resp.code}: ${rawBody.take(160)}")
                     }
@@ -328,7 +328,7 @@ class GeminiDecisionClient(
             lastError = err
             if (err !is IllegalStateException) {
                 appContext?.let { ctx ->
-                    ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, null, err?.message ?: "network error")
+                    ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, reason = err?.message ?: "network error", httpCode = null)
                 }
             }
         }
