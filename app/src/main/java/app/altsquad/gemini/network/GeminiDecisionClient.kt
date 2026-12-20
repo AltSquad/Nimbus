@@ -478,7 +478,7 @@ class GeminiDecisionClient(
                     }
                     appContext?.let { ctx ->
                         ApiKeyPoolStore.markKeySuccess(ctx, candidateKey)
-                        LimitsAnalyticsStore.recordAiStudioDecision(
+                        LimitsAnalyticsStore.recordAiStudioDecisionCall(
                             context = ctx,
                             accountId = accountIdProvider(),
                             latencyMs = latency,

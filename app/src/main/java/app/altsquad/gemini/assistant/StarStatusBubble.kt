@@ -61,7 +61,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import app.altsquad.gemini.ui.components.GeminiOfficialSparkle
-import app.altsquad.gemini.ui.theme.GeminiMotion
+import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
+import app.altsquad.gemini.ui.theme.expressiveFastSpatialSpring
+import app.altsquad.gemini.ui.theme.expressiveSpatialSpring
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -196,12 +198,12 @@ fun StarStatusBubble(
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.78f,
                 transformOrigin = transformOrigin,
-                animationSpec = GeminiMotion.expressiveFastSpatialSpring()
+                animationSpec = expressiveFastSpatialSpring()
             ),
             exit = fadeOut(tween(110)) + scaleOut(
                 targetScale = 0.82f,
                 transformOrigin = transformOrigin,
-                animationSpec = GeminiMotion.expressiveEffectsSpring()
+                animationSpec = expressiveEffectsSpring()
             ),
             modifier = Modifier
                 .offset { IntOffset(targetX.roundToInt(), targetY.roundToInt()) }
@@ -216,14 +218,14 @@ fun StarStatusBubble(
                 modifier = Modifier
                     .widthIn(min = 58.dp, max = 256.dp)
                     .heightIn(min = 40.dp, max = 128.dp)
-                    .animateContentSize(animationSpec = GeminiMotion.expressiveSpatialSpring())
+                    .animateContentSize(animationSpec = expressiveSpatialSpring())
             ) {
                 AnimatedContent(
                     targetState = renderMode.kindKey(),
                     transitionSpec = {
                         (fadeIn(tween(140)) + scaleIn(
                             initialScale = 0.88f,
-                            animationSpec = GeminiMotion.expressiveFastSpatialSpring()
+                            animationSpec = expressiveFastSpatialSpring()
                         )) togetherWith (fadeOut(tween(90)) + scaleOut(targetScale = 0.90f))
                     },
                     label = "starBubbleMode"

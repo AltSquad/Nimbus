@@ -2258,11 +2258,6 @@ fun AssistantOverlayContent(
             }
         }
 
-        StarStatusBubble(
-            mode = bubbleMode,
-            starCenterInWindow = starCenterInWindow,
-            containerSize = overlayContainerSize
-        )
         AiCursorOverlay(
             primaryColor = colorPrimary,
             secondaryColor = colorTertiary
@@ -2595,6 +2590,11 @@ private fun OverlayMinimizedStarView(
             )
 
         }
+        StarStatusBubble(
+            mode = bubbleMode,
+            starCenterInWindow = starCenterInWindow,
+            containerSize = overlayContainerSize
+        )
         AiCursorOverlay(
             primaryColor = colorPrimary,
             secondaryColor = colorTertiary
