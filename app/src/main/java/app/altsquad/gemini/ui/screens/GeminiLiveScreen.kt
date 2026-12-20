@@ -1,19 +1,12 @@
 package app.altsquad.gemini.ui.screens
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
-import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -26,6 +19,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,6 +49,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -65,10 +60,9 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
-import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -76,6 +70,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -85,6 +80,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -110,15 +106,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import app.altsquad.gemini.data.ApiKeyPoolStore
+import app.altsquad.gemini.data.ApiProvider
 import app.altsquad.gemini.network.GeminiLiveClient
 import app.altsquad.gemini.network.LiveConnectionState
 import app.altsquad.gemini.network.LiveTranscriptItem
 import app.altsquad.gemini.ui.components.NimbusHaptics
+import app.altsquad.gemini.ui.theme.expressiveEffectsSpring
 import app.altsquad.gemini.ui.theme.expressiveSpatialSpring
-
-private val AI_STUDIO_KEY_REGEX = Regex("AIza[0-9A-Za-z_-]{35}")
+import kotlin.math.cos
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -128,21 +127,27 @@ fun GeminiLiveScreen(
     isGuestMode: Boolean,
     initialVoiceName: String = GeminiLiveClient.DEFAULT_VOICE,
     onVoiceNameChange: (String) -> Unit = {},
-    onPrepareWebViewCookies: () -> Unit,
     onSaveApiKey: (String) -> Unit,
     onClearApiKey: () -> Unit,
-    onImportGoogleServicesJson: (String) -> Boolean,
+    onPoolChanged: () -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     val context = LocalContext.current
-    var showSetup by remember(apiKey) { mutableStateOf(apiKey.isNullOrBlank()) }
-    var showAiStudioWebView by remember { mutableStateOf(false) }
+    val poolState by ApiKeyPoolStore.state.collectAsState()
+    LaunchedEffect(Unit) {
+        ApiKeyPoolStore.load(context.applicationContext)
+    }
+
+    val effectiveGeminiKey = remember(poolState, apiKey) {
+        ApiKeyPoolStore.pickBestKey(context.applicationContext, ApiProvider.GEMINI, fallbackKey = apiKey)
+    }
+
+    var showSetup by remember(effectiveGeminiKey) { mutableStateOf(effectiveGeminiKey.isNullOrBlank()) }
     var selectedVoice by remember(initialVoiceName) {
         mutableStateOf(initialVoiceName.ifBlank { GeminiLiveClient.DEFAULT_VOICE })
     }
-    var setupStatusMessage by remember { mutableStateOf<String?>(null) }
 
-    val liveClient = remember { GeminiLiveClient() }
+    val liveClient = remember { GeminiLiveClient(appContext = context.applicationContext) }
 
     DisposableEffect(liveClient) {
         onDispose {
@@ -150,74 +155,17 @@ fun GeminiLiveScreen(
         }
     }
 
-    val jsonPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val raw = runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-        }.getOrNull()
-        if (raw.isNullOrBlank()) {
-            setupStatusMessage = "Не удалось прочитать выбранный файл"
-            return@rememberLauncherForActivityResult
-        }
-        val ok = onImportGoogleServicesJson(raw)
-        if (ok) {
-            setupStatusMessage = null
-            showSetup = false
-        } else {
-            setupStatusMessage = "В файле не найден API-ключ (current_key)"
-        }
-    }
-
-    if (showAiStudioWebView) {
-        AiStudioKeyWebViewOverlay(
-            onPrepareWebViewCookies = onPrepareWebViewCookies,
-            onKeyCaptured = { key ->
-                NimbusHaptics.confirm(context)
-                onSaveApiKey(key)
-                showAiStudioWebView = false
-                showSetup = false
-                setupStatusMessage = null
-            },
-            onClose = { showAiStudioWebView = false }
-        )
-        return
-    }
-
-    if (showSetup || apiKey.isNullOrBlank()) {
-        LiveKeySetupScreen(
-            currentKey = apiKey,
+    if (showSetup || effectiveGeminiKey.isNullOrBlank()) {
+        ApiKeyPoolSetupScreen(
             accountEmail = accountEmail,
             isGuestMode = isGuestMode,
-            statusMessage = setupStatusMessage,
-            onOpenAiStudio = {
-                NimbusHaptics.tick(context)
-                onPrepareWebViewCookies()
-                showAiStudioWebView = true
+            hasActiveGeminiKey = !effectiveGeminiKey.isNullOrBlank(),
+            onPoolChanged = {
+                onPoolChanged()
+                val nextKey = ApiKeyPoolStore.pickBestKey(context.applicationContext, ApiProvider.GEMINI)
+                if (nextKey != null) onSaveApiKey(nextKey) else onClearApiKey()
             },
-            onImportJson = {
-                NimbusHaptics.tick(context)
-                jsonPickerLauncher.launch(arrayOf("application/json", "*/*"))
-            },
-            onSaveManualKey = { key ->
-                val clean = key.trim()
-                if (clean.length < 20) {
-                    setupStatusMessage = "Ключ выглядит слишком коротким"
-                } else {
-                    NimbusHaptics.confirm(context)
-                    onSaveApiKey(clean)
-                    setupStatusMessage = null
-                    showSetup = false
-                }
-            },
-            onClearKey = {
-                NimbusHaptics.warning(context)
-                liveClient.disconnect()
-                onClearApiKey()
-                setupStatusMessage = "Ключ удалён для текущего аккаунта"
-            },
-            onBackToLive = if (!apiKey.isNullOrBlank()) {
+            onLaunchLive = if (!effectiveGeminiKey.isNullOrBlank()) {
                 { showSetup = false }
             } else null,
             onNavigateBack = onNavigateBack
@@ -227,7 +175,7 @@ fun GeminiLiveScreen(
 
     LiveVoiceSessionContent(
         liveClient = liveClient,
-        apiKey = apiKey,
+        apiKey = effectiveGeminiKey,
         selectedVoice = selectedVoice,
         onSelectVoice = { voice ->
             selectedVoice = voice
@@ -247,47 +195,79 @@ fun GeminiLiveScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LiveKeySetupScreen(
-    currentKey: String?,
+private fun ApiKeyPoolSetupScreen(
     accountEmail: String?,
     isGuestMode: Boolean,
-    statusMessage: String?,
-    onOpenAiStudio: () -> Unit,
-    onImportJson: () -> Unit,
-    onSaveManualKey: (String) -> Unit,
-    onClearKey: () -> Unit,
-    onBackToLive: (() -> Unit)?,
+    hasActiveGeminiKey: Boolean,
+    onPoolChanged: () -> Unit,
+    onLaunchLive: (() -> Unit)?,
     onNavigateBack: () -> Unit
 ) {
-    var manualKey by remember { mutableStateOf("") }
-    val accountLabel = when {
-        !accountEmail.isNullOrBlank() -> accountEmail
-        isGuestMode -> "Гостевой режим"
-        else -> "Текущий аккаунт"
-    }
+    val context = LocalContext.current
+    val poolState by ApiKeyPoolStore.state.collectAsState()
+    var selectedProvider by remember { mutableStateOf(ApiProvider.GEMINI) }
+    var bulkInput by remember { mutableStateOf("") }
+    var openRouterModel by remember(poolState.openRouterModel) { mutableStateOf(poolState.openRouterModel) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    val geminiKeys = remember(poolState) { poolState.keys.filter { it.provider == ApiProvider.GEMINI } }
+    val openRouterKeys = remember(poolState) { poolState.keys.filter { it.provider == ApiProvider.OPENROUTER } }
+    val activeList = if (selectedProvider == ApiProvider.GEMINI) geminiKeys else openRouterKeys
+    val anyCooldown = remember(poolState) { poolState.keys.any { it.isOnCooldown() } }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Подключение Gemini Live") },
+                title = {
+                    Column {
+                        Text(
+                            text = "Пул API-ключей",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Gemini Live / Decision 2 и резерв OpenRouter",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
                 navigationIcon = {
-                    IconButton(onClick = { onBackToLive?.invoke() ?: onNavigateBack() }) {
+                    IconButton(onClick = onNavigateBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
+                    }
+                },
+                actions = {
+                    if (onLaunchLive != null) {
+                        FilledTonalButton(
+                            onClick = {
+                                NimbusHaptics.confirm(context)
+                                onLaunchLive()
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(end = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Live")
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 )
             )
-        }
-    ) { innerPadding ->
+        },
+        containerColor = MaterialTheme.colorScheme.background
+    ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp)
-                .imePadding(),
+                .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Surface(
@@ -295,104 +275,62 @@ private fun LiveKeySetupScreen(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(24.dp))
-                        }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "Личный бесплатный Live API",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Привязка к аккаунту: $accountLabel. Ключ хранится локально в зашифрованном хранилище и даёт свой бесплатный лимит Google AI Studio.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            if (!currentKey.isNullOrBlank()) {
-                val masked = if (currentKey.length > 10) {
-                    "${currentKey.take(6)}...${currentKey.takeLast(4)}"
-                } else {
-                    "****"
-                }
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Активный ключ",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = masked,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                        IconButton(onClick = onClearKey) {
-                            Icon(
-                                Icons.Rounded.DeleteOutline,
-                                contentDescription = "Удалить ключ",
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        }
-                    }
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
                 Column(
                     modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = "1. Быстро через Google AI Studio",
+                        text = "Автопереключение при сбоях и лимитах",
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "Откроется AI Studio с уже подставленными куками текущего аккаунта. Нажмите Create API key — Nimbus сам перехватит ключ и подключит Live.",
+                        text = "Привяжите сколько угодно ключей Gemini AI Studio (AIza...) и OpenRouter (sk-or-...). Если ключ получил 429, 403 или перестал отвечать, Nimbus автоматически уводит его в кулдаун и мгновенно переключается на следующий здоровый ключ.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f)
                     )
-                    Button(
-                        onClick = onOpenAiStudio,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Открыть AI Studio (с куками аккаунта)")
+                    val accountLabel = when {
+                        isGuestMode -> "Гостевой режим"
+                        !accountEmail.isNullOrBlank() -> "Профиль: $accountEmail"
+                        else -> "Локальный пул устройства"
                     }
+                    Text(
+                        text = "$accountLabel · Gemini: ${geminiKeys.count { it.enabled }} · OpenRouter: ${openRouterKeys.count { it.enabled }}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilterChip(
+                    selected = selectedProvider == ApiProvider.GEMINI,
+                    onClick = {
+                        NimbusHaptics.tick(context)
+                        selectedProvider = ApiProvider.GEMINI
+                    },
+                    label = { Text("Gemini (${geminiKeys.size})") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = selectedProvider == ApiProvider.OPENROUTER,
+                    onClick = {
+                        NimbusHaptics.tick(context)
+                        selectedProvider = ApiProvider.OPENROUTER
+                    },
+                    label = { Text("OpenRouter (${openRouterKeys.size})") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             Surface(
@@ -401,280 +339,279 @@ private fun LiveKeySetupScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(18.dp),
+                    modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "2. Импорт google-services.json",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Если у вас уже есть проект Firebase (тариф Spark), выберите файл google-services.json — Nimbus извлечёт API-ключ автоматически.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    FilledTonalButton(
-                        onClick = onImportJson,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Выбрать google-services.json")
-                    }
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "3. Вставить API-ключ вручную",
+                        text = if (selectedProvider == ApiProvider.GEMINI) {
+                            "Добавить ключи Gemini (по одному в строке)"
+                        } else {
+                            "Добавить ключи OpenRouter (по одному в строке)"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     OutlinedTextField(
-                        value = manualKey,
-                        onValueChange = { manualKey = it },
+                        value = bulkInput,
+                        onValueChange = { bulkInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
+                        minLines = 2,
+                        maxLines = 5,
                         shape = RoundedCornerShape(16.dp),
-                        placeholder = { Text("AIzaSy...") },
-                        leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) }
+                        placeholder = {
+                            Text(
+                                if (selectedProvider == ApiProvider.GEMINI) {
+                                    "AIzaSy...\nAIzaSy..."
+                                } else {
+                                    "sk-or-v1-...\nsk-or-v1-..."
+                                }
+                            )
+                        }
                     )
-                    OutlinedButton(
-                        onClick = { onSaveManualKey(manualKey) },
-                        enabled = manualKey.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Text("Сохранить и запустить Live")
-                    }
-                }
-            }
-
-            if (!statusMessage.isNullOrBlank()) {
-                Text(
-                    text = statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-            }
-
-            Spacer(Modifier.height(16.dp))
-        }
-    }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AiStudioKeyWebViewOverlay(
-    onPrepareWebViewCookies: () -> Unit,
-    onKeyCaptured: (String) -> Unit,
-    onClose: () -> Unit
-) {
-    val context = LocalContext.current
-    var detectedKey by remember { mutableStateOf<String?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-
-    // Cookies are synced synchronously inside AndroidView factory before loadUrl
-
-    val bridge = remember {
-        object {
-            @JavascriptInterface
-            fun onKeyDetected(rawKey: String) {
-                val match = AI_STUDIO_KEY_REGEX.find(rawKey)?.value ?: return
-                detectedKey = match
-            }
-        }
-    }
-
-    val injectObserverJs = remember {
-        """
-        (function() {
-          if (window.__nimbusAiStudioObserver) return;
-          window.__nimbusAiStudioObserver = true;
-          var keyRegex = /AIza[0-9A-Za-z_-]{35}/g;
-          function report(text) {
-            if (!text) return;
-            var matches = String(text).match(keyRegex);
-            if (matches && matches.length > 0 && window.NimbusKeyBridge) {
-              window.NimbusKeyBridge.onKeyDetected(matches[matches.length - 1]);
-            }
-          }
-          function scanDom() {
-            try {
-              if (document.body) report(document.body.innerText);
-              var inputs = document.querySelectorAll('input, textarea');
-              for (var i = 0; i < inputs.length; i++) {
-                report(inputs[i].value);
-              }
-            } catch (e) {}
-          }
-          try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              var origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
-              navigator.clipboard.writeText = function(t) {
-                report(t);
-                return origWrite(t);
-              };
-            }
-          } catch (e) {}
-          var mo = new MutationObserver(function() { scanDom(); });
-          if (document.documentElement) {
-            mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-          }
-          setInterval(scanDom, 1500);
-          scanDom();
-        })();
-        """.trimIndent()
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text("Google AI Studio", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Создайте или скопируйте API-ключ",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Закрыть")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                        val found = AI_STUDIO_KEY_REGEX.find(clipText)?.value
-                        if (found != null) {
-                            onKeyCaptured(found)
-                        }
-                    }) {
-                        Icon(Icons.Rounded.ContentPaste, contentDescription = "Вставить ключ из буфера")
-                    }
-                    IconButton(onClick = { webViewRef?.reload() }) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    onPrepareWebViewCookies()
-                    WebView(ctx).apply {
-                        val cm = CookieManager.getInstance()
-                        cm.setAcceptCookie(true)
-                        cm.setAcceptThirdPartyCookies(this, true)
-                        cm.flush()
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            databaseEnabled = true
-                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            userAgentString = settings.userAgentString.replace("; wv", "")
-                        }
-                        addJavascriptInterface(bridge, "NimbusKeyBridge")
-                        webChromeClient = WebChromeClient()
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean = false
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                super.onPageFinished(view, url)
-                                isLoading = false
-                                view?.evaluateJavascript(injectObserverJs, null)
-                            }
-                        }
-                        loadUrl("https://aistudio.google.com/apikey")
-                        webViewRef = this
-                    }
-                }
-            )
-
-            if (isLoading) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.TopCenter)
-                )
-            }
-
-            AnimatedVisibility(
-                visible = detectedKey != null,
-                enter = slideInVertically { it } + fadeIn(),
-                exit = slideOutVertically { it } + fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(16.dp)
-            ) {
-                val key = detectedKey.orEmpty()
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    tonalElevation = 6.dp,
-                    shadowElevation = 6.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Ключ AI Studio обнаружен",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Text(
-                                text = if (key.length > 10) "${key.take(6)}...${key.takeLast(4)}" else key,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                            )
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                if (clip.isNotBlank()) {
+                                    bulkInput = if (bulkInput.isBlank()) clip else "$bulkInput\n$clip"
+                                    NimbusHaptics.tick(context)
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Вставить")
                         }
                         Button(
-                            onClick = { onKeyCaptured(key) },
-                            shape = RoundedCornerShape(14.dp)
+                            onClick = {
+                                val added = ApiKeyPoolStore.addKeysBulk(
+                                    context = context.applicationContext,
+                                    defaultProvider = selectedProvider,
+                                    rawText = bulkInput
+                                )
+                                if (added > 0) {
+                                    NimbusHaptics.confirm(context)
+                                    bulkInput = ""
+                                    statusBanner = "Добавлено ключей: $added"
+                                    onPoolChanged()
+                                } else {
+                                    NimbusHaptics.warning(context)
+                                    statusBanner = "Новые валидные ключи не найдены (минимум 18 символов, без дублей)"
+                                }
+                            },
+                            enabled = bulkInput.isNotBlank(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Подключить")
+                            Text("Добавить")
                         }
                     }
                 }
             }
+
+            if (selectedProvider == ApiProvider.OPENROUTER) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Резервная модель OpenRouter",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Используется автоматически в чате, если веб-сессия Gemini временно не отвечает.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = openRouterModel,
+                            onValueChange = { openRouterModel = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            placeholder = { Text("google/gemini-2.5-flash") }
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                ApiKeyPoolStore.setOpenRouterModel(context.applicationContext, openRouterModel)
+                                NimbusHaptics.confirm(context)
+                                statusBanner = "Модель OpenRouter обновлена"
+                            },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Сохранить модель")
+                        }
+                    }
+                }
+            }
+
+            if (!statusBanner.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = statusBanner.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (selectedProvider == ApiProvider.GEMINI) {
+                        "Ключи Gemini (${geminiKeys.size})"
+                    } else {
+                        "Ключи OpenRouter (${openRouterKeys.size})"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (anyCooldown) {
+                    TextButton(
+                        onClick = {
+                            ApiKeyPoolStore.clearCooldowns(context.applicationContext)
+                            NimbusHaptics.tick(context)
+                            statusBanner = "Кулдауны всех ключей сброшены"
+                        }
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Сбросить кулдауны")
+                    }
+                }
+            }
+
+            AnimatedContent(
+                targetState = Pair(selectedProvider, activeList),
+                transitionSpec = {
+                    fadeIn(expressiveEffectsSpring()) togetherWith fadeOut(expressiveEffectsSpring())
+                },
+                label = "api_key_pool_list"
+            ) { (_, list) ->
+                if (list.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Пока нет привязанных ключей. Вставьте один или несколько ключей выше.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(18.dp)
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        list.forEach { entry ->
+                            val now = System.currentTimeMillis()
+                            val cooldownSec = ((entry.cooldownUntilMs - now) / 1000L).coerceAtLeast(0L)
+                            val statusText = when {
+                                !entry.enabled -> "Отключён"
+                                cooldownSec > 0L -> "Кулдаун ${cooldownSec}с"
+                                !entry.lastError.isNullOrBlank() -> "Сбой: ${entry.lastError.take(28)}"
+                                else -> "Готов"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.masked(),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = statusText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = when {
+                                                !entry.enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                cooldownSec > 0L -> MaterialTheme.colorScheme.error
+                                                else -> MaterialTheme.colorScheme.primary
+                                            }
+                                        )
+                                    }
+                                    Switch(
+                                        checked = entry.enabled,
+                                        onCheckedChange = { checked ->
+                                            NimbusHaptics.tick(context)
+                                            ApiKeyPoolStore.toggleKey(context.applicationContext, entry.id, checked)
+                                            onPoolChanged()
+                                        }
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            NimbusHaptics.warning(context)
+                                            ApiKeyPoolStore.removeKey(context.applicationContext, entry.id)
+                                            onPoolChanged()
+                                        }
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Удалить",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (hasActiveGeminiKey && onLaunchLive != null) {
+                Button(
+                    onClick = {
+                        NimbusHaptics.confirm(context)
+                        onLaunchLive()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Запустить Gemini Live")
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
         }
     }
 }
+
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

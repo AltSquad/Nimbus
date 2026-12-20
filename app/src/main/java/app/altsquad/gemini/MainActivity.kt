@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import app.altsquad.gemini.assistant.AssistantConstants
 import app.altsquad.gemini.data.NetworkDebugLog
+import app.altsquad.gemini.notifications.NimbusMessageNotifier
 import app.altsquad.gemini.ui.components.NimbusHaptics
 import app.altsquad.gemini.ui.screens.AuthWebViewScreen
 import app.altsquad.gemini.ui.screens.ChatScreen
@@ -274,10 +275,9 @@ class MainActivity : ComponentActivity() {
                                     onVoiceNameChange = { voice ->
                                         viewModel.updateSettings { it.copy(liveVoiceName = voice) }
                                     },
-                                    onPrepareWebViewCookies = viewModel::prepareWebViewCookies,
                                     onSaveApiKey = viewModel::saveLiveApiKey,
                                     onClearApiKey = viewModel::clearLiveApiKey,
-                                    onImportGoogleServicesJson = viewModel::importGoogleServicesJson,
+                                    onPoolChanged = viewModel::syncLiveKeyFromPool,
                                     onNavigateBack = viewModel::navigateBack
                                 )
                             }
@@ -396,6 +396,12 @@ class MainActivity : ComponentActivity() {
 
     private fun handleAssistantIntent(intent: Intent?) {
         if (intent == null) return
+        val openSessionId = intent.getStringExtra(NimbusMessageNotifier.EXTRA_OPEN_SESSION_ID)?.trim().orEmpty()
+        if (openSessionId.isNotEmpty()) {
+            intent.removeExtra(NimbusMessageNotifier.EXTRA_OPEN_SESSION_ID)
+            viewModel.openSessionByIdOrCid(openSessionId)
+            return
+        }
         if (intent.action == Intent.ACTION_PROCESS_TEXT) {
             val selected = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty()
             if (selected.isNotEmpty()) {

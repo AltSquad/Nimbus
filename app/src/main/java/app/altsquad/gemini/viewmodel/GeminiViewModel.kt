@@ -25,7 +25,12 @@ import app.altsquad.gemini.data.RecommendedSkill
 import app.altsquad.gemini.data.ScheduledAction
 import app.altsquad.gemini.data.LibraryDocument
 import app.altsquad.gemini.data.LibraryMediaItem
+import app.altsquad.gemini.NimbusApp
+import app.altsquad.gemini.data.ApiKeyPoolStore
+import app.altsquad.gemini.data.ApiProvider
 import app.altsquad.gemini.data.CookieVault
+import app.altsquad.gemini.network.OpenRouterClient
+import app.altsquad.gemini.notifications.NimbusMessageNotifier
 import app.altsquad.gemini.data.LimitsAnalyticsStore
 import app.altsquad.gemini.widget.NimbusLimitsWidgetProvider
 import app.altsquad.gemini.data.LocalChatStore
@@ -781,7 +786,11 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openLiveScreen() {
-        val currentKey = cookieVault.getLiveApiKey()
+        val currentKey = ApiKeyPoolStore.pickBestKey(
+            appContext,
+            ApiProvider.GEMINI,
+            fallbackKey = cookieVault.getLiveApiKey()
+        )
         _uiState.update {
             it.copy(
                 screen = AppScreen.LIVE,
@@ -790,9 +799,28 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun syncLiveKeyFromPool() {
+        val bestKey = ApiKeyPoolStore.pickBestKey(appContext, ApiProvider.GEMINI)
+        if (bestKey != null) {
+            cookieVault.saveLiveApiKey(bestKey)
+        } else {
+            cookieVault.clearLiveApiKey()
+        }
+        val st = _uiState.value
+        LimitsAnalyticsStore.syncAiStudioToWidgetSnapshot(
+            context = appContext,
+            accountId = st.activeAccountId,
+            accountEmail = st.accountEmail,
+            hasAiStudioKey = bestKey != null
+        )
+        NimbusLimitsWidgetProvider.requestUpdate(appContext)
+        _uiState.update { it.copy(liveApiKey = bestKey) }
+    }
+
     fun saveLiveApiKey(apiKey: String) {
         val clean = apiKey.trim()
         if (clean.isEmpty()) return
+        ApiKeyPoolStore.addKeysBulk(appContext, ApiProvider.GEMINI, clean)
         cookieVault.saveLiveApiKey(clean)
         val st = _uiState.value
         LimitsAnalyticsStore.syncAiStudioToWidgetSnapshot(
@@ -805,33 +833,93 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 liveApiKey = clean,
-                snackbarMessage = "Ключ AI Studio сохранён"
+                snackbarMessage = "API-ключ добавлен в пул"
             )
         }
     }
 
     fun clearLiveApiKey() {
         cookieVault.clearLiveApiKey()
+        val bestRemaining = ApiKeyPoolStore.pickBestKey(appContext, ApiProvider.GEMINI)
         val st = _uiState.value
         LimitsAnalyticsStore.syncAiStudioToWidgetSnapshot(
             context = appContext,
             accountId = st.activeAccountId,
             accountEmail = st.accountEmail,
-            hasAiStudioKey = false
+            hasAiStudioKey = bestRemaining != null
         )
         NimbusLimitsWidgetProvider.requestUpdate(appContext)
         _uiState.update {
             it.copy(
-                liveApiKey = null,
+                liveApiKey = bestRemaining,
                 snackbarMessage = "Ключ AI Studio удалён"
             )
         }
     }
 
-    fun importGoogleServicesJson(rawJson: String): Boolean {
-        val extracted = cookieVault.extractApiKeyFromGoogleServicesJson(rawJson) ?: return false
-        saveLiveApiKey(extracted)
-        return true
+    fun openSessionByIdOrCid(idOrCid: String) {
+        val target = idOrCid.trim()
+        if (target.isEmpty()) return
+        val match = _uiState.value.sessions.firstOrNull { it.id == target || it.cid == target }
+        if (match != null) {
+            selectChat(match.id)
+        }
+        _uiState.update { it.copy(screen = AppScreen.CHAT) }
+    }
+
+    private suspend fun tryOpenRouterFallback(
+        sessionId: String,
+        assistantMessageId: String
+    ): Boolean {
+        val openRouterKeys = ApiKeyPoolStore.getOrderedCandidates(appContext, ApiProvider.OPENROUTER)
+        if (openRouterKeys.isEmpty()) return false
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return false
+        val cleanMsgs = session.messages
+            .filter { it.id != assistantMessageId && it.text.isNotBlank() && !it.isError }
+            .takeLast(12)
+        val lastUserIdx = cleanMsgs.indexOfLast { it.isUser }
+        if (lastUserIdx < 0) return false
+        val promptText = cleanMsgs[lastUserIdx].text
+        val historyPairs = cleanMsgs.take(lastUserIdx).map { msg ->
+            (if (msg.isUser) "user" else "assistant") to msg.text
+        }
+        val activeModel = ApiKeyPoolStore.load(appContext).openRouterModel
+
+        updateMessage(sessionId, assistantMessageId) { msg ->
+            msg.copy(
+                text = "Переключаюсь на резервный пул OpenRouter...",
+                isStreaming = true,
+                isError = false
+            )
+        }
+
+        val result = OpenRouterClient.chatCompletionWithFailover(
+            context = appContext,
+            prompt = promptText,
+            history = historyPairs
+        )
+        return result.fold(
+            onSuccess = { replyText ->
+                updateMessage(sessionId, assistantMessageId) { msg ->
+                    msg.copy(
+                        text = replyText,
+                        isStreaming = false,
+                        isError = false,
+                        taskStatus = "OpenRouter ($activeModel)"
+                    )
+                }
+                if (!NimbusApp.isInForeground) {
+                    NimbusMessageNotifier.notifyNewGeminiMessage(
+                        context = appContext,
+                        sessionId = sessionId,
+                        chatTitle = session.title.ifBlank { "Новый ответ" },
+                        messageText = replyText
+                    )
+                }
+                true
+            },
+            onFailure = { false }
+        )
     }
 
     private fun syncWebViewCookiesFromVault(clearExistingFirst: Boolean = false) {
@@ -2656,6 +2744,16 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
+                val finishedSession = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+                val finishedMsg = finishedSession?.messages?.firstOrNull { it.id == assistantMessageId }
+                if (!NimbusApp.isInForeground && !shouldPollBackgroundTask && finishedMsg != null && finishedMsg.text.isNotBlank()) {
+                    NimbusMessageNotifier.notifyNewGeminiMessage(
+                        context = appContext,
+                        sessionId = finishedSession.cid ?: sessionId,
+                        chatTitle = finishedSession.title.ifBlank { "Новый ответ Gemini" },
+                        messageText = finishedMsg.text
+                    )
+                }
                 if (cookieVault.hasSession()) {
                     refreshUsageLimits()
                 }
@@ -2664,11 +2762,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     msg.copy(isStreaming = false)
                 }
             } catch (e: GeminiAuthException) {
-                markMessageError(
-                    sessionId = sessionId,
-                    messageId = assistantMessageId,
-                    errorText = "Сессия Google истекла. Обновите куки в настройках или войдите снова."
-                )
+                val handledByPool = tryOpenRouterFallback(sessionId, assistantMessageId)
+                if (!handledByPool) {
+                    markMessageError(
+                        sessionId = sessionId,
+                        messageId = assistantMessageId,
+                        errorText = "Сессия Google истекла. Обновите куки в настройках или войдите снова."
+                    )
+                }
             } catch (e: GeminiApiException) {
                 val rawMessage = e.message.orEmpty()
                 if (rawMessage.contains("1061") && _uiState.value.isTaskMode) {
@@ -2687,12 +2788,15 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         false
                     }
                     if (!recovered) {
-                        val codePart = e.code?.let { " (HTTP $it)" } ?: ""
-                        markMessageError(
-                            sessionId = sessionId,
-                            messageId = assistantMessageId,
-                            errorText = (e.message ?: "Ошибка API Gemini") + codePart
-                        )
+                        val handledByPool = tryOpenRouterFallback(sessionId, assistantMessageId)
+                        if (!handledByPool) {
+                            val codePart = e.code?.let { " (HTTP $it)" } ?: ""
+                            markMessageError(
+                                sessionId = sessionId,
+                                messageId = assistantMessageId,
+                                errorText = (e.message ?: "Ошибка API Gemini") + codePart
+                            )
+                        }
                     }
                 }
             } catch (e: Throwable) {
@@ -2705,11 +2809,14 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                         errorText = "Режим задач недоступен для этого аккаунта или модели (код 1061). Режим задач отключён."
                     )
                 } else {
-                    markMessageError(
-                        sessionId = sessionId,
-                        messageId = assistantMessageId,
-                        errorText = e.message ?: "Произошла ошибка при получении ответа."
-                    )
+                    val handledByPool = tryOpenRouterFallback(sessionId, assistantMessageId)
+                    if (!handledByPool) {
+                        markMessageError(
+                            sessionId = sessionId,
+                            messageId = assistantMessageId,
+                            errorText = e.message ?: "Произошла ошибка при получении ответа."
+                        )
+                    }
                 }
             } finally {
                 activeControlToken = null
@@ -2753,6 +2860,17 @@ class GeminiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     if (!_uiState.value.isTemporaryChat && _uiState.value.settings.saveHistory) {
                         persistSessions()
+                    }
+                    if (!NimbusApp.isInForeground) {
+                        val latestReply = updated.lastOrNull { !it.isUser && it.text.isNotBlank() }?.text.orEmpty()
+                        if (latestReply.isNotBlank()) {
+                            NimbusMessageNotifier.notifyNewGeminiMessage(
+                                context = appContext,
+                                sessionId = cid,
+                                chatTitle = currentSession.title.ifBlank { "Новый ответ Gemini" },
+                                messageText = latestReply
+                            )
+                        }
                     }
                     return@launch
                 }

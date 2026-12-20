@@ -650,10 +650,19 @@ class ShizukuDiveEngine(
                     "tap_mark" -> {
                         val picked = decision.targetMarkId?.let { id -> nodes.firstOrNull { it.markId == id } }
                         if (picked != null && decision.targetMarkConfidence >= 0.35) {
-                            return executeTapAndVerify(
-                                picked,
-                                "Decision 2 (${decision.latencyMs} мс) -> [${picked.markId}]"
-                            )
+                            val (sw, sh) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
+                            val screenArea = (sw.toLong() * sh.toLong()).coerceAtLeast(1L)
+                            val nodeArea = (picked.x2 - picked.x1).toLong().coerceAtLeast(0L) *
+                                (picked.y2 - picked.y1).toLong().coerceAtLeast(0L)
+                            val areaRatio = nodeArea.toFloat() / screenArea.toFloat()
+                            if (areaRatio >= 0.65f) {
+                                shouldTryVisualGrid = true
+                            } else {
+                                return executeTapAndVerify(
+                                    picked,
+                                    "Decision 2 (${decision.latencyMs} мс) -> [${picked.markId}]"
+                                )
+                            }
                         } else {
                             shouldTryVisualGrid = true
                         }
