@@ -116,9 +116,9 @@ object ApiKeyPoolStore {
         val appCtx = context.applicationContext
         val cur = load(appCtx)
         val tokens = rawText
-            .split(Regex("[\s,;]+"))
-            .map { it.trim().trim('"', ''') }
-            .filter { it.length >= 20 }
+            .split(Regex("""[\s,;]+"""))
+            .map { it.trim().trim('"', '\'') }
+            .filter { it.length >= 18 }
             .distinct()
         if (tokens.isEmpty()) return 0
 

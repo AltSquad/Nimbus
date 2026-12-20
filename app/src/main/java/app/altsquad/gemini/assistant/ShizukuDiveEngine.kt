@@ -652,8 +652,8 @@ class ShizukuDiveEngine(
                         if (picked != null && decision.targetMarkConfidence >= 0.35) {
                             val (sw, sh) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
                             val screenArea = (sw.toLong() * sh.toLong()).coerceAtLeast(1L)
-                            val nodeArea = picked.bounds.width().toLong().coerceAtLeast(0L) *
-                                picked.bounds.height().toLong().coerceAtLeast(0L)
+                            val nodeArea = (picked.x2 - picked.x1).toLong().coerceAtLeast(0L) *
+                                (picked.y2 - picked.y1).toLong().coerceAtLeast(0L)
                             val areaRatio = nodeArea.toFloat() / screenArea.toFloat()
                             if (areaRatio >= 0.65f) {
                                 shouldTryVisualGrid = true
