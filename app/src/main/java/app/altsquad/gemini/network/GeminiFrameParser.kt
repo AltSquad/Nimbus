@@ -79,7 +79,7 @@ internal object GeminiFrameParser {
         "<title>(.*?)</title>",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
-    private val MARKDOWN_HEADING_REGEX = Regex("(?m)^#{1,3}\\s+\\S+")
+    private val MARKDOWN_HEADING_REGEX = Regex("(?m)^#{1,6}\\s+\\S+")
     private val LH3_SQUARE_CROP_REGEX = Regex(
         "=(?:w\\d+-h\\d+|s\\d+)(?:-[a-zA-Z0-9]+)*-c(?:-[a-zA-Z0-9]+)*$"
     )
@@ -1499,7 +1499,8 @@ internal object GeminiFrameParser {
                 element = richContent,
                 excludedTexts = excludedTexts,
                 allowMarkdownDocument = hasImmersiveHint
-            )?.let { return it }
+            )?.takeIf { hasImmersiveHint || it.language.lowercase() !in setOf("markdown", "md", "txt", "text", "plaintext") }
+                ?.let { return it }
         }
 
         if (candidate != null) {
@@ -1509,20 +1510,23 @@ internal object GeminiFrameParser {
                     element = candidate23,
                     excludedTexts = excludedTexts,
                     allowMarkdownDocument = hasImmersiveHint
-                )?.let { return it }
+                )?.takeIf { hasImmersiveHint || it.language.lowercase() !in setOf("markdown", "md", "txt", "text", "plaintext") }
+                    ?.let { return it }
             }
 
-            for (index in candidate.indices) {
-                if (index == 0 || index == 1 || index == 12 || index == 23 || index == 37) {
-                    continue
+            if (hasImmersiveHint) {
+                for (index in candidate.indices) {
+                    if (index == 0 || index == 1 || index == 12 || index == 23 || index == 37) {
+                        continue
+                    }
+                    val slot = candidate.getOrNull(index) ?: continue
+                    if (slot is JsonNull) continue
+                    findImmersiveArtifactInJson(
+                        element = slot,
+                        excludedTexts = excludedTexts,
+                        allowMarkdownDocument = true
+                    )?.let { return it }
                 }
-                val slot = candidate.getOrNull(index) ?: continue
-                if (slot is JsonNull) continue
-                findImmersiveArtifactInJson(
-                    element = slot,
-                    excludedTexts = excludedTexts,
-                    allowMarkdownDocument = hasImmersiveHint
-                )?.let { return it }
             }
         }
 
@@ -1532,6 +1536,10 @@ internal object GeminiFrameParser {
                 excludedTexts = excludedTexts,
                 allowMarkdownDocument = hasImmersiveHint
             )?.let { return it }
+        }
+
+        if (!hasImmersiveHint) {
+            return null
         }
 
         var bestBlock: Pair<String, String>? = null

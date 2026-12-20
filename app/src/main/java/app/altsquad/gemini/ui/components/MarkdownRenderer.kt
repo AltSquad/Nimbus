@@ -459,7 +459,7 @@ private fun CodeBlockCard(
 
 private val NUMBERED_LIST_REGEX = Regex("^(\\s*)(\\d+)\\.\\s+(.*)$")
 private val BULLET_LIST_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
-private val HEADING_REGEX = Regex("^(#{1,3})\\s+(.*)$")
+private val HEADING_REGEX = Regex("^(#{1,6})\\s+(.*)$")
 
 private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
     if (input.isBlank()) return emptyList()
