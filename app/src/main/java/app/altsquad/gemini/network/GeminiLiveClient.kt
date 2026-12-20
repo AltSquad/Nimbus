@@ -81,12 +81,7 @@ class GeminiLiveClient(
         isLenient = true
     }
 
-    private val okHttp = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
-        .build()
+    private val okHttp: OkHttpClient get() = sharedOkHttp
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -169,6 +164,9 @@ class GeminiLiveClient(
 
     private var currentApiKey: String = ""
     private val triedKeysInSession = linkedSetOf<String>()
+    @Volatile private var lastStreamFrameSig: Long = 0L
+    @Volatile private var lastStreamFrameSentAtMs: Long = 0L
+    @Volatile private var newUserTurnStarted: Boolean = false
     private var currentVoiceName: String = DEFAULT_VOICE
     private var currentSystemInstruction: String? = null
     private var currentTools: JsonArray? = null
@@ -361,7 +359,6 @@ class GeminiLiveClient(
         intentionalClose.set(true)
         disconnectInternal(keepTranscript = true)
         scope.cancel()
-        okHttp.dispatcher.executorService.shutdown()
     }
 
     private fun openSocketForCurrentModel() {
@@ -484,7 +481,7 @@ class GeminiLiveClient(
         currentModelIndex = nextIdx
         Log.d(TAG, "Retrying with fallback model: ${DEFAULT_MODELS[nextIdx]}")
         scope.launch {
-            delay(200)
+            delay(50)
             if (!intentionalClose.get()) {
                 openSocketForCurrentModel()
             }
@@ -602,11 +599,14 @@ class GeminiLiveClient(
             val inputTranscription = (serverContent["inputTranscription"] as? JsonObject)
                 ?.get("text")?.let { it as? JsonPrimitive }?.contentOrNull
             if (!inputTranscription.isNullOrBlank()) {
-                // Fresh user speech starts a new task turn cleanly and updates the pinned goal
-                resetTaskLoopState(interruptedByUser = false)
+                // Only reset task counters once per new user utterance when meaningful speech arrives
+                if (!newUserTurnStarted && !_isExecutingTool.value && inputTranscription.trim().length >= 3) {
+                    newUserTurnStarted = true
+                    resetTaskLoopState(interruptedByUser = false)
+                }
                 appendTranscript(isUser = true, delta = inputTranscription, replaceLast = true, markFinal = false)
                 val latestUserLine = _transcript.value.lastOrNull { it.isUser }?.text?.trim().orEmpty()
-                if (latestUserLine.isNotEmpty()) {
+                if (latestUserLine.length >= 3) {
                     activeUserGoal = latestUserLine.take(240)
                 }
             }
@@ -632,7 +632,7 @@ class GeminiLiveClient(
                         val mime = (inlineData["mimeType"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                         val b64 = (inlineData["data"] as? JsonPrimitive)?.contentOrNull
                         if (mime.startsWith("audio/pcm", ignoreCase = true) && !b64.isNullOrEmpty()) {
-                            val pcmBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                            val pcmBytes = runCatching { Base64.decode(b64, Base64.NO_WRAP) }.getOrNull()
                             if (pcmBytes != null && pcmBytes.isNotEmpty()) {
                                 enqueuePlaybackAudio(pcmBytes)
                             }
@@ -642,6 +642,7 @@ class GeminiLiveClient(
             }
 
             if ((serverContent["turnComplete"] as? JsonPrimitive)?.booleanOrNull == true) {
+                newUserTurnStarted = false
                 finalizeOpenTranscripts()
                 maybeScheduleAutoContinueAfterTurnComplete()
             }
@@ -675,6 +676,7 @@ class GeminiLiveClient(
             var finishedInThisBatch = false
             var neededConfirmInThisBatch = false
             try {
+                val deferredFrames = ArrayList<ByteArray>()
                 val responses = buildJsonArray {
                     for ((callId, name, args) in parsedCalls) {
                         if (name == "finish_task") {
@@ -692,9 +694,9 @@ class GeminiLiveClient(
                             continue
                         }
 
+                        if (!isActive || userInterruptedTask) return@launch
                         hasActiveUiTask = true
                         _isTaskActive.value = true
-                        userInterruptedTask = false
                         lastToolName = name
                         taskStepCount += 1
 
@@ -719,7 +721,7 @@ class GeminiLiveClient(
                         if (result.response["needs_user_confirmation"]?.jsonPrimitive?.booleanOrNull == true) {
                             neededConfirmInThisBatch = true
                         }
-                        result.imageFrameJpeg?.let { sendImageFrame(it) }
+                        result.imageFrameJpeg?.let { deferredFrames.add(it) }
                         add(buildJsonObject {
                             if (callId.isNotEmpty()) put("id", callId)
                             put("name", name)
@@ -729,12 +731,16 @@ class GeminiLiveClient(
                 }
 
                 pendingToolCalls = emptyList()
+                if (!isActive || userInterruptedTask) return@launch
                 val payload = buildJsonObject {
                     put("toolResponse", buildJsonObject {
                         put("functionResponses", responses)
                     })
                 }
                 webSocket?.send(payload.toString())
+                for (frame in deferredFrames) {
+                    sendImageFrameWithDedup(frame)
+                }
 
                 if (finishedInThisBatch || neededConfirmInThisBatch) {
                     lastToolNeededConfirmation = neededConfirmInThisBatch
@@ -761,7 +767,7 @@ class GeminiLiveClient(
     private fun scheduleStallWatchdog() {
         stallWatchdogJob?.cancel()
         stallWatchdogJob = scope.launch {
-            delay(4500L)
+            delay(2600L)
             if (!isActive || !setupCompleted.get()) return@launch
             if (!hasActiveUiTask || userInterruptedTask || _isExecutingTool.value || _isModelSpeaking.value) return@launch
             if (autoContinueCount >= MAX_AUTO_CONTINUES) {
@@ -786,15 +792,9 @@ class GeminiLiveClient(
         currentModelTurnSpoken = ""
         val lower = spoken.lowercase()
 
-        // Single-step hardware/system toggle with spoken reply -> treat as complete
-        if (taskStepCount == 1 && lastToolName == "device_control" && spoken.isNotEmpty()) {
-            resetTaskLoopState(interruptedByUser = false)
-            return
-        }
-
-        // If the model asked the user a question or clearly reported final completion/failure -> stop
+        // If the model asked the user a question or clearly reported final completion -> stop
         val looksFinalOrQuestion = spoken.contains("?") ||
-            FINAL_SPOKEN_MARKERS.any { lower.contains(it) }
+            (spoken.length <= 80 && FINAL_SPOKEN_MARKERS.any { lower.contains(it) })
         if (looksFinalOrQuestion) {
             resetTaskLoopState(interruptedByUser = false)
             return
@@ -807,13 +807,12 @@ class GeminiLiveClient(
 
         autoContinueJob?.cancel()
         autoContinueJob = scope.launch {
-            // Wait for any brief audio tail to finish, giving the user a window to interrupt
             var waited = 0L
-            while (isActive && _isModelSpeaking.value && waited < 4000L) {
-                delay(120L)
-                waited += 120L
+            while (isActive && _isModelSpeaking.value && waited < 2000L) {
+                delay(50L)
+                waited += 50L
             }
-            delay(280L)
+            delay(if (spoken.isEmpty()) 50L else 140L)
             if (!isActive || !setupCompleted.get()) return@launch
             if (!hasActiveUiTask || userInterruptedTask || _isExecutingTool.value) return@launch
             sendSilentContinuationNudge()
@@ -825,10 +824,7 @@ class GeminiLiveClient(
         if (!setupCompleted.get() || !hasActiveUiTask || userInterruptedTask) return
         autoContinueCount += 1
         val goalText = activeUserGoal.ifBlank { "последний запрос пользователя" }
-        val nudge = "[AUTO_CONTINUE #$autoContinueCount] ИСХОДНАЯ ЦЕЛЬ ПОЛЬЗОВАТЕЛЯ: «$goalText». " +
-            "Посмотри на текущий экран: если остался конкретный шаг именно для ЭТОЙ цели — МОЛЧА вызови его. " +
-            "СТРОГО ЗАПРЕЩЕНО отклоняться от цели или нажимать случайные кнопки. " +
-            "Если цель уже достигнута или нужного элемента нет — сразу вызови finish_task и коротко скажи итог."
+        val nudge = "[CONTINUE #$autoContinueCount] Цель: «$goalText». Следующий шаг — вызови инструмент молча; готово или нет элемента — вызови finish_task."
         val payload = buildJsonObject {
             put("clientContent", buildJsonObject {
                 put("turns", buildJsonArray {
@@ -917,13 +913,13 @@ class GeminiLiveClient(
                 _isModelSpeaking.value = true
                 // Gate mic capture during playback + acoustic tail so Gemini never hears itself
                 val chunkDurationMs = (chunk.size.toLong() * 1000L) / (OUTPUT_SAMPLE_RATE * 2L)
-                suppressMicUntilMs = maxOf(suppressMicUntilMs, System.currentTimeMillis() + chunkDurationMs + 520L)
+                suppressMicUntilMs = maxOf(suppressMicUntilMs, System.currentTimeMillis() + chunkDurationMs + 160L)
                 if (!_isExecutingTool.value) {
                     _statusText.value = "Gemini отвечает..."
                 }
                 _outputLevel.value = computePcm16Rms(chunk, chunk.size)
                 runCatching { track.write(chunk, 0, chunk.size) }
-                suppressMicUntilMs = maxOf(suppressMicUntilMs, System.currentTimeMillis() + 520L)
+                suppressMicUntilMs = maxOf(suppressMicUntilMs, System.currentTimeMillis() + 150L)
                 scheduleSpeakingDecay()
             }
         }
@@ -932,7 +928,7 @@ class GeminiLiveClient(
     private fun scheduleSpeakingDecay() {
         speakingDecayJob?.cancel()
         speakingDecayJob = scope.launch {
-            delay(380)
+            delay(180)
             _isModelSpeaking.value = false
             _outputLevel.value = 0f
             if (_connectionState.value == LiveConnectionState.CONNECTED && !_isExecutingTool.value) {
@@ -1098,33 +1094,41 @@ class GeminiLiveClient(
         screenStreamJob?.cancel()
         val provider = screenFrameProvider ?: return
         screenStreamJob = scope.launch(Dispatchers.IO) {
-            var lastSignature = 0L
-            var lastSentAtMs = 0L
             while (isActive && setupCompleted.get()) {
                 val loopStart = System.currentTimeMillis()
                 if (!_isExecutingTool.value) {
                     val jpeg = runCatching { provider() }.getOrNull()
                     if (jpeg != null && jpeg.size > 256 && setupCompleted.get() && !_isExecutingTool.value) {
-                        var sig = jpeg.size.toLong() * 31L
-                        val step = (jpeg.size / 16).coerceAtLeast(1)
-                        var idx = 0
-                        while (idx < jpeg.size) {
-                            sig = sig * 131L + (jpeg[idx].toInt() and 0xFF)
-                            idx += step
-                        }
-                        val now = System.currentTimeMillis()
-                        val changed = (sig != lastSignature)
-                        val heartbeatDue = (now - lastSentAtMs) >= 1500L
-                        if (lastSentAtMs == 0L || changed || heartbeatDue) {
-                            sendImageFrame(jpeg)
-                            lastSignature = sig
-                            lastSentAtMs = now
-                        }
+                        sendImageFrameWithDedup(jpeg, allowHeartbeat = true)
                     }
                 }
+                val targetInterval = if (_isTaskActive.value) 180L else 420L
                 val elapsed = System.currentTimeMillis() - loopStart
-                delay((200L - elapsed).coerceAtLeast(35L))
+                delay((targetInterval - elapsed).coerceAtLeast(35L))
             }
+        }
+    }
+
+    private fun computeFrameSignature(jpeg: ByteArray): Long {
+        var sig = jpeg.size.toLong() * 31L
+        val step = (jpeg.size / 16).coerceAtLeast(1)
+        var idx = 0
+        while (idx < jpeg.size) {
+            sig = sig * 131L + (jpeg[idx].toInt() and 0xFF)
+            idx += step
+        }
+        return sig
+    }
+
+    private fun sendImageFrameWithDedup(jpeg: ByteArray, allowHeartbeat: Boolean = false) {
+        val sig = computeFrameSignature(jpeg)
+        val now = System.currentTimeMillis()
+        val changed = (sig != lastStreamFrameSig)
+        val heartbeatDue = allowHeartbeat && (now - lastStreamFrameSentAtMs) >= 1800L
+        if (lastStreamFrameSentAtMs == 0L || changed || heartbeatDue) {
+            sendImageFrame(jpeg)
+            lastStreamFrameSig = sig
+            lastStreamFrameSentAtMs = now
         }
     }
 
@@ -1159,6 +1163,15 @@ class GeminiLiveClient(
     }
 
     companion object {
+        private val sharedOkHttp: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .pingInterval(15, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
         private const val TAG = "GeminiLiveClient"
         private const val INPUT_SAMPLE_RATE = 16_000
         private const val OUTPUT_SAMPLE_RATE = 24_000
@@ -1261,7 +1274,7 @@ class GeminiLiveClient(
                                 })
                                 put("mark_id", buildJsonObject {
                                     put("type", "INTEGER")
-                                    put("description", "Опционально: номер метки [1]..[N] из предыдущего списка элементов.")
+                                    put("description", "Опционально: номер метки [1]..[N] на текущем кадре экрана.")
                                 })
                                 put("user_confirmed", buildJsonObject {
                                     put("type", "BOOLEAN")

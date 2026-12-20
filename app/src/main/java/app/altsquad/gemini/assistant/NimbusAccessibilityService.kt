@@ -26,8 +26,21 @@ class NimbusAccessibilityService : AccessibilityService() {
         instance = this
     }
 
+    @Volatile
+    var lastWindowEventAtMs: Long = 0L
+        private set
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Keep lightweight: active tree is pulled on demand in <15 ms
+        if (event == null) return
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                lastWindowEventAtMs = System.currentTimeMillis()
+                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                    AssistContextStore.invalidate()
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -52,6 +65,7 @@ class NimbusAccessibilityService : AccessibilityService() {
     fun getActiveUiNodes(maxItems: Int = 55): List<UiNode> {
         return runCatching {
             val root = rootInActiveWindow ?: return emptyList()
+            runCatching { root.refresh() }
             val (screenW, screenH) = run {
                 val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
                 if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -78,7 +92,7 @@ class NimbusAccessibilityService : AccessibilityService() {
                     if (n == null || d > maxDepth || parts.size >= 3) return
                     val t = n.text?.toString()?.trim().orEmpty()
                     val cd = n.contentDescription?.toString()?.trim().orEmpty()
-                    val v = (if (t.isNotEmpty()) t else cd).replace(Regex("\\s+"), " ")
+                    val v = (if (t.isNotEmpty()) t else cd).replace(WS_REGEX, " ")
                     if (v.isNotEmpty()) parts.add(v.take(28))
                     for (i in 0 until n.childCount) {
                         if (parts.size >= 3) break
@@ -206,6 +220,7 @@ class NimbusAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private val WS_REGEX = Regex("""\s+""")
         @Volatile
         var instance: NimbusAccessibilityService? = null
             private set

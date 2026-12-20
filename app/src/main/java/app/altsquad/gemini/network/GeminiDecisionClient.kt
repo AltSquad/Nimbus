@@ -17,7 +17,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
@@ -52,9 +54,14 @@ class GeminiDecisionClient(
     }
 
     private val okHttp = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+        .pingInterval(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private fun resolveCandidateKeys(fallbackKey: String): List<String> {
@@ -207,7 +214,7 @@ class GeminiDecisionClient(
                     ?: if (cappedNodes.size == 1) actionConf else 0.0
 
                     DiveDecisionResult(
-                        stepDone = doneProb >= 0.72 || nextAction == "done",
+                        stepDone = doneProb >= 0.72 || (nextAction == "done" && actionConf >= 0.60),
                         stepDoneProb = doneProb,
                         nextAction = nextAction,
                         nextActionConfidence = actionConf,

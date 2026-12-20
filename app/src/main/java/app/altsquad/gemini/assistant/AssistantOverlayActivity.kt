@@ -784,8 +784,12 @@ fun AssistantOverlayContent(
                     )
                 },
                 screenFrameProvider = {
-                    NimbusAccessibilityService.ensureEnabledViaShizuku(shizukuBridge)
-                    val liveNodes = NimbusAccessibilityService.instance?.getActiveUiNodes(maxItems = 35).orEmpty()
+                    val a11y = NimbusAccessibilityService.instance
+                        ?: run {
+                            NimbusAccessibilityService.ensureEnabledViaShizuku(shizukuBridge)
+                            NimbusAccessibilityService.instance
+                        }
+                    val liveNodes = a11y?.getActiveUiNodes(maxItems = 35).orEmpty()
                     if (liveNodes.isNotEmpty()) diveEngine.updateCachedNodes(liveNodes)
                     shizukuBridge.captureFastScreenJpeg(
                         maxWidth = 480,

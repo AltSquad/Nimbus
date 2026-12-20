@@ -10,6 +10,8 @@ import app.altsquad.gemini.network.GeminiDecisionClient
 import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.shizuku.ShizukuStatus
 import app.altsquad.gemini.shizuku.UiNode
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -49,6 +51,10 @@ class ShizukuDiveEngine(
     @Volatile
     private var lastNodes: List<UiNode> = emptyList()
     @Volatile
+    private var lastNodesUpdatedMs: Long = 0L
+    @Volatile
+    private var lastNodesFg: String = ""
+    @Volatile
     private var lastTrackedGoal: String = ""
     @Volatile
     private var consecutiveNoChangeCount: Int = 0
@@ -60,6 +66,7 @@ class ShizukuDiveEngine(
     fun updateCachedNodes(nodes: List<UiNode>) {
         if (nodes.isNotEmpty()) {
             lastNodes = nodes
+            lastNodesUpdatedMs = System.currentTimeMillis()
         }
     }
     private var lastScreenSignature: String = ""
@@ -515,13 +522,23 @@ class ShizukuDiveEngine(
         val targetField = args["target_field"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (text.isEmpty()) return errorOutcome("Пустой текст для ввода")
 
-        // If target_field specified or no field focused, tap the best editable node first
-        val nodes = shizukuBridge.dumpUiNodes(maxItems = 50)
-        lastNodes = nodes
-        val fieldNode = if (targetField.isNotEmpty()) {
-            findBestTreeMatch(nodes, targetField) ?: nodes.firstOrNull { it.editable }
+        // Reuse fresh UI tree when available to avoid redundant IPC dump before typing
+        val nowMs = System.currentTimeMillis()
+        val nodes = if (lastNodes.isNotEmpty() && (nowMs - lastNodesUpdatedMs) <= 1500L) {
+            lastNodes
         } else {
-            nodes.firstOrNull { it.editable && it.focused } ?: nodes.firstOrNull { it.editable }
+            shizukuBridge.dumpUiNodes(maxItems = 50).also {
+                lastNodes = it
+                lastNodesUpdatedMs = System.currentTimeMillis()
+            }
+        }
+        val editableNodes = nodes.filter { it.editable }
+        val fieldNode = if (targetField.isNotEmpty()) {
+            findBestTreeMatch(editableNodes, targetField)
+                ?: editableNodes.firstOrNull()
+                ?: findBestTreeMatch(nodes, targetField)
+        } else {
+            editableNodes.firstOrNull { it.focused } ?: editableNodes.firstOrNull()
         }
         if (fieldNode != null && !fieldNode.focused) {
             AiCursorController.showTap(fieldNode.centerX.toFloat(), fieldNode.centerY.toFloat())
@@ -558,8 +575,9 @@ class ShizukuDiveEngine(
         val markId = args["mark_id"]?.jsonPrimitive?.intOrNull
         val confirmed = args["user_confirmed"]?.jsonPrimitive?.booleanOrNull ?: false
 
-        // 0. If mark_id came directly from the live 5 FPS SoM video badges, match against cached frame nodes first (0 ms)
-        if (markId != null && lastNodes.isNotEmpty()) {
+        // 0. If mark_id came directly from the live 5 FPS SoM video badges, match only if cached frame is fresh (<= 2200 ms)
+        val markCacheFresh = lastNodes.isNotEmpty() && (System.currentTimeMillis() - lastNodesUpdatedMs) <= 2200L
+        if (markId != null && markCacheFresh) {
             val cachedNode = lastNodes.firstOrNull { it.markId == markId }
             if (cachedNode != null) {
                 if (!confirmed) {
@@ -590,6 +608,7 @@ class ShizukuDiveEngine(
             }
         }
         lastNodes = nodes
+        lastNodesUpdatedMs = System.currentTimeMillis()
 
         // Sensitive screen guard (Dive Makeup style)
         if (!confirmed) {
@@ -644,18 +663,26 @@ class ShizukuDiveEngine(
 
             if (decision != null) {
                 if (decision.stepDone) {
-                    return verifiedScreenOutcome("Decision 2 (${decision.latencyMs} мс): шаг уже выполнен")
+                    return DiveStepOutcome(
+                        toolResponse = buildJsonObject {
+                            put("ok", true)
+                            put("step_done", true)
+                            put("action", "Decision 2 (${decision.latencyMs} мс): шаг уже выполнен")
+                            put("elements", formatCompactNodes(nodes, 30))
+                        },
+                        statusLabel = "Шаг уже выполнен"
+                    )
                 }
                 when (decision.nextAction) {
                     "tap_mark" -> {
                         val picked = decision.targetMarkId?.let { id -> nodes.firstOrNull { it.markId == id } }
-                        if (picked != null && decision.targetMarkConfidence >= 0.35) {
+                        if (picked != null && decision.targetMarkConfidence >= 0.45 && decision.nextActionConfidence >= 0.40) {
                             val (sw, sh) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
                             val screenArea = (sw.toLong() * sh.toLong()).coerceAtLeast(1L)
                             val nodeArea = (picked.x2 - picked.x1).toLong().coerceAtLeast(0L) *
                                 (picked.y2 - picked.y1).toLong().coerceAtLeast(0L)
                             val areaRatio = nodeArea.toFloat() / screenArea.toFloat()
-                            if (areaRatio >= 0.65f) {
+                            if (areaRatio >= 0.40f) {
                                 shouldTryVisualGrid = true
                             } else {
                                 return executeTapAndVerify(
@@ -671,10 +698,18 @@ class ShizukuDiveEngine(
                     "scroll_down" -> return handleScroll(buildJsonObject { put("direction", "DOWN") })
                     "scroll_up" -> return handleScroll(buildJsonObject { put("direction", "UP") })
                     "back" -> return handlePressKey(buildJsonObject { put("key", "BACK") })
-                    "stuck" -> shouldTryVisualGrid = true
+                    "stuck" -> {
+                        return DiveStepOutcome(
+                            toolResponse = buildJsonObject {
+                                put("ok", false)
+                                put("needs_user_confirmation", true)
+                                put("warning", "Decision 2 обнаружил блокирующий экран или опасное действие. Подтверди дальнейший шаг у пользователя.")
+                                put("elements", formatCompactNodes(nodes, 30))
+                            },
+                            statusLabel = "Нужно подтверждение"
+                        )
+                    }
                 }
-            } else {
-                shouldTryVisualGrid = true
             }
         }
 
@@ -686,7 +721,7 @@ class ShizukuDiveEngine(
         }
 
         // Fallback: return compact numbered list + SoM frame so Live can inspect if needed
-        val somBytes = captureSoMWithSelfExclusion(nodes)
+        val somBytes = tier2SomBytes ?: captureSoMWithSelfExclusion(nodes)
         return DiveStepOutcome(
             toolResponse = buildJsonObject {
                 put("ok", false)
@@ -780,18 +815,26 @@ class ShizukuDiveEngine(
     }
 
     private suspend fun verifiedScreenOutcome(actionSummary: String, shellOk: Boolean = true): DiveStepOutcome {
-        val fg = shizukuBridge.getForegroundActivity().orEmpty()
-        val nodes = shizukuBridge.dumpUiNodes(maxItems = 45)
+        val (fg, nodes) = coroutineScope {
+            val fgD = async { shizukuBridge.getForegroundActivity().orEmpty() }
+            val nodesD = async { shizukuBridge.dumpUiNodes(maxItems = 45) }
+            fgD.await() to nodesD.await()
+        }
         lastNodes = nodes
-        val compact = formatCompactNodes(nodes, 25)
+        lastNodesUpdatedMs = System.currentTimeMillis()
+        lastNodesFg = fg
+        val compact = formatCompactNodes(nodes, 35)
         val currentGoal = runCatching { activeUserGoalProvider().trim() }.getOrDefault("")
         if (currentGoal.isNotEmpty() && currentGoal != lastTrackedGoal) {
             lastTrackedGoal = currentGoal
             consecutiveNoChangeCount = 0
             sameTapRepeatCount = 0
             lastTapCoordSignature = ""
+            lastScreenSignature = ""
+            recentSteps.clear()
         }
-        val newSig = "$fg|${compact.take(240)}"
+        val fullHash = nodes.joinToString("|") { "${it.label}:${it.x1},${it.y1}" }.hashCode()
+        val newSig = "$fg|${nodes.size}|$fullHash"
         val screenChanged = lastScreenSignature.isEmpty() || (newSig != lastScreenSignature)
         lastScreenSignature = newSig
         if (screenChanged) {
@@ -809,10 +852,14 @@ class ShizukuDiveEngine(
             else -> null
         }
         recordStep("$actionSummary (screen_changed=$screenChanged, fg=${fg.substringAfterLast('/')})")
-        val freshFrame = shizukuBridge.captureFastScreenJpeg(maxWidth = 512, quality = 56, overlayNodes = nodes.take(35))
+        val freshFrame = if (screenChanged || driftWarning != null) {
+            shizukuBridge.captureFastScreenJpeg(maxWidth = 512, quality = 56, overlayNodes = nodes.take(35))
+        } else {
+            null
+        }
         return DiveStepOutcome(
             toolResponse = buildJsonObject {
-                put("ok", shellOk && driftWarning == null)
+                put("ok", shellOk)
                 put("action", actionSummary)
                 if (currentGoal.isNotEmpty()) put("user_goal", currentGoal.take(140))
                 put("foreground_activity", fg)
@@ -1009,9 +1056,13 @@ class ShizukuDiveEngine(
         if (exactClickable.size > 1) return null // Ambiguous -> Decision 2 disambiguates visually
 
         // 2. Single clear match on a compact non-container control (skip aggregated 'A · B' rows -> Decision 2!)
-        val partialClickable = compactInteractive.filter { n ->
-            !n.label.contains(" · ") &&
-                (n.label.lowercase().contains(q) || n.resourceId.lowercase().contains(q))
+        val partialClickable = if (q.length >= 3) {
+            compactInteractive.filter { n ->
+                !n.label.contains(" · ") &&
+                    (n.label.lowercase().contains(q) || n.resourceId.lowercase().contains(q))
+            }
+        } else {
+            emptyList()
         }
         if (partialClickable.size == 1) return partialClickable.first()
         return null

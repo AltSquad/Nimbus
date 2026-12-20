@@ -80,6 +80,10 @@ object AssistContextStore {
         )
     }
 
+    fun invalidate() {
+        latest = AssistScreenSnapshot()
+    }
+
     fun getFreshClickableNodes(maxAgeMs: Long = 8_000L): List<UiNode> {
         val snap = latest
         if (snap.updatedAtMs <= 0L) return emptyList()
@@ -92,6 +96,9 @@ object AssistContextStore {
         if (snap.updatedAtMs <= 0L) return ""
         if ((System.currentTimeMillis() - snap.updatedAtMs) > maxAgeMs) return ""
         return buildString {
+            if (snap.activityName.isNotEmpty()) {
+                appendLine("Foreground activity: ${snap.activityName}")
+            }
             if (snap.webUri.isNotEmpty()) {
                 appendLine("Active URL (AssistContent): ${snap.webUri.take(180)}")
             }
