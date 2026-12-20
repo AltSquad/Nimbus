@@ -12,7 +12,10 @@ import app.altsquad.gemini.shizuku.ShizukuBridge
 import app.altsquad.gemini.shizuku.ShizukuStatus
 import app.altsquad.gemini.shizuku.UiNode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Lightweight on-device AccessibilityService for ultra-fast (5-15 ms) UI tree reading
@@ -30,17 +33,112 @@ class NimbusAccessibilityService : AccessibilityService() {
     var lastWindowEventAtMs: Long = 0L
         private set
 
+    @Volatile
+    private var uiChangeWaiter: CompletableDeferred<Boolean>? = null
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 lastWindowEventAtMs = System.currentTimeMillis()
+                uiChangeWaiter?.complete(true)
                 if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                     AssistContextStore.invalidate()
                 }
             }
         }
+    }
+
+    suspend fun awaitUiChange(sinceMs: Long, timeoutMs: Long = 450L, settleMs: Long = 60L): Boolean {
+        if (lastWindowEventAtMs > sinceMs) {
+            if (settleMs > 0L) delay(settleMs)
+            return true
+        }
+        val waiter = CompletableDeferred<Boolean>()
+        uiChangeWaiter = waiter
+        val changed = try {
+            withTimeoutOrNull(timeoutMs) { waiter.await() } == true
+        } finally {
+            if (uiChangeWaiter === waiter) uiChangeWaiter = null
+        }
+        if (changed && settleMs > 0L) delay(settleMs)
+        return changed
+    }
+
+    fun performGlobalKey(key: String): Boolean {
+        val action = when (key.uppercase()) {
+            "BACK" -> GLOBAL_ACTION_BACK
+            "HOME" -> GLOBAL_ACTION_HOME
+            "RECENTS" -> GLOBAL_ACTION_RECENTS
+            else -> return false
+        }
+        return runCatching { performGlobalAction(action) }.getOrDefault(false)
+    }
+
+    fun scrollNative(direction: String): Boolean {
+        val dir = direction.uppercase()
+        val action = when (dir) {
+            "DOWN", "RIGHT" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            "UP", "LEFT" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            else -> return false
+        }
+        return runCatching {
+            val root = rootInActiveWindow ?: return false
+            var best: AccessibilityNodeInfo? = null
+            var bestArea = 0L
+            val r = Rect()
+            fun findScrollable(node: AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || depth > 20) return
+                if (node.isVisibleToUser && node.isScrollable) {
+                    node.getBoundsInScreen(r)
+                    val area = r.width().toLong().coerceAtLeast(0L) * r.height().toLong().coerceAtLeast(0L)
+                    if (area > bestArea) {
+                        bestArea = area
+                        best = node
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    val c = runCatching { node.getChild(i) }.getOrNull()
+                    if (c != null) findScrollable(c, depth + 1)
+                }
+            }
+            findScrollable(root, 0)
+            best?.performAction(action) == true
+        }.getOrDefault(false)
+    }
+
+    fun clickNodeAtBounds(x1: Int, y1: Int, x2: Int, y2: Int): Boolean {
+        val cx = (x1 + x2) / 2
+        val cy = (y1 + y2) / 2
+        return runCatching {
+            val root = rootInActiveWindow ?: return false
+            var best: AccessibilityNodeInfo? = null
+            var bestScore = Long.MAX_VALUE
+            val r = Rect()
+            fun findMatch(node: AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || depth > 28) return
+                if (!node.isVisibleToUser) return
+                node.getBoundsInScreen(r)
+                val contains = cx in (r.left - 20)..(r.right + 20) && cy in (r.top - 20)..(r.bottom + 20)
+                if (contains && node.isClickable) {
+                    val dx = kotlin.math.abs(r.centerX() - cx).toLong()
+                    val dy = kotlin.math.abs(r.centerY() - cy).toLong()
+                    val area = r.width().toLong().coerceAtLeast(1L) * r.height().toLong().coerceAtLeast(1L)
+                    val score = (dx + dy) * 1000L + (area / 500L)
+                    if (score < bestScore) {
+                        bestScore = score
+                        best = node
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    val c = runCatching { node.getChild(i) }.getOrNull()
+                    if (c != null) findMatch(c, depth + 1)
+                }
+            }
+            findMatch(root, 0)
+            best?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        }.getOrDefault(false)
     }
 
     override fun onInterrupt() {

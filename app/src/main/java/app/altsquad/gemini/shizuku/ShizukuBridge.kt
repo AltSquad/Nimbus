@@ -6,6 +6,9 @@ import app.altsquad.gemini.assistant.NimbusAccessibilityService
 import android.content.Context
 import android.view.WindowManager
 import android.util.DisplayMetrics
+import android.util.Xml
+import org.xmlpull.v1.XmlPullParser
+import java.io.StringReader
 import android.os.Build
 import android.content.pm.PackageManager
 import android.content.Intent
@@ -155,10 +158,23 @@ class ShizukuBridge(context: Context) {
                 throw IllegalStateException("Shizuku не подключён или не выдано разрешение")
             }
             val proc = newProcessMethod.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
-            val stdout = proc.inputStream.bufferedReader().use { it.readText() }
-            val stderr = proc.errorStream.bufferedReader().use { it.readText() }
-            proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            val outBuf = StringBuilder()
+            val errBuf = StringBuilder()
+            val tOut = Thread {
+                runCatching { proc.inputStream.bufferedReader().use { outBuf.append(it.readText()) } }
+            }.apply { isDaemon = true; start() }
+            val tErr = Thread {
+                runCatching { proc.errorStream.bufferedReader().use { errBuf.append(it.readText()) } }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                runCatching { proc.destroyForcibly() }
+            }
+            tOut.join(400L)
+            tErr.join(400L)
             runCatching { proc.destroy() }
+            val stdout = outBuf.toString()
+            val stderr = errBuf.toString()
             when {
                 stdout.isNotBlank() && stderr.isNotBlank() -> "${stdout.trim()}\n\n[stderr]\n${stderr.trim()}"
                 stderr.isNotBlank() -> stderr.trim()
@@ -247,16 +263,16 @@ class ShizukuBridge(context: Context) {
 
     private fun runShellRawBytes(command: String, timeoutSeconds: Long = 6L): ByteArray? {
         return runCatching {
-            val method = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java
-            )
-            method.isAccessible = true
-            val proc = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
-            val bytes = proc.inputStream.readBytes()
-            proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            val proc = newProcessMethod.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+            var bytes: ByteArray = ByteArray(0)
+            val reader = Thread {
+                runCatching { bytes = proc.inputStream.readBytes() }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                runCatching { proc.destroyForcibly() }
+            }
+            reader.join(500L)
             runCatching { proc.destroy() }
             bytes.takeIf { it.isNotEmpty() }
         }.getOrNull()
@@ -538,24 +554,31 @@ class ShizukuBridge(context: Context) {
         }
     }
 
+    @Volatile
+    private var appLabelCache: List<Pair<String, String>> = emptyList()
+    @Volatile
+    private var appLabelCacheAtMs: Long = 0L
+
     suspend fun findPackageByAppName(query: String): String? = withContext(Dispatchers.IO) {
         val q = query.trim().lowercase()
         if (q.isEmpty()) return@withContext null
-        val pm = appContext.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
-        val exact = resolved.firstOrNull {
-            it.loadLabel(pm).toString().equals(q, ignoreCase = true) ||
-                it.activityInfo.packageName.equals(q, ignoreCase = true)
+        val now = System.currentTimeMillis()
+        val entries = if (appLabelCache.isNotEmpty() && (now - appLabelCacheAtMs) < 300_000L) {
+            appLabelCache
+        } else {
+            val pm = appContext.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
+            resolved.map { it.loadLabel(pm).toString().lowercase() to it.activityInfo.packageName }.also {
+                appLabelCache = it
+                appLabelCacheAtMs = now
+            }
         }
-        if (exact != null) return@withContext exact.activityInfo.packageName
+        val exact = entries.firstOrNull { (lbl, pkg) -> lbl == q || pkg.equals(q, ignoreCase = true) }
+        if (exact != null) return@withContext exact.second
 
-        val contains = resolved.firstOrNull {
-            val lbl = it.loadLabel(pm).toString().lowercase()
-            val pkg = it.activityInfo.packageName.lowercase()
-            lbl.contains(q) || pkg.contains(q)
-        }
-        if (contains != null) return@withContext contains.activityInfo.packageName
+        val contains = entries.firstOrNull { (lbl, pkg) -> lbl.contains(q) || pkg.lowercase().contains(q) }
+        if (contains != null) return@withContext contains.second
 
         // Fallback via pm list packages for common Latin names
         val pmOut = runShell("pm list packages | grep -i '${q.replace("'", "")}' | head -n 1", timeoutSeconds = 3L).getOrNull().orEmpty()
@@ -577,79 +600,73 @@ class ShizukuBridge(context: Context) {
         ).getOrNull().orEmpty()
         if (!xml.contains("<node")) return@withContext emptyList()
 
-        val nodeRegex = Regex("<node\\b[^>]*>")
-        val attrPkg = Regex("\\bpackage=\"([^\"]+)\"")
-        val attrText = Regex("\\btext=\"([^\"]+)\"")
-        val attrDesc = Regex("\\bcontent-desc=\"([^\"]+)\"")
-        val attrResId = Regex("\\bresource-id=\"[^\"]*/([^\"/]+)\"")
-        val attrClickable = Regex("\\bclickable=\"true\"")
-        val attrEditable = Regex("\\bclass=\"[^\"]*EditText[^\"]*\"")
-        val attrChecked = Regex("\\bchecked=\"true\"")
-        val attrFocused = Regex("\\bfocused=\"true\"")
-        val attrBounds = Regex("\\bbounds=\"\\[(\\d+),(\\d+)]\\[(\\d+),(\\d+)]\"")
-        val attrClass = Regex("\\bclass=\"[^\"]*\\.([^.\"]+)\"")
-
         val priority = mutableListOf<UiNode>()
         val secondary = mutableListOf<UiNode>()
         val seen = HashSet<String>()
+        val statusBarCutoffPx = (screenH * 0.045f).toInt().coerceIn(56, 150)
+        val boundsRegex = Regex("\\[(\\d+),(\\d+)]\\[(\\d+),(\\d+)]")
 
-        for (m in nodeRegex.findAll(xml)) {
-            val node = m.value
-            val pkg = attrPkg.find(node)?.groupValues?.get(1).orEmpty()
-            if (pkg == "app.altsquad.gemini") continue
-            val b = attrBounds.find(node) ?: continue
-            val x1 = b.groupValues[1].toIntOrNull() ?: continue
-            val y1 = b.groupValues[2].toIntOrNull() ?: continue
-            val x2 = b.groupValues[3].toIntOrNull() ?: continue
-            val y2 = b.groupValues[4].toIntOrNull() ?: continue
-            val bw = x2 - x1
-            val bh = y2 - y1
-            if (bw <= 4 || bh <= 4) continue
-            if (bw > (screenW * 0.92f).toInt() && bh > (screenH * 0.55f).toInt()) continue
-            if (pkg == "com.android.systemui" && y2 <= 90) continue
-
-            val text = attrText.find(node)?.groupValues?.get(1)
-                ?.replace("&quot;", "\"")
-                ?.replace("&amp;", "&")
-                ?.replace("\n", " ")
-                ?.trim()
-                ?.take(44)
-                .orEmpty()
-            val desc = attrDesc.find(node)?.groupValues?.get(1)
-                ?.replace("&quot;", "\"")
-                ?.replace("&amp;", "&")
-                ?.replace("\n", " ")
-                ?.trim()
-                ?.take(44)
-                .orEmpty()
-            val resId = attrResId.find(node)?.groupValues?.get(1)?.take(24).orEmpty()
-            val clickable = attrClickable.containsMatchIn(node)
-            val editable = attrEditable.containsMatchIn(node)
-            val checked = attrChecked.containsMatchIn(node)
-            val focused = attrFocused.containsMatchIn(node)
-            val label = text.ifEmpty { desc }
-            if (label.isEmpty() && !clickable && !editable) continue
-            if (label.isEmpty() && resId.isEmpty() && !editable) continue
-
-            val kind = attrClass.find(node)?.groupValues?.get(1)?.take(14).orEmpty()
-            val dedupKey = "$label|$resId|${(x1 + x2) / 2}|${(y1 + y2) / 2}"
-            if (!seen.add(dedupKey)) continue
-
-            val item = UiNode(
-                markId = 0,
-                label = label,
-                resourceId = resId,
-                className = kind,
-                x1 = x1,
-                y1 = y1,
-                x2 = x2,
-                y2 = y2,
-                clickable = clickable,
-                editable = editable,
-                checked = checked,
-                focused = focused
-            )
-            if (clickable || editable) priority.add(item) else secondary.add(item)
+        runCatching {
+            val parser = Xml.newPullParser().apply {
+                setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+                setInput(StringReader(xml))
+            }
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG && parser.name == "node") {
+                    val pkg = parser.getAttributeValue(null, "package").orEmpty()
+                    if (pkg != "app.altsquad.gemini") {
+                        val boundsStr = parser.getAttributeValue(null, "bounds").orEmpty()
+                        val b = boundsRegex.find(boundsStr)
+                        if (b != null) {
+                            val x1 = b.groupValues[1].toIntOrNull() ?: 0
+                            val y1 = b.groupValues[2].toIntOrNull() ?: 0
+                            val x2 = b.groupValues[3].toIntOrNull() ?: 0
+                            val y2 = b.groupValues[4].toIntOrNull() ?: 0
+                            val bw = x2 - x1
+                            val bh = y2 - y1
+                            val isGiant = bw > (screenW * 0.92f).toInt() && bh > (screenH * 0.55f).toInt()
+                            val isStatusBar = pkg == "com.android.systemui" && y2 <= statusBarCutoffPx
+                            if (bw > 4 && bh > 4 && !isGiant && !isStatusBar) {
+                                val text = parser.getAttributeValue(null, "text")?.replace("\n", " ")?.trim()?.take(48).orEmpty()
+                                val desc = parser.getAttributeValue(null, "content-desc")?.replace("\n", " ")?.trim()?.take(48).orEmpty()
+                                val rawRes = parser.getAttributeValue(null, "resource-id").orEmpty()
+                                val resId = rawRes.substringAfterLast('/').take(24)
+                                val rawCls = parser.getAttributeValue(null, "class").orEmpty()
+                                val kind = rawCls.substringAfterLast('.').take(16)
+                                val clickable = parser.getAttributeValue(null, "clickable") == "true"
+                                val editable = rawCls.contains("EditText", ignoreCase = true)
+                                val checked = parser.getAttributeValue(null, "checked") == "true"
+                                val focused = parser.getAttributeValue(null, "focused") == "true"
+                                val label = text.ifEmpty { desc }
+                                if ((label.isNotEmpty() || clickable || editable) &&
+                                    (label.isNotEmpty() || resId.isNotEmpty() || editable)
+                                ) {
+                                    val dedupKey = "$label|$resId|${(x1 + x2) / 2}|${(y1 + y2) / 2}"
+                                    if (seen.add(dedupKey)) {
+                                        val item = UiNode(
+                                            markId = 0,
+                                            label = label,
+                                            resourceId = resId,
+                                            className = kind,
+                                            x1 = x1,
+                                            y1 = y1,
+                                            x2 = x2,
+                                            y2 = y2,
+                                            clickable = clickable,
+                                            editable = editable,
+                                            checked = checked,
+                                            focused = focused
+                                        )
+                                        if (clickable || editable) priority.add(item) else secondary.add(item)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                event = parser.next()
+            }
         }
 
         (priority + secondary).take(maxItems).mapIndexed { idx, n -> n.copy(markId = idx + 1) }

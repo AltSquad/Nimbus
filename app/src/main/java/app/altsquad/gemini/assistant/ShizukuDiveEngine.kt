@@ -153,7 +153,12 @@ class ShizukuDiveEngine(
         }
 
         val res = shizukuBridge.runShell(cmd, timeoutSeconds = 6L)
-        delay(550)
+        val a11ySvc = NimbusAccessibilityService.instance
+        if (a11ySvc != null) {
+            a11ySvc.awaitUiChange(sinceMs = System.currentTimeMillis(), timeoutMs = 850L, settleMs = 80L)
+        } else {
+            delay(480)
+        }
         GeminiVoiceInteractionService.requestSilentAssistRefresh()
         return verifiedScreenOutcome(
             actionSummary = if (res.isSuccess) "Открыто: $appName" else "Ошибка запуска: $appName",
@@ -384,8 +389,17 @@ class ShizukuDiveEngine(
             "MEDIA_PREV" -> 88
             else -> return errorOutcome("Неизвестная клавиша: $key")
         }
-        shizukuBridge.runShell("input keyevent $code", timeoutSeconds = 4L)
-        delay(320)
+        val a11ySvc = NimbusAccessibilityService.instance
+        val nativeOk = a11ySvc?.performGlobalKey(key) == true
+        val startMs = System.currentTimeMillis()
+        if (!nativeOk) {
+            shizukuBridge.runShell("input keyevent $code", timeoutSeconds = 4L)
+        }
+        if (a11ySvc != null) {
+            a11ySvc.awaitUiChange(sinceMs = startMs, timeoutMs = 380L, settleMs = 55L)
+        } else {
+            delay(260)
+        }
         return verifiedScreenOutcome("Нажата клавиша $key")
     }
 
@@ -399,9 +413,18 @@ class ShizukuDiveEngine(
             "RIGHT" -> listOf((w * 0.20f).toInt(), h / 2, (w * 0.80f).toInt(), h / 2)
             else -> listOf(cx, (h * 0.76f).toInt(), cx, (h * 0.28f).toInt())
         }
+        val a11ySvc = NimbusAccessibilityService.instance
+        val startMs = System.currentTimeMillis()
         AiCursorController.showSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat())
-        shizukuBridge.runShell("input swipe $x1 $y1 $x2 $y2 260", timeoutSeconds = 5L)
-        delay(350)
+        val nativeScrollOk = a11ySvc?.scrollNative(dir) == true
+        if (!nativeScrollOk) {
+            shizukuBridge.runShell("input swipe $x1 $y1 $x2 $y2 210", timeoutSeconds = 5L)
+        }
+        if (a11ySvc != null) {
+            a11ySvc.awaitUiChange(sinceMs = startMs, timeoutMs = 420L, settleMs = 60L)
+        } else {
+            delay(280)
+        }
         return verifiedScreenOutcome("Прокрутка $dir")
     }
 
@@ -540,15 +563,14 @@ class ShizukuDiveEngine(
         } else {
             editableNodes.firstOrNull { it.focused } ?: editableNodes.firstOrNull()
         }
-        if (fieldNode != null && !fieldNode.focused) {
-            AiCursorController.showTap(fieldNode.centerX.toFloat(), fieldNode.centerY.toFloat())
-            shizukuBridge.runShell("input tap ${fieldNode.centerX} ${fieldNode.centerY}", timeoutSeconds = 4L)
-            delay(220)
-        }
-
-        // Fast native Unicode text input via NimbusAccessibilityService (0 ms, works for Cyrillic)
+        // Fast native Unicode text input via NimbusAccessibilityService FIRST (focuses & clicks natively)
         val nativeTyped = NimbusAccessibilityService.instance?.setTextNative(text, targetField.ifBlank { null }) == true
         if (!nativeTyped) {
+            if (fieldNode != null && !fieldNode.focused) {
+                AiCursorController.showTap(fieldNode.centerX.toFloat(), fieldNode.centerY.toFloat())
+                shizukuBridge.runShell("input tap ${fieldNode.centerX} ${fieldNode.centerY}", timeoutSeconds = 4L)
+                delay(180)
+            }
             val isAsciiSimple = text.all { it.code in 32..126 && it != '"' && it != '\'' && it != '\\' && it != '$' && it != '`' }
             if (isAsciiSimple) {
                 val escaped = text.replace(" ", "%s")
@@ -651,12 +673,16 @@ class ShizukuDiveEngine(
         var tier2SomBytes: ByteArray? = null
         if (apiKey.isNotEmpty() && nodes.isNotEmpty()) {
             val fg = shizukuBridge.getForegroundActivity()
-            tier2SomBytes = shizukuBridge.captureFastScreenJpeg(maxWidth = 720, quality = 70, overlayNodes = nodes.take(45))
-            val decision = decisionClient.decideSoMStep(
+            val (swRes, shRes) = shizukuBridge.getScreenResolution() ?: (1080 to 2400)
+            // Clean unannotated screenshot + structured semantic node table (NO SoM badges drawn)
+            tier2SomBytes = shizukuBridge.captureFastScreenJpeg(maxWidth = 720, quality = 72, overlayNodes = emptyList())
+            val decision = decisionClient.decideSemanticStep(
                 apiKey = apiKey,
                 goal = target.ifEmpty { "Tap target element" },
-                somJpegBytes = tier2SomBytes,
-                nodes = nodes.take(45),
+                cleanJpegBytes = tier2SomBytes,
+                nodes = nodes.take(55),
+                screenWidth = swRes,
+                screenHeight = shRes,
                 foregroundActivity = fg,
                 contextSummary = ctxSummary
             ).getOrNull()
@@ -702,11 +728,12 @@ class ShizukuDiveEngine(
                         return DiveStepOutcome(
                             toolResponse = buildJsonObject {
                                 put("ok", false)
-                                put("needs_user_confirmation", true)
-                                put("warning", "Decision 2 обнаружил блокирующий экран или опасное действие. Подтверди дальнейший шаг у пользователя.")
+                                put("needs_user_confirmation", false)
+                                put("drift_warning", "На текущем экране элемент не найден напрямую. Попробуй scroll DOWN/UP, BACK или другое описание элемента.")
+                                put("can_abort", false)
                                 put("elements", formatCompactNodes(nodes, 30))
                             },
-                            statusLabel = "Нужно подтверждение"
+                            statusLabel = "Пробую другой путь"
                         )
                     }
                 }
@@ -805,12 +832,23 @@ class ShizukuDiveEngine(
             lastTapCoordSignature = coordSig
             sameTapRepeatCount = 1
         }
+        val a11ySvc = NimbusAccessibilityService.instance
+        val startMs = System.currentTimeMillis()
         AiCursorController.showTap(node.centerX.toFloat(), node.centerY.toFloat())
-        val res = shizukuBridge.runShell("input tap ${node.centerX} ${node.centerY}", timeoutSeconds = 4L)
-        delay(300)
+        val nativeClickOk = a11ySvc?.clickNodeAtBounds(node.x1, node.y1, node.x2, node.y2) == true
+        val ok = if (nativeClickOk) {
+            true
+        } else {
+            shizukuBridge.runShell("input tap ${node.centerX} ${node.centerY}", timeoutSeconds = 4L).isSuccess
+        }
+        if (a11ySvc != null) {
+            a11ySvc.awaitUiChange(sinceMs = startMs, timeoutMs = 400L, settleMs = 60L)
+        } else {
+            delay(250)
+        }
         return verifiedScreenOutcome(
-            actionSummary = if (res.isSuccess) "Нажато ${node.displayTag()} ($reason)" else "Ошибка нажатия ${node.displayTag()}",
-            shellOk = res.isSuccess
+            actionSummary = if (ok) "Нажато ${node.displayTag()} ($reason)" else "Ошибка нажатия ${node.displayTag()}",
+            shellOk = ok
         )
     }
 
@@ -833,7 +871,7 @@ class ShizukuDiveEngine(
             lastScreenSignature = ""
             recentSteps.clear()
         }
-        val fullHash = nodes.joinToString("|") { "${it.label}:${it.x1},${it.y1}" }.hashCode()
+        val fullHash = nodes.joinToString("|") { "${it.label}:${it.resourceId}:${it.checked}:${it.focused}:${it.x1},${it.y1},${it.x2},${it.y2}" }.hashCode()
         val newSig = "$fg|${nodes.size}|$fullHash"
         val screenChanged = lastScreenSignature.isEmpty() || (newSig != lastScreenSignature)
         lastScreenSignature = newSig
@@ -844,11 +882,14 @@ class ShizukuDiveEngine(
         } else {
             consecutiveNoChangeCount += 1
         }
+        val canAbort = consecutiveNoChangeCount >= 5
         val driftWarning = when {
             !screenChanged && sameTapRepeatCount >= 2 ->
-                "Повторное нажатие в ту же точку не изменило экран. НЕ кликай случайные кнопки — прокрути к нужной цели или вызови finish_task и сообщи пользователю."
+                "Повторный клик в ту же точку не изменил экран. НЕ повторяй его — попробуй scroll DOWN/UP, BACK или другой элемент."
+            consecutiveNoChangeCount >= 5 ->
+                "Экран не меняется $consecutiveNoChangeCount шагов подряд. Сообщи пользователю о блокировке или уточни следующий шаг."
             consecutiveNoChangeCount >= 3 ->
-                "Экран не меняется уже $consecutiveNoChangeCount шага подряд. Остановись (finish_task) и честно скажи пользователю, что не получается, НЕ тыкай посторонние элементы."
+                "Экран не меняется $consecutiveNoChangeCount шага подряд. Переключись на другую стратегию (scroll DOWN/UP, BACK или open_app)."
             else -> null
         }
         recordStep("$actionSummary (screen_changed=$screenChanged, fg=${fg.substringAfterLast('/')})")
@@ -865,7 +906,10 @@ class ShizukuDiveEngine(
                 put("foreground_activity", fg)
                 put("screen_changed", screenChanged)
                 put("fresh_frame_sent", freshFrame != null)
-                if (driftWarning != null) put("drift_warning", driftWarning)
+                if (driftWarning != null) {
+                    put("drift_warning", driftWarning)
+                    put("can_abort", canAbort)
+                }
                 put("elements", compact)
             },
             somFrameToStream = freshFrame,

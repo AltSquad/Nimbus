@@ -137,6 +137,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -2363,6 +2364,8 @@ private fun OverlayMinimizedStarView(
     val liveTaskActive by liveClient.isTaskActive.collectAsState()
     val liveStatusText by liveClient.statusText.collectAsState()
     val liveErrorMsg by liveClient.errorMessage.collectAsState()
+    val liveToolLabel by liveClient.activeToolLabel.collectAsState()
+    val liveTranscript by liveClient.transcript.collectAsState()
 
     LaunchedEffect(liveErrorMsg) {
         val err = liveErrorMsg?.trim().orEmpty()
@@ -2388,15 +2391,33 @@ private fun OverlayMinimizedStarView(
         }
     }
     val effectiveVoiceLevel = if (isLiveDiveActive) {
-        maxOf(liveInputLvl, liveOutputLvl) * 100f
+        maxOf(liveInputLvl, liveOutputLvl).coerceIn(0f, 1f)
     } else {
-        rmsLevel
+        rmsLevel.coerceIn(0f, 1f)
     }
 
     var isDraggingStar by remember { mutableStateOf(false) }
     var isOverDismissTarget by remember { mutableStateOf(false) }
     var starCenterInWindow by remember { mutableStateOf(Offset.Zero) }
     var dismissCenterInWindow by remember { mutableStateOf(Offset.Zero) }
+    var overlayContainerSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+
+    val bubbleMode = when {
+        isDraggingStar || hideOverlayForCapture -> StarBubbleMode.Hidden
+        isLiveDiveActive && liveExecTool -> StarBubbleMode.ExecutingAction(liveToolLabel ?: liveStatusText.takeIf { it.isNotBlank() })
+        isLiveDiveActive && liveSpeaking -> {
+            val latestModelLine = liveTranscript.lastOrNull { !it.isUser }?.text.orEmpty()
+            if (latestModelLine.isNotBlank()) StarBubbleMode.Speaking(latestModelLine) else StarBubbleMode.Thinking
+        }
+        isLiveDiveActive && (liveConnState == LiveConnectionState.CONNECTING || (liveTaskActive && !liveExecTool)) ->
+            StarBubbleMode.Thinking
+        isLiveDiveActive && liveConnState == LiveConnectionState.CONNECTED && !liveMuted ->
+            StarBubbleMode.Listening(liveInputLvl.coerceIn(0f, 1f))
+        !isLiveDiveActive && isListening -> StarBubbleMode.Listening(rmsLevel.coerceIn(0f, 1f))
+        !isLiveDiveActive && isAnyStreaming -> StarBubbleMode.Thinking
+        !isLiveDiveActive && isSpeaking -> StarBubbleMode.Speaking("Отвечаю...")
+        else -> StarBubbleMode.Hidden
+    }
 
     val dismissScale by animateFloatAsState(
         targetValue = if (isOverDismissTarget) 1.22f else 1.0f,
@@ -2422,7 +2443,12 @@ private fun OverlayMinimizedStarView(
         label = "dismissTargetFg"
     )
 
-    Box(modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (hideOverlayForCapture) 0f else 1f }) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { overlayContainerSize = it }
+            .graphicsLayer { alpha = if (hideOverlayForCapture) 0f else 1f }
+    ) {
         AnimatedVisibility(
             visible = isDraggingStar,
             enter = fadeIn(tween(150)) + scaleIn(
@@ -2564,6 +2590,11 @@ private fun OverlayMinimizedStarView(
             )
 
         }
+        StarStatusBubble(
+            mode = bubbleMode,
+            starCenterInWindow = starCenterInWindow,
+            containerSize = overlayContainerSize
+        )
         AiCursorOverlay(
             primaryColor = colorPrimary,
             secondaryColor = colorTertiary
