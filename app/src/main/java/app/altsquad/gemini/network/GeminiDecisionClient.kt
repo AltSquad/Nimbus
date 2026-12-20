@@ -2,6 +2,8 @@ package app.altsquad.gemini.network
 
 import android.content.Context
 import android.util.Base64
+import app.altsquad.gemini.data.ApiKeyPoolStore
+import app.altsquad.gemini.data.ApiProvider
 import app.altsquad.gemini.data.LimitsAnalyticsStore
 import app.altsquad.gemini.shizuku.UiNode
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +57,15 @@ class GeminiDecisionClient(
         .writeTimeout(10, TimeUnit.SECONDS)
         .build()
 
+    private fun resolveCandidateKeys(fallbackKey: String): List<String> {
+        val ctx = appContext
+        if (ctx != null) {
+            val poolKeys = ApiKeyPoolStore.getOrderedCandidates(ctx, ApiProvider.GEMINI, fallbackKey = fallbackKey)
+            if (poolKeys.isNotEmpty()) return poolKeys
+        }
+        return listOf(fallbackKey.trim()).filter { it.isNotEmpty() }
+    }
+
     suspend fun decideSoMStep(
         apiKey: String,
         goal: String,
@@ -63,8 +74,8 @@ class GeminiDecisionClient(
         foregroundActivity: String?,
         contextSummary: String = ""
     ): Result<DiveDecisionResult> = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) {
+        val candidateKeys = resolveCandidateKeys(apiKey)
+        if (candidateKeys.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("API key is empty"))
         }
 
@@ -141,38 +152,43 @@ class GeminiDecisionClient(
             put("questions", questionsObj)
         }
 
-        val startMs = System.currentTimeMillis()
-        val request = Request.Builder()
-            .url(DECISIONS_ENDPOINT)
-            .header("x-goog-api-key", cleanKey)
-            .header("Content-Type", "application/json")
-            .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val payloadStr = bodyObj.toString()
+        var lastError: Throwable? = null
+        for (candidateKey in candidateKeys) {
+            val startMs = System.currentTimeMillis()
+            val request = Request.Builder()
+                .url(DECISIONS_ENDPOINT)
+                .header("x-goog-api-key", candidateKey)
+                .header("Content-Type", "application/json")
+                .post(payloadStr.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-        runCatching {
-            okHttp.newCall(request).execute().use { resp ->
-                val latency = System.currentTimeMillis() - startMs
-                val rawBody = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val statusLabel = when (resp.code) {
-                        429 -> "Лимит 429"
-                        400, 403 -> "Ошибка ключа"
-                        else -> "Ошибка HTTP ${resp.code}"
+            val attempt = runCatching {
+                okHttp.newCall(request).execute().use { resp ->
+                    val latency = System.currentTimeMillis() - startMs
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val statusLabel = when (resp.code) {
+                            429 -> "Лимит 429"
+                            400, 401, 403 -> "Ошибка ключа"
+                            else -> "Ошибка HTTP ${resp.code}"
+                        }
+                        appContext?.let { ctx ->
+                            ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, resp.code, rawBody.take(120))
+                            LimitsAnalyticsStore.recordAiStudioStatus(ctx, accountIdProvider(), statusLabel)
+                        }
+                        throw IllegalStateException("Decisions API HTTP ${resp.code}: ${rawBody.take(180)}")
                     }
+
                     appContext?.let { ctx ->
-                        LimitsAnalyticsStore.recordAiStudioStatus(ctx, accountIdProvider(), statusLabel)
+                        ApiKeyPoolStore.markKeySuccess(ctx, candidateKey)
+                        LimitsAnalyticsStore.recordAiStudioDecisionCall(
+                            context = ctx,
+                            accountId = accountIdProvider(),
+                            latencyMs = latency,
+                            statusLabel = "Активен"
+                        )
                     }
-                    throw IllegalStateException("Decisions API HTTP ${resp.code}: ${rawBody.take(180)}")
-                }
-
-                appContext?.let { ctx ->
-                    LimitsAnalyticsStore.recordAiStudioDecisionCall(
-                        context = ctx,
-                        accountId = accountIdProvider(),
-                        latencyMs = latency,
-                        statusLabel = "Активен"
-                    )
-                }
 
                 val root = json.parseToJsonElement(rawBody).jsonObject
                 val answers = root["answers"]?.jsonObject ?: root
@@ -190,17 +206,27 @@ class GeminiDecisionClient(
                 val markConf = markObj?.get("confidence")?.jsonPrimitive?.doubleOrNull
                     ?: if (cappedNodes.size == 1) actionConf else 0.0
 
-                DiveDecisionResult(
-                    stepDone = doneProb >= 0.72 || nextAction == "done",
-                    stepDoneProb = doneProb,
-                    nextAction = nextAction,
-                    nextActionConfidence = actionConf,
-                    targetMarkId = markChoice,
-                    targetMarkConfidence = markConf,
-                    latencyMs = latency
-                )
+                    DiveDecisionResult(
+                        stepDone = doneProb >= 0.72 || nextAction == "done",
+                        stepDoneProb = doneProb,
+                        nextAction = nextAction,
+                        nextActionConfidence = actionConf,
+                        targetMarkId = markChoice,
+                        targetMarkConfidence = markConf,
+                        latencyMs = latency
+                    )
+                }
+            }
+            if (attempt.isSuccess) return@withContext attempt
+            val err = attempt.exceptionOrNull()
+            lastError = err
+            if (err !is IllegalStateException) {
+                appContext?.let { ctx ->
+                    ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, null, err?.message ?: "network error")
+                }
             }
         }
+        Result.failure(lastError ?: IllegalStateException("All Gemini API keys failed"))
     }
 
     suspend fun decideGridCell(
@@ -211,8 +237,8 @@ class GeminiDecisionClient(
         cellLabels: List<String>,
         stageDescription: String
     ): Result<GridCellDecision> = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty() || gridJpegBytes.isEmpty()) {
+        val candidateKeys = resolveCandidateKeys(apiKey)
+        if (candidateKeys.isEmpty() || gridJpegBytes.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("API key or image is empty"))
         }
 
@@ -259,37 +285,54 @@ class GeminiDecisionClient(
             put("questions", questionsObj)
         }
 
-        val startMs = System.currentTimeMillis()
-        val request = Request.Builder()
-            .url(DECISIONS_ENDPOINT)
-            .header("x-goog-api-key", cleanKey)
-            .header("Content-Type", "application/json")
-            .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val payloadStr = bodyObj.toString()
+        var lastError: Throwable? = null
+        for (candidateKey in candidateKeys) {
+            val startMs = System.currentTimeMillis()
+            val request = Request.Builder()
+                .url(DECISIONS_ENDPOINT)
+                .header("x-goog-api-key", candidateKey)
+                .header("Content-Type", "application/json")
+                .post(payloadStr.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-        runCatching {
-            okHttp.newCall(request).execute().use { resp ->
-                val latency = System.currentTimeMillis() - startMs
-                val rawBody = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Decisions Grid HTTP ${resp.code}: ${rawBody.take(160)}")
+            val attempt = runCatching {
+                okHttp.newCall(request).execute().use { resp ->
+                    val latency = System.currentTimeMillis() - startMs
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        appContext?.let { ctx ->
+                            ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, resp.code, rawBody.take(120))
+                        }
+                        throw IllegalStateException("Decisions Grid HTTP ${resp.code}: ${rawBody.take(160)}")
+                    }
+                    appContext?.let { ctx ->
+                        ApiKeyPoolStore.markKeySuccess(ctx, candidateKey)
+                        LimitsAnalyticsStore.recordAiStudioDecisionCall(
+                            context = ctx,
+                            accountId = accountIdProvider(),
+                            latencyMs = latency,
+                            statusLabel = "Активен"
+                        )
+                    }
+                    val root = json.parseToJsonElement(rawBody).jsonObject
+                    val answers = root["answers"]?.jsonObject ?: root
+                    val cellObj = answers["grid_cell"]?.jsonObject
+                    val chosen = cellObj?.get("choice")?.jsonPrimitive?.contentOrNull?.takeIf { it != "none" }
+                    val conf = cellObj?.get("confidence")?.jsonPrimitive?.doubleOrNull ?: 0.0
+                    GridCellDecision(cellLabel = chosen, confidence = conf, latencyMs = latency)
                 }
+            }
+            if (attempt.isSuccess) return@withContext attempt
+            val err = attempt.exceptionOrNull()
+            lastError = err
+            if (err !is IllegalStateException) {
                 appContext?.let { ctx ->
-                    LimitsAnalyticsStore.recordAiStudioDecisionCall(
-                        context = ctx,
-                        accountId = accountIdProvider(),
-                        latencyMs = latency,
-                        statusLabel = "Активен"
-                    )
+                    ApiKeyPoolStore.markKeyFailed(ctx, candidateKey, null, err?.message ?: "network error")
                 }
-                val root = json.parseToJsonElement(rawBody).jsonObject
-                val answers = root["answers"]?.jsonObject ?: root
-                val cellObj = answers["grid_cell"]?.jsonObject
-                val chosen = cellObj?.get("choice")?.jsonPrimitive?.contentOrNull?.takeIf { it != "none" }
-                val conf = cellObj?.get("confidence")?.jsonPrimitive?.doubleOrNull ?: 0.0
-                GridCellDecision(cellLabel = chosen, confidence = conf, latencyMs = latency)
             }
         }
+        Result.failure(lastError ?: IllegalStateException("All Gemini API keys failed"))
     }
 
     companion object {

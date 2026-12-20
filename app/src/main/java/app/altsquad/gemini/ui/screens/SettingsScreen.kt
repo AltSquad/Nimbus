@@ -131,7 +131,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import app.altsquad.gemini.BuildConfig
+import app.altsquad.gemini.data.ApiKeyPoolStore
+import app.altsquad.gemini.data.ApiProvider
+import app.altsquad.gemini.notifications.NimbusMessageNotifier
 import app.altsquad.gemini.data.AppSettings
 import app.altsquad.gemini.data.AvatarLimitRingMode
 import app.altsquad.gemini.data.NetworkDebugLog
@@ -678,6 +684,31 @@ private fun MainSettingsList(
                 title = "Голосовой ввод и ассистент",
                 subtitle = "Диктовка и ИИ-помощник системы",
                 onClick = { onNavigate(SettingsPage.VOICE_ASSISTANT) }
+            )
+        }
+
+        SettingsGroup(title = "Уведомления (без Google Services)") {
+            val notifCtx = LocalContext.current
+            var notifEnabled by remember { mutableStateOf(NimbusMessageNotifier.isEnabled(notifCtx)) }
+            val notifPermLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                NimbusMessageNotifier.setEnabled(notifCtx, granted)
+                notifEnabled = granted
+            }
+            SettingsToggleCard(
+                position = SegmentedPosition.SINGLE,
+                title = "Уведомления о новых ответах Gemini",
+                subtitle = "Локальные уведомления Android и фоновая проверка JobScheduler без GMS и Firebase",
+                checked = notifEnabled,
+                onCheckedChange = { enabled ->
+                    if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        NimbusMessageNotifier.setEnabled(notifCtx, enabled)
+                        notifEnabled = enabled
+                    }
+                }
             )
         }
 
@@ -1269,11 +1300,15 @@ private fun UsageLimitsSubPage(
             }
         }
 
-        SettingsGroup(title = "Google AI Studio (3D-агент Live + Decision 2)") {
+        SettingsGroup(title = "Пул API-ключей (Gemini + OpenRouter)") {
+            val poolState by ApiKeyPoolStore.state.collectAsState()
+            LaunchedEffect(Unit) { ApiKeyPoolStore.load(context.applicationContext) }
+            val geminiPoolCount = poolState.keys.count { it.provider == ApiProvider.GEMINI && it.enabled }
+            val openRouterPoolCount = poolState.keys.count { it.provider == ApiProvider.OPENROUTER && it.enabled }
             val aiCounters = remember(activeAccountId, liveApiKey, realUsageLimits?.fetchedAtMs) {
                 LimitsAnalyticsStore.getAiStudioCounters(context, activeAccountId)
             }
-            val hasKey = !liveApiKey.isNullOrBlank()
+            val hasKey = !liveApiKey.isNullOrBlank() || geminiPoolCount > 0
             SegmentedCard(position = SegmentedPosition.SINGLE) {
                 Column(
                     modifier = Modifier
@@ -1287,7 +1322,7 @@ private fun UsageLimitsSubPage(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (hasKey) "Ключ AI Studio подключён" else "Ключ AI Studio не привязан",
+                            text = if (hasKey) "Пул активен · Gemini: $geminiPoolCount · OpenRouter: $openRouterPoolCount" else "API-ключи не привязаны",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -1339,7 +1374,7 @@ private fun UsageLimitsSubPage(
                         onClick = onOpenAiStudioKeySetup,
                         shape = RoundedCornerShape(16.dp)
                     ) {
-                        Text(if (hasKey) "Настроить или сменить ключ AI Studio" else "Подключить Google AI Studio")
+                        Text("Управлять пулом ключей (Gemini / OpenRouter)")
                     }
                 }
             }

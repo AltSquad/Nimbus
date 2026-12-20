@@ -149,6 +149,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import app.altsquad.gemini.MainActivity
 import app.altsquad.gemini.data.AppSettings
+import app.altsquad.gemini.data.ApiKeyPoolStore
+import app.altsquad.gemini.data.ApiProvider
 import app.altsquad.gemini.data.CookieVault
 import app.altsquad.gemini.data.LocalChatStore
 import app.altsquad.gemini.data.TaskStep
@@ -749,7 +751,7 @@ fun AssistantOverlayContent(
             context = context.applicationContext,
             shizukuBridge = shizukuBridge,
             decisionClient = decisionClient,
-            apiKeyProvider = { cookieVault.getLiveApiKey().orEmpty() },
+            apiKeyProvider = { ApiKeyPoolStore.pickBestKey(context.applicationContext, ApiProvider.GEMINI, fallbackKey = cookieVault.getLiveApiKey()).orEmpty() },
             onHideOverlayForCapture = { hidden ->
                 withContext(Dispatchers.Main) {
                     hideOverlayForCapture = hidden
@@ -766,7 +768,7 @@ fun AssistantOverlayContent(
     }
     fun startLiveDiveAgent(): Boolean {
         return runCatching {
-            val key = cookieVault.getLiveApiKey()?.trim().orEmpty()
+            val key = ApiKeyPoolStore.pickBestKey(context.applicationContext, ApiProvider.GEMINI, fallbackKey = cookieVault.getLiveApiKey())?.trim().orEmpty()
             if (key.isEmpty()) return false
             isLiveDiveActive = true
             liveClient.connect(

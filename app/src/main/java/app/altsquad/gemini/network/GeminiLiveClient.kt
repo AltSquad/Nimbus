@@ -11,6 +11,8 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.util.Base64
 import android.util.Log
+import app.altsquad.gemini.data.ApiKeyPoolStore
+import app.altsquad.gemini.data.ApiProvider
 import app.altsquad.gemini.data.LimitsAnalyticsStore
 import app.altsquad.gemini.widget.NimbusLimitsWidgetProvider
 import kotlinx.coroutines.CoroutineScope
@@ -166,6 +168,7 @@ class GeminiLiveClient(
     private val intentionalClose = AtomicBoolean(false)
 
     private var currentApiKey: String = ""
+    private val triedKeysInSession = linkedSetOf<String>()
     private var currentVoiceName: String = DEFAULT_VOICE
     private var currentSystemInstruction: String? = null
     private var currentTools: JsonArray? = null
@@ -184,7 +187,10 @@ class GeminiLiveClient(
         onToolCall: (suspend (name: String, args: JsonObject) -> LiveToolCallResult)? = null,
         screenFrameProvider: (suspend () -> ByteArray?)? = null
     ) {
-        val cleanKey = apiKey.trim()
+        val poolKey = appContext?.let {
+            ApiKeyPoolStore.pickBestKey(it, ApiProvider.GEMINI, fallbackKey = apiKey)
+        }
+        val cleanKey = (poolKey ?: apiKey).trim()
         if (cleanKey.isEmpty()) {
             _connectionState.value = LiveConnectionState.ERROR
             _errorMessage.value = "API-ключ не задан"
@@ -192,6 +198,8 @@ class GeminiLiveClient(
             return
         }
         disconnectInternal(keepTranscript = false)
+        triedKeysInSession.clear()
+        triedKeysInSession.add(cleanKey)
         currentApiKey = cleanKey
         currentVoiceName = voiceName.ifBlank { DEFAULT_VOICE }
         currentSystemInstruction = systemInstruction
@@ -395,8 +403,13 @@ class GeminiLiveClient(
                 recordSessionDurationIfActive()
                 if (intentionalClose.get()) return
 
-                if (!setupCompleted.get() && tryFallbackModel(reason)) {
-                    return
+                if (!setupCompleted.get()) {
+                    if (tryFailoverApiKey(httpCode = if (code == 1008) 403 else code, reason = reason)) {
+                        return
+                    }
+                    if (tryFallbackModel(reason)) {
+                        return
+                    }
                 }
 
                 stopAudioPipeline()
@@ -428,8 +441,13 @@ class GeminiLiveClient(
                     else -> t.message ?: "Ошибка подключения к Gemini Live"
                 }
 
-                if (!setupCompleted.get() && httpCode != 400 && httpCode != 403 && tryFallbackModel(msg)) {
-                    return
+                if (!setupCompleted.get()) {
+                    if (tryFailoverApiKey(httpCode = httpCode, reason = msg)) {
+                        return
+                    }
+                    if (httpCode != 400 && httpCode != 403 && tryFallbackModel(msg)) {
+                        return
+                    }
                 }
 
                 stopAudioPipeline()
@@ -438,6 +456,21 @@ class GeminiLiveClient(
                 _statusText.value = "Ошибка подключения"
             }
         })
+    }
+
+    private fun tryFailoverApiKey(httpCode: Int?, reason: String): Boolean {
+        val ctx = appContext ?: return false
+        if (currentApiKey.isNotBlank()) {
+            ApiKeyPoolStore.markKeyFailed(ctx, currentApiKey, httpCode, reason)
+        }
+        val candidates = ApiKeyPoolStore.getOrderedCandidates(ctx, ApiProvider.GEMINI)
+        val nextKey = candidates.firstOrNull { it !in triedKeysInSession } ?: return false
+        triedKeysInSession.add(nextKey)
+        currentApiKey = nextKey
+        currentModelIndex = 0
+        _statusText.value = "Переключаю на резервный ключ..."
+        openSocketForCurrentModel()
+        return true
     }
 
     private fun tryFallbackModel(reason: String): Boolean {
@@ -525,6 +558,7 @@ class GeminiLiveClient(
             val root = json.parseToJsonElement(raw) as? JsonObject ?: return
 
             if (root.containsKey("setupComplete")) {
+                appContext?.let { ApiKeyPoolStore.markKeySuccess(it, currentApiKey) }
                 if (setupCompleted.compareAndSet(false, true)) {
                     sessionConnectedAtMs = System.currentTimeMillis()
                     appContext?.let { ctx ->

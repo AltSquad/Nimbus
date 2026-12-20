@@ -275,21 +275,6 @@ class CookieVault(context: Context) {
         prefs.edit().remove(KEY_LIVE_API_PREFIX + scopeKey).apply()
     }
 
-    fun extractApiKeyFromGoogleServicesJson(rawJson: String): String? {
-        return runCatching {
-            val root = json.parseToJsonElement(rawJson).jsonObject
-            val clients = root["client"]?.jsonArray ?: return null
-            for (clientEl in clients) {
-                val apiKeys = clientEl.jsonObject["api_key"]?.jsonArray ?: continue
-                for (keyEl in apiKeys) {
-                    val key = keyEl.jsonObject["current_key"]?.jsonPrimitive?.contentOrNull?.trim()
-                    if (!key.isNullOrBlank()) return key
-                }
-            }
-            null
-        }.getOrNull()
-    }
-
     fun enterGuestMode() = synchronized(lock) {
         enterGuestModeLocked()
     }
