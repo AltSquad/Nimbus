@@ -669,6 +669,7 @@ fun AgentScreen(
 @Composable
 private fun SwipeToReplyContainer(
     enabled: Boolean,
+    swipeToRight: Boolean = false,
     onReply: () -> Unit,
     content: @Composable () -> Unit
 ) {
@@ -684,8 +685,10 @@ private fun SwipeToReplyContainer(
     val badgeScale = 0.65f + (0.35f * progress)
     val reachedThreshold = progress >= 1f
 
+    val showBadge = enabled && if (swipeToRight) offsetX.value > 1f else offsetX.value < -1f
+
     Box(modifier = Modifier.fillMaxWidth()) {
-        if (enabled && offsetX.value < -1f) {
+        if (showBadge) {
             Surface(
                 shape = CircleShape,
                 color = if (reachedThreshold) {
@@ -694,8 +697,11 @@ private fun SwipeToReplyContainer(
                     MaterialTheme.colorScheme.surfaceContainerHighest
                 },
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 6.dp)
+                    .align(if (swipeToRight) Alignment.CenterStart else Alignment.CenterEnd)
+                    .padding(
+                        start = if (swipeToRight) 6.dp else 0.dp,
+                        end = if (swipeToRight) 0.dp else 6.dp
+                    )
                     .size(34.dp)
                     .scale(badgeScale)
                     .alpha(progress)
@@ -752,8 +758,17 @@ private fun SwipeToReplyContainer(
                                     }
                                 },
                                 onHorizontalDrag = { change, dragAmount ->
-                                    val next = (offsetX.value + dragAmount * 0.85f).coerceIn(-maxSwipePx, 0f)
-                                    if (next < 0f || offsetX.value < 0f) {
+                                    val next = if (swipeToRight) {
+                                        (offsetX.value + dragAmount * 0.85f).coerceIn(0f, maxSwipePx)
+                                    } else {
+                                        (offsetX.value + dragAmount * 0.85f).coerceIn(-maxSwipePx, 0f)
+                                    }
+                                    val active = if (swipeToRight) {
+                                        next > 0f || offsetX.value > 0f
+                                    } else {
+                                        next < 0f || offsetX.value < 0f
+                                    }
+                                    if (active) {
                                         change.consume()
                                         if (abs(next) >= triggerThresholdPx && !triggeredHaptic) {
                                             triggeredHaptic = true
@@ -851,6 +866,7 @@ private fun AgentTurnBubbles(
         if (turn.assistantText.isNotBlank() || turn.isStreaming) {
             SwipeToReplyContainer(
                 enabled = turn.assistantText.isNotBlank() && !turn.isStreaming,
+                swipeToRight = true,
                 onReply = { onSwipeReply(turn.assistantText) }
             ) {
             Box(
