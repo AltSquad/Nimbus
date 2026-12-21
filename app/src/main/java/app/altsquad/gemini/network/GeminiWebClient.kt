@@ -1277,7 +1277,11 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     add(JsonNull)
                     add(JsonPrimitive(1))
                     add(buildJsonArray { add(JsonPrimitive(1)) })
-                    add(buildJsonArray { add(JsonPrimitive(4)) })
+                    add(buildJsonArray {
+                        add(JsonPrimitive(4))
+                        add(JsonPrimitive(52))
+                        add(JsonPrimitive(12))
+                    })
                     add(JsonNull)
                     add(JsonPrimitive(1))
                 }
@@ -1320,6 +1324,15 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                 val firstCandidate = candidates?.arrAt(0)
                 if (firstCandidate != null) {
                     val parsed = GeminiFrameParser.parseCandidate(firstCandidate, parentCid = cid, extraTurnContext = turn)
+                    val turnRespBlock = turn.arrAt(3)
+                    val candStatusCode = firstCandidate.arrAt(8)?.intAt(0)
+                    val turnCompleteFlag = (turnRespBlock?.getOrNull(9) as? JsonPrimitive)?.booleanOrNull
+                    val promptPendingCount = turn.arrAt(2)?.arrAt(16)?.size ?: 0
+                    val isTurnStillStreaming = !parsed.isComplete && (
+                        candStatusCode == 1 ||
+                            turnCompleteFlag == false ||
+                            promptPendingCount >= 2
+                        )
                     if (parsed.text.isNotEmpty() ||
                         parsed.generatedImages.isNotEmpty() ||
                         parsed.generatedVideos.isNotEmpty() ||
@@ -1341,7 +1354,7 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                                 generatedVideos = parsed.generatedVideos,
                                 canvasArtifact = parsed.canvasArtifact,
                                 timestamp = baseTimestamp + 1L,
-                                isStreaming = false,
+                                isStreaming = isTurnStillStreaming,
                                 isError = false,
                                 rcid = parsed.rcid,
                                 turnRid = rid,
@@ -3166,11 +3179,14 @@ class GeminiWebClient(private val cookieVault: CookieVault) {
                     var lastPolledSignature = ""
                     for (attempt in 1..120) {
                         currentCoroutineContext().ensureActive()
-                        delay(if (isVideoMode) 5000L else 3000L)
+                        delay(if (isVideoMode) 5000L else if (isTaskMode) 1800L else 3000L)
                         val history = loadChatMessages(pollCid).getOrNull().orEmpty()
                         val latestAssistant = history.lastOrNull { !it.isUser } ?: continue
                         val done = !latestAssistant.isStreaming || latestAssistant.generatedVideos.isNotEmpty()
-                        val signature = "${latestAssistant.text.length}|${latestAssistant.thoughts?.length ?: 0}|${latestAssistant.taskSteps.size}|${latestAssistant.generatedVideos.size}|${latestAssistant.taskStatus.orEmpty()}|${latestAssistant.browserUrl.orEmpty()}|$done"
+                        val stepsSig = latestAssistant.taskSteps.joinToString(";") { s ->
+                            "${s.title}|${s.status}|${s.isRunning}|${s.subagentId.orEmpty()}|${s.details?.length ?: 0}"
+                        }
+                        val signature = "${latestAssistant.text.length}|${latestAssistant.thoughts?.length ?: 0}|$stepsSig|${latestAssistant.generatedVideos.size}|${latestAssistant.taskStatus.orEmpty()}|${latestAssistant.browserUrl.orEmpty()}|$done"
                         if (signature != lastPolledSignature) {
                             lastPolledSignature = signature
                             val polledChunk = StreamChunk(

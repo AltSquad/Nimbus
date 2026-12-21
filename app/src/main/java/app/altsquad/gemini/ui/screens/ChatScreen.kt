@@ -3917,11 +3917,20 @@ private fun AssistantMessageBlock(
         }
 
         if (!message.approvalCommand.isNullOrBlank()) {
+            var approvalDecisionSubmitted by rememberSaveable(message.id, message.approvalCommand) {
+                mutableStateOf(false)
+            }
             CommandApprovalCard(
                 command = message.approvalCommand,
-                enabled = !message.isStreaming,
-                onDeny = { onApprovalDecision(false) },
-                onAllow = { onApprovalDecision(true) }
+                enabled = !message.isStreaming && isLastAssistant && !approvalDecisionSubmitted,
+                onDeny = {
+                    approvalDecisionSubmitted = true
+                    onApprovalDecision(false)
+                },
+                onAllow = {
+                    approvalDecisionSubmitted = true
+                    onApprovalDecision(true)
+                }
             )
         }
 

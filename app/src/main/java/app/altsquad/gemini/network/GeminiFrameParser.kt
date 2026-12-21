@@ -297,7 +297,7 @@ internal object GeminiFrameParser {
                 browserScreenshotUrl.substringBefore('?').substringBefore('=')
         }
         val videos = extractVideos(richContent)
-        val taskExtraction = extractTaskStepsAndBrowser(candidate, richContent, cleanedText, parentCid)
+        val taskExtraction = extractTaskStepsAndBrowser(candidate, richContent, cleanedText, parentCid, extraTurnContext)
         var resolvedText = cleanedText
         if (resolvedText.length < 120) {
             val docReport = extractCandidateDocumentMarkdown(candidate)
@@ -631,7 +631,8 @@ internal object GeminiFrameParser {
         candidate: JsonArray,
         richContent: JsonElement?,
         cleanedText: String = "",
-        parentCid: String? = null
+        parentCid: String? = null,
+        extraTurnContext: JsonElement? = null
     ): TaskExtractionResult {
         val steps = mutableListOf<TaskStep>()
         val seenKeys = linkedSetOf<String>()
@@ -686,6 +687,96 @@ internal object GeminiFrameParser {
                     details = details?.trim()?.takeIf { it.isNotEmpty() }
                 )
             )
+        }
+
+        // 0. Real hNvQHb task-mode event stream (turn[3][4], each event payload at ev[12])
+        val turnEvents = (extraTurnContext as? JsonArray)?.arrAt(3)?.arrAt(4)
+        if (turnEvents != null && turnEvents.isNotEmpty()) {
+            val planByTitle = linkedMapOf<String, TaskStep>()
+            val subagentsById = linkedMapOf<String, TaskStep>()
+            val isCandidateComplete = candidate.arrAt(8)?.intAt(0) == 2
+
+            for (evEl in turnEvents) {
+                val ev = evEl as? JsonArray ?: continue
+                val payload = ev.arrAt(12) ?: continue
+
+                // 0a. Summary / current status text at payload[9]
+                val statusSummary = payload.strAt(9)?.trim()?.takeIf { it.isNotEmpty() }
+                if (statusSummary != null) {
+                    detectedStatus = statusSummary
+                }
+
+                // 0b. Plan tasks at payload[2]: [[details, statusCode, title], ...]
+                // statusCode: 2 = completed, 3 = in-progress, 1 = pending
+                val planArr = payload.arrAt(2)
+                if (planArr != null && planArr.isNotEmpty()) {
+                    for (itemEl in planArr) {
+                        val item = itemEl as? JsonArray ?: continue
+                        val title = item.strAt(2)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                        val details = item.strAt(0)?.trim()?.takeIf { it.isNotEmpty() }
+                        val code = item.intAt(1) ?: 0
+                        val running = !isCandidateComplete && code == 3
+                        val statusLabel = when {
+                            code == 2 -> "Готово"
+                            running -> "Выполняется"
+                            code == 1 -> "Ожидает"
+                            else -> "Этап"
+                        }
+                        val prev = planByTitle[title.lowercase()]
+                        planByTitle[title.lowercase()] = TaskStep(
+                            title = title,
+                            status = statusLabel,
+                            isSubagent = false,
+                            isRunning = running,
+                            details = details ?: prev?.details
+                        )
+                    }
+                }
+
+                // 0c. Subagent cards at payload[10]: [[title, subagentId, [.., [[null, statusCode, title]], ..., summary, ..., isDone], ...]]
+                val subArr = payload.arrAt(10)
+                if (subArr != null && subArr.isNotEmpty()) {
+                    for (saEl in subArr) {
+                        val sa = saEl as? JsonArray ?: continue
+                        val saTitle = sa.strAt(0)?.trim()?.takeIf { it.isNotEmpty() }
+                        val saId = sa.strAt(1)?.trim()?.takeIf { it.startsWith("c_") } ?: continue
+                        val meta = sa.arrAt(2)
+                        val saCode = meta?.arrAt(2)?.arrAt(0)?.intAt(1)
+                        val saSummary = meta?.strAt(9)?.trim()?.takeIf { it.isNotEmpty() }
+                        val saDoneFlag = (meta?.getOrNull(13) as? JsonPrimitive)?.booleanOrNull
+                        val saRunning = !isCandidateComplete && saDoneFlag != true && saCode != 2
+                        val prev = subagentsById[saId]
+                        subagentsById[saId] = TaskStep(
+                            title = saTitle ?: prev?.title ?: "Субагент",
+                            status = if (saRunning) "Выполняется" else "Субагент",
+                            isSubagent = true,
+                            subagentId = saId,
+                            isRunning = saRunning,
+                            details = saSummary ?: prev?.details
+                        )
+                    }
+                }
+            }
+
+            for (step in planByTitle.values) {
+                addStep(
+                    title = step.title,
+                    status = step.status,
+                    isSubagent = false,
+                    isRunning = step.isRunning,
+                    details = step.details
+                )
+            }
+            for (agent in subagentsById.values) {
+                addStep(
+                    title = agent.title,
+                    status = agent.status,
+                    isSubagent = true,
+                    subagentId = agent.subagentId,
+                    isRunning = agent.isRunning,
+                    details = agent.details
+                )
+            }
         }
 
         // 1. Structured Deep Research / Task step cards (sparse keys "58" and "56")
