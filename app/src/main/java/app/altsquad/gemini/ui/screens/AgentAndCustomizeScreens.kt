@@ -5,8 +5,11 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -15,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -97,13 +101,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -111,14 +119,20 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.offset
 import app.altsquad.gemini.data.AgentTurn
@@ -175,6 +189,13 @@ fun AgentScreen(
     var showOverlay by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var selectedMessageForActions by remember { mutableStateOf<String?>(null) }
+    val inputFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val triggerReply: (String) -> Unit = { quote ->
+        onSetReplyQuote(quote.trim().take(180))
+        runCatching { inputFocusRequester.requestFocus() }
+        keyboardController?.show()
+    }
 
     LaunchedEffect(turns.size, turns.lastOrNull()?.assistantText?.length) {
         if (turns.isNotEmpty()) {
@@ -271,7 +292,9 @@ fun AgentScreen(
                             placeholder = { Text("Спросить Gemini") },
                             shape = RoundedCornerShape(28.dp),
                             maxLines = 4,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(inputFocusRequester)
                         )
                         FilledIconButton(
                             onClick = {
@@ -381,7 +404,8 @@ fun AgentScreen(
                             AgentTurnBubbles(
                                 turn = turn,
                                 onMessageClick = { msg -> selectedMessageForActions = msg },
-                                onQuoteSelected = onSetReplyQuote
+                                onQuoteSelected = triggerReply,
+                                onSwipeReply = triggerReply
                             )
                         }
                     }
@@ -629,18 +653,6 @@ fun AgentScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onSetReplyQuote(msg.take(180))
-                        selectedMessageForActions = null
-                    }
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.Reply, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Ответить")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
                         clipboard.setText(AnnotatedString(msg))
                         selectedMessageForActions = null
                     }
@@ -655,10 +667,121 @@ fun AgentScreen(
 }
 
 @Composable
+private fun SwipeToReplyContainer(
+    enabled: Boolean,
+    onReply: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val offsetX = remember { Animatable(0f) }
+    val triggerThresholdPx = with(density) { 52.dp.toPx() }
+    val maxSwipePx = with(density) { 78.dp.toPx() }
+    var triggeredHaptic by remember { mutableStateOf(false) }
+
+    val progress = (abs(offsetX.value) / triggerThresholdPx).coerceIn(0f, 1f)
+    val badgeScale = 0.65f + (0.35f * progress)
+    val reachedThreshold = progress >= 1f
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        if (enabled && offsetX.value < -1f) {
+            Surface(
+                shape = CircleShape,
+                color = if (reachedThreshold) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHighest
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 6.dp)
+                    .size(34.dp)
+                    .scale(badgeScale)
+                    .alpha(progress)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Reply,
+                        contentDescription = null,
+                        tint = if (reachedThreshold) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .then(
+                    if (enabled) {
+                        Modifier.pointerInput(Unit) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = {
+                                    val shouldReply = abs(offsetX.value) >= triggerThresholdPx
+                                    triggeredHaptic = false
+                                    scope.launch {
+                                        offsetX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessMedium
+                                            )
+                                        )
+                                    }
+                                    if (shouldReply) {
+                                        onReply()
+                                    }
+                                },
+                                onDragCancel = {
+                                    triggeredHaptic = false
+                                    scope.launch {
+                                        offsetX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessMedium
+                                            )
+                                        )
+                                    }
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    val next = (offsetX.value + dragAmount * 0.85f).coerceIn(-maxSwipePx, 0f)
+                                    if (next < 0f || offsetX.value < 0f) {
+                                        change.consume()
+                                        if (abs(next) >= triggerThresholdPx && !triggeredHaptic) {
+                                            triggeredHaptic = true
+                                            NimbusHaptics.tick(context)
+                                        } else if (abs(next) < triggerThresholdPx * 0.85f) {
+                                            triggeredHaptic = false
+                                        }
+                                        scope.launch { offsetX.snapTo(next) }
+                                    }
+                                }
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
 private fun AgentTurnBubbles(
     turn: AgentTurn,
     onMessageClick: (String) -> Unit,
-    onQuoteSelected: (String) -> Unit
+    onQuoteSelected: (String) -> Unit,
+    onSwipeReply: (String) -> Unit
 ) {
     val timeText = remember(turn.timestampMs) {
         if (turn.timestampMs > 0L) {
@@ -681,6 +804,10 @@ private fun AgentTurnBubbles(
         }
 
         if (turn.userText.isNotBlank()) {
+            SwipeToReplyContainer(
+                enabled = true,
+                onReply = { onSwipeReply(turn.userText) }
+            ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
@@ -718,9 +845,14 @@ private fun AgentTurnBubbles(
                     )
                 }
             }
+            }
         }
 
         if (turn.assistantText.isNotBlank() || turn.isStreaming) {
+            SwipeToReplyContainer(
+                enabled = turn.assistantText.isNotBlank() && !turn.isStreaming,
+                onReply = { onSwipeReply(turn.assistantText) }
+            ) {
             Box(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.CenterStart
@@ -758,40 +890,8 @@ private fun AgentTurnBubbles(
                             )
                         }
                     }
-                    if (turn.assistantText.isNotBlank() && !turn.isStreaming) {
-                        Row(
-                            modifier = Modifier.padding(start = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { onMessageClick(turn.assistantText) }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.Reply,
-                                        contentDescription = "Ответить",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = "Ответить",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
+            }
             }
         }
     }
