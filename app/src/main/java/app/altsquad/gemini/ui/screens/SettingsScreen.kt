@@ -2523,8 +2523,6 @@ private fun VoiceAssistantSubPage(
             )
         }
 
-        VoiceMatchSettingsSection()
-
         SettingsGroup(title = "Голос Gemini Live (3D-агент)") {
             val liveVoices = app.altsquad.gemini.network.GeminiLiveClient.AVAILABLE_VOICES
             val activeLiveVoice = settings.liveVoiceName.ifBlank {
