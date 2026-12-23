@@ -101,7 +101,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.lazy.LazyColumn
@@ -636,13 +638,59 @@ fun ChatScreen(
     }
 
     val activeMessages = uiState.activeSession?.messages.orEmpty()
-    val lastMessageTextLen = activeMessages.lastOrNull()?.text?.length ?: 0
+    val lastMessage = activeMessages.lastOrNull()
+    val lastMessageTextLen = lastMessage?.text?.length ?: 0
+    val autoScrollOnReply = uiState.settings.autoScrollOnReply
+    var lastObservedMessageCount by remember { mutableStateOf(activeMessages.size) }
 
-    LaunchedEffect(activeMessages.size, lastMessageTextLen) {
-        if (activeMessages.isNotEmpty()) {
-            val targetIndex = activeMessages.lastIndex
+    // Scroll to bottom smoothly when a new message is added (always for user messages,
+    // and for AI messages when autoScrollOnReply is enabled).
+    LaunchedEffect(activeMessages.size) {
+        val count = activeMessages.size
+        val isNewMessage = count > lastObservedMessageCount
+        lastObservedMessageCount = count
+        if (count > 0 && isNewMessage) {
+            val isUserMessage = activeMessages.lastOrNull()?.isUser == true
+            if (isUserMessage || autoScrollOnReply) {
+                runCatching {
+                    val info = listState.layoutInfo
+                    val targetIndex = (info.totalItemsCount - 1).coerceAtLeast(0)
+                    if (targetIndex - listState.firstVisibleItemIndex > 6) {
+                        listState.scrollToItem((targetIndex - 2).coerceAtLeast(0))
+                    }
+                    listState.animateScrollToItem(targetIndex)
+                    val updatedInfo = listState.layoutInfo
+                    val lastVisible = updatedInfo.visibleItemsInfo.lastOrNull()
+                    if (lastVisible != null) {
+                        val remaining = (lastVisible.offset + lastVisible.size) -
+                            updatedInfo.viewportEndOffset + updatedInfo.afterContentPadding
+                        if (remaining > 0) {
+                            listState.animateScrollBy(
+                                remaining.toFloat(),
+                                tween(160, easing = FastOutSlowInEasing)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // While AI is streaming text, follow the bottom directly (no cancelled/restarted animations)
+    // only when autoScrollOnReply is enabled and the user has not scrolled up.
+    LaunchedEffect(lastMessageTextLen, autoScrollOnReply) {
+        if (!autoScrollOnReply || activeMessages.isEmpty() || lastMessage?.isUser == true) {
+            return@LaunchedEffect
+        }
+        if (listState.isScrollInProgress) return@LaunchedEffect
+        val info = listState.layoutInfo
+        val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
+        val total = info.totalItemsCount
+        val remaining = (lastVisible.offset + lastVisible.size) - info.viewportEndOffset + info.afterContentPadding
+        val nearBottom = lastVisible.index >= total - 2 && remaining < 480
+        if (nearBottom && remaining > 0) {
             runCatching {
-                listState.animateScrollToItem(targetIndex)
+                listState.scrollBy(remaining.toFloat())
             }
         }
     }
@@ -2015,10 +2063,26 @@ fun ChatScreen(
                             onClick = {
                                 NimbusHaptics.tap(context)
                                 scope.launch {
-                                    val targetIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                    val total = listState.layoutInfo.totalItemsCount
+                                    if (total <= 0) return@launch
+                                    val targetIdx = total - 1
+                                    // Jump close to the bottom first so LazyColumn doesn't compose
+                                    // dozens of intermediate messages during scroll animation.
+                                    if (targetIdx - listState.firstVisibleItemIndex > 6) {
+                                        listState.scrollToItem((targetIdx - 3).coerceAtLeast(0))
+                                    }
                                     listState.animateScrollToItem(targetIdx)
-                                    if (listState.canScrollForward) {
-                                        listState.animateScrollBy(20_000f)
+                                    val info = listState.layoutInfo
+                                    val lastVisible = info.visibleItemsInfo.lastOrNull()
+                                    if (lastVisible != null) {
+                                        val remaining = (lastVisible.offset + lastVisible.size) -
+                                            info.viewportEndOffset + info.afterContentPadding
+                                        if (remaining > 0) {
+                                            listState.animateScrollBy(
+                                                remaining.toFloat(),
+                                                tween(180, easing = FastOutSlowInEasing)
+                                            )
+                                        }
                                     }
                                 }
                             },
@@ -2026,18 +2090,14 @@ fun ChatScreen(
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             contentColor = MaterialTheme.colorScheme.onSurface,
                             shadowElevation = 4.dp,
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
-                            ),
-                            modifier = Modifier.size(42.dp)
+                            modifier = Modifier.size(52.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowDownward,
                                     contentDescription = "Вниз чата",
                                     tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(26.dp)
                                 )
                             }
                         }

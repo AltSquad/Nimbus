@@ -436,6 +436,9 @@ fun SettingsScreen(
                     },
                     onMapsEnabledChange = { enabled ->
                         viewModel.updateSettings { it.copy(mapsEnabled = enabled) }
+                    },
+                    onAutoScrollOnReplyChange = { enabled ->
+                        viewModel.updateSettings { it.copy(autoScrollOnReply = enabled) }
                     }
                 )
 
@@ -1538,7 +1541,8 @@ private fun AppearanceSubPage(
     onHapticsEnabledChange: (Boolean) -> Unit,
     onUseNdotHeadingsChange: (Boolean) -> Unit,
     onChatHeaderStyleChange: (ChatHeaderStyle) -> Unit,
-    onMapsEnabledChange: (Boolean) -> Unit
+    onMapsEnabledChange: (Boolean) -> Unit,
+    onAutoScrollOnReplyChange: (Boolean) -> Unit
 ) {
     val currentTheme = ThemeMode.fromString(settings.themeMode)
     val supportsDynamicColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -1673,6 +1677,16 @@ private fun AppearanceSubPage(
                 subtitle = "Показывать выбор места на карте в меню вложений",
                 checked = settings.mapsEnabled,
                 onCheckedChange = onMapsEnabledChange
+            )
+        }
+
+        SettingsGroup(title = "Прокрутка чата") {
+            SettingsToggleCard(
+                position = SegmentedPosition.SINGLE,
+                title = "Автопрокрутка при ответе ИИ",
+                subtitle = "Плавно следовать за текстом во время генерации ответа",
+                checked = settings.autoScrollOnReply,
+                onCheckedChange = onAutoScrollOnReplyChange
             )
         }
     }
