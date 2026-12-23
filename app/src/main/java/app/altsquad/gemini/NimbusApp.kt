@@ -51,9 +51,6 @@ class NimbusApp : Application() {
             NimbusMessageNotifier.ensureChannel(applicationContext)
             NimbusMessageNotifier.syncBackgroundPolling(applicationContext)
         }
-        runCatching {
-            app.altsquad.gemini.voice.VoiceMatchService.syncWithConfig(applicationContext)
-        }
     }
 
     companion object {
